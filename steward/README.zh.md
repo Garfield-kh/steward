@@ -18,6 +18,8 @@ Cobot 按物理夹爪分别跟踪持物。显式 `arm` 选择工作手，不会�
 
 ## 快速开始
 
+用[机器人测试场景](docs/robot-test-scenarios/README.zh.md)在仿真中分别评估感知、操作和导航。
+
 共享的机器人 Harness 会话归属于场景中的第一个机器人；思考预览与全文读取使用该机器人的实际 ID，其他机器人不会继承此会话。
 
 可选的[分割辅助 CPU 定位实验](docs/localization/README.zh.md)使用 RGB-D、语义掩膜和 EKF。给 `steward up` 或支持的 pytest 动作用例添加 `--localization-experiment`，可同时启用累计里程计漂移和融合定位反馈。用 `--odom-drift` 或 `--apply-localization` 可分别启用，两项默认关闭。

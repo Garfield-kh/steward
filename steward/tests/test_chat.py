@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from steward.assets.generators import steward_bot
+from steward.authoring.robot_tests import ROBOT_TESTS
+from steward.authoring.service import AuthoringService
 from steward.ego.runtime import EgoRuntime, RobotLink
 from steward.net import JsonServer
 from steward.world.chat import ChatConfig, HarnessChat, ROBOT_BRIEF, capabilities_digest, robot_brief
@@ -263,41 +265,55 @@ def test_a_task_given_anew_stops_the_running_turn_and_starts_a_new_conversation(
     assert calls == ["acquire", "stop", "release", "acquire", "release"]
 
 
-def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads_or_resets(kitchen_root, tmp_path):
-    import threading
+@pytest.mark.parametrize("scenario_name", ["phase0-kitchen", "test-pack-through-gate"])
+def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads_or_resets(
+    kitchen_root, tmp_path, scenario_name,
+):
+    from concurrent.futures import ThreadPoolExecutor
 
     from steward.net import call
 
     robot = _home(tmp_path, "robot-1", "ego")
     calls = []
+    root = kitchen_root
+    builtin_test = ROBOT_TESTS.get(scenario_name)
+    if builtin_test is not None:
+        root = tmp_path / "world"
+        authoring = AuthoringService(root)
+        authoring.ensure_scenario(scenario_name)
+        path = root / "scenarios" / f"{scenario_name}.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        authoring.save_scenario({**record, "task": "旧版任务"})
     ego = _robot_ego(calls)
 
     def over_wca(host: StewardHost, body: dict) -> dict:
-        out: dict = {}
-        worker = threading.Thread(target=lambda: out.update(call("POST", f"{host.wca.url}/wca/episode", body)))
-        worker.start()
-        while worker.is_alive():
-            host.pump(0.05)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            response = executor.submit(call, "POST", f"{host.wca.url}/wca/episode", body)
+            while not response.done():
+                host.pump(0.05)
+            out = response.result()
         _wait_idle(host.chat, "robot")
         return out
 
     def host(dispatch: bool) -> StewardHost:
         config = ChatConfig(dsh=_recording_dsh(tmp_path), cwd=tmp_path, env_file=tmp_path / ".env",
                             robot_home=robot, ego_api=ego.url)
-        return StewardHost(kitchen_root, scenario="phase0-kitchen", run_dir=tmp_path, chat=config,
+        return StewardHost(root, scenario=scenario_name, run_dir=tmp_path, chat=config,
                            dispatch_task=dispatch).start()
 
     try:
         quiet = host(False)
         try:
-            over_wca(quiet, {"action": "load", "scenario": "phase0-kitchen"})
+            over_wca(quiet, {"action": "load", "scenario": scenario_name})
         finally:
             quiet.stop()
         assert not (robot / "turns").exists(), "without dispatch_task the robot waits for the operator"
         steward = host(True)
         try:
             task = steward.scenario["task"]
-            over_wca(steward, {"action": "load", "scenario": "phase0-kitchen"})
+            if builtin_test is not None:
+                assert task == builtin_test.task
+            over_wca(steward, {"action": "load", "scenario": scenario_name})
             before = [m["text"] for m in steward.chat.state()["messages"]]
             over_wca(steward, {"action": "reset"})
             after = [m["text"] for m in steward.chat.state()["messages"]]
@@ -307,7 +323,7 @@ def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads
         ego.stop()
     turns = _turns(robot)
     assert [t["resumed"] for t in turns] == [False, False], "each episode starts a new conversation"
-    assert all(t["text"].endswith(task) for t in turns)
+    assert all(t["text"].replace("\r\n", "\n").endswith(task) for t in turns)
     assert calls == ["acquire", "release"] * 2
     assert after.count(task) == 1 and len(after) < len(before) + 2, "a reset empties the transcript before the new task"
 

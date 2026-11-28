@@ -361,6 +361,7 @@ class _Agent:
     extra_reason: Callable[[], str | None] | None = None
     session_id: str | None = None
     busy: bool = False
+    turn_error: str | None = None
     proc: subprocess.Popen | None = None
     cancelled: bool = False
     # What the harness is waiting on during a busy turn: ``llm`` while the model answers,
@@ -465,11 +466,18 @@ class HarnessChat:
             if agent.busy:
                 raise HttpError(409, f"{agent.label} is still working on the previous message")
             agent.busy = True
+            agent.turn_error = None
             self._set_wait(agent, "llm")
             entry = self._add(key, "user", text)
             first = agent.session_id is None
         threading.Thread(target=self._run, args=(agent, text, first), name=f"chat-{key}", daemon=True).start()
         return {"accepted": True, "id": entry.id}
+
+    def turn_status(self, key: str) -> tuple[bool, str | None, str | None]:
+        """Return whether the target is busy, its latest turn error, and its session ID."""
+        with self._lock:
+            agent = self.agents[key]
+            return agent.busy, agent.turn_error, agent.session_id
 
     def reset(self, key: str) -> dict:
         agent = self.agents.get(key)
@@ -613,6 +621,7 @@ class HarnessChat:
 
     def _report(self, agent: _Agent, text: str) -> None:
         with self._lock:
+            agent.turn_error = text
             self._add(agent.key, "error", text)
 
     def _run(self, agent: _Agent, text: str, first: bool) -> None:

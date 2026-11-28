@@ -18,6 +18,7 @@ import math
 if _assembly_enabled():
     import os
 from collections.abc import Callable
+from steward.assets.lab_rack import lab_rack_part
 
 if _assembly_enabled():
     from steward.math3d import quat_from_axis_angle, quat_from_yaw, quat_mul
@@ -173,6 +174,21 @@ def dining_table(width: float = 1.2, depth: float = 0.8, height: float = 0.75, m
     link = Link(id="body", name="table", geometry={"collision": geoms}, inertial=exact({"mass": mass}),
                 material=exact({"friction": 0.8}), affordances=[exact("support-surface")])
     return _entity("table", "object", "free", [link])
+
+
+def stained_table(stains: list[list[float]], width: float = 0.95, depth: float = 0.85) -> Entity:
+    """A dining table with visible, independently cleanable marks in its surface frame."""
+    table = dining_table(width=width, depth=depth)
+    height = 0.75
+    marks = [dict(xy=xy, clean=False) for xy in stains]
+    table.state_vars["surfaceStains"] = exact({"heightM": height, "marks": marks})
+    geometry = table.rigid.links[0].geometry
+    visual_marks = [
+        primitive("cylinder", [0.027, 0.001], pose([x, y, height + 0.001]), [0.30, 0.13, 0.04, 1.0])
+        for x, y in stains
+    ]
+    geometry["visual"] = [*geometry["collision"], *visual_marks]
+    return table
 
 
 def cabinet_with_drawer(width: float = 0.6, depth: float = 0.5, height: float = 0.8,
@@ -803,6 +819,8 @@ if _assembly_enabled():
         "counter": counter,
         "sideboard": sideboard,
         "dining_table": dining_table,
+        "stained_table": stained_table,
+        "lab_rack_part": lab_rack_part,
         "cabinet_with_drawer": cabinet_with_drawer,
         "cup": cup,
         "plate": plate,
@@ -835,6 +853,8 @@ else:
         "counter": counter,
         "sideboard": sideboard,
         "dining_table": dining_table,
+        "stained_table": stained_table,
+        "lab_rack_part": lab_rack_part,
         "cabinet_with_drawer": cabinet_with_drawer,
         "cup": cup,
         "plate": plate,

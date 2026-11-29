@@ -26,6 +26,10 @@ steward up --scenario test-pack-through-gate --seed 17
 
 验证集和测试集使用同一套自动评分。测试轨迹、期望终态图和逐项评分细节只供评估使用。逐场景报告三项测试结果。
 
+## 场景预览
+
+[训练集](previews/train.jpg)、[验证集](previews/validation.jpg)和[测试集](previews/test.jpg)图中共有 21 个新增场景。每行左侧为初始状态，右侧为自动评分判定通过的期望终态。期望终态由评分测试用例构造并渲染。
+
 ## 批量运行
 
 在与 `steward up` 相同的环境中，用下面的命令运行全部 26 个训练和测试场景，同时最多运行四个场景进程。每个进程独立启动 World 和 Ego Runtime，派发一次场景原有任务。

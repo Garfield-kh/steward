@@ -26,6 +26,10 @@ The [version 1 split manifest](scene-splits.v1.json) assigns each of the 34 buil
 
 The validation and test splits use the same automatic scoring. Keep the test trajectories, expected terminal renders, and per-check scoring details out of training and tuning. Report the three test scenarios individually.
 
+## Scene previews
+
+The [training](previews/train.jpg), [validation](previews/validation.jpg), and [test](previews/test.jpg) figures show all 21 new scenes. Each row shows the initial state on the left and a state accepted by the automatic scorer on the right. The expected states are rendered from the scoring fixtures.
+
 ## Run a batch
 
 With the same environment as `steward up`, run all 26 training and test scenes with up to four scene processes active concurrently. Each process starts its own World and Ego Runtime and dispatches the scene's original task once.

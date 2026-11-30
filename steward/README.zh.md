@@ -144,6 +144,16 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
+## Git 版本 A/B 测试
+
+从仓库根目录使用，在 [A/B 配置 TOML](config/examples/batch-ab.toml) 中填写 `[a].commit` 和 `[b].commit`。两个提交都需支持 `steward batch`。运行器将两个提交分别导出到临时目录，并验证两组使用相同的场景、种子和时限。
+
+```sh
+steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
+```
+
+去掉 `--dry-run` 后，两组会顺序复用本机已安装的 Ego Harness。两个提交的 `steward/dsh` 必须与其一致。默认选择训练集和验证集。设置 `splits = ["validation"]` 可只跑验证集。结果在数据根目录的 `ab/` 下按场景配对写入 `report.json`。
+
 ## Windows
 
 Windows 上使用同样的命令：`uv sync` 把 `steward` 可执行文件装在 `.venv\Scripts` 下，每个 `.sh` 脚本都有同名、同参数的 PowerShell 版本。如果 PowerShell 拒绝运行未签名脚本，先执行一次 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`。

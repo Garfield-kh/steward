@@ -7,6 +7,7 @@
     steward ego                      run the mobile robot's Ego Runtime + Ego API
     steward cobot-ego                run the Cobot Magic twin's Ego Runtime + Ego API (+ its scripted mission)
     steward up                       run the world, and each robot's Ego Runtime in a process of its body's kind
+    steward batch                    run dataset splits with bounded process concurrency
     steward demo                     scripted "cup to table" mission, checked against World State
     steward shuttle                  carry objects around table → cabinet → sideboard, step by step
     steward chores                   sort tableware, stack it on the sideboard, swap drawer contents; repeat
@@ -398,7 +399,7 @@ class EgoSupervisor:
         for rid, body in scenario_embodiments(scenario).items():
             if not body["registered"]:
                 continue
-            runs_mission = EMBODIMENTS[body["id"]]["runs_mission"]
+            runs_mission = EMBODIMENTS[body["id"]]["runs_mission"] and not getattr(self.args, "batch_report", None)
             wanted[rid] = (body["id"],
                            scenario.get("mission") if runs_mission else None,
                            dict(scenario.get("missionConfig") or {}) if runs_mission else {})
@@ -477,31 +478,36 @@ def cmd_up(args) -> int:
     # attached, so the console never asks for an Ego-State view no robot provides yet.
     host = _host(args, run_dir, start=False)
     egos = EgoSupervisor(args, run_dir)
-    try:
-        egos.reconcile(host)
-    except BaseException:
-        egos.stop()
-        host.stop()
-        raise
-    # The console can load a scenario with another body: its departing robots' runtimes stop
-    # before the world they poll is replaced, and the new bodies' runtimes follow.
-    host.before_episode_load = lambda scenario: egos.depart(host, scenario)
-    host.on_episode_loaded = lambda: egos.reconcile(host)
-    host.before_episode_reset = lambda: egos.retire(host)
-    host.start()
-    primary = next(iter(host.scenario["robots"]), None)
-    print(json.dumps({"console": f"{host.wca.url}/console", "wca": host.wca.url,
-                      "robot": host.robot_servers[primary].url if primary else None, "egoApi": egos.primary_url(),
-                      "robots": {rid: {"url": host.robot_servers[rid].url, "embodiment": body["id"],
-                                       "egoApi": host.ego_apis.get(rid)} for rid, body in host.embodiments.items()},
-                      "runDir": str(run_dir), "task": host.scenario["task"]}, ensure_ascii=False), flush=True)
-    host.dispatch_scenario_task()
 
     def pump(timeout: float) -> None:
         host.pump(timeout)
         egos.check()
 
-    _wait_forever([egos.stop, host.stop], pump)
+    try:
+        egos.reconcile(host)
+        # Replace Ego Runtimes along with the World when the operator changes episodes.
+        host.before_episode_load = lambda scenario: egos.depart(host, scenario)
+        host.on_episode_loaded = lambda: egos.reconcile(host)
+        host.before_episode_reset = lambda: egos.retire(host)
+        host.start()
+        primary = next(iter(host.scenario["robots"]), None)
+        print(json.dumps({"console": f"{host.wca.url}/console", "wca": host.wca.url,
+                          "robot": host.robot_servers[primary].url if primary else None, "egoApi": egos.primary_url(),
+                          "robots": {rid: {"url": host.robot_servers[rid].url, "embodiment": body["id"],
+                                           "egoApi": host.ego_apis.get(rid)} for rid, body in host.embodiments.items()},
+                          "runDir": str(run_dir), "task": host.scenario["task"]}, ensure_ascii=False), flush=True)
+        if args.batch_report is not None:
+            from steward.batch import score_episode
+
+            score_episode(host, pump, args.batch_report)
+        else:
+            host.dispatch_scenario_task()
+            _wait_forever([], pump)
+    finally:
+        try:
+            host.stop()
+        finally:
+            egos.stop()
     return 0
 
 
@@ -1011,6 +1017,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="steward")
     parser.add_argument("--root", default=str(DEFAULT_ROOT), help="Steward data root (assets, scenes, runs)")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    from steward.batch import register_batch
+
+    register_batch(sub)
     usd = sub.add_parser("import-usd", help="import a USD robot and create an inspection scenario")
     usd.add_argument("source", help="USD file (.usd/.usda/.usdc/.usdz)")
     usd.add_argument("--name", default="usd-robot", help="new asset/scenario name")
@@ -1074,6 +1083,7 @@ def main(argv: list[str] | None = None) -> int:
                            help="Ego API of the robot, for robot tasks from the console chat")
         if name == "up":
             p.add_argument("--api-port", type=int, default=7420)
+            p.add_argument("--batch-report", type=Path, help=argparse.SUPPRESS)
             p.add_argument("--dispatch-task", action=argparse.BooleanOptionalAction, default=True,
                            help="start the robot's Ego Harness on the scenario's task, in a new conversation, "
                                 "at start and whenever the console loads or resets an episode")

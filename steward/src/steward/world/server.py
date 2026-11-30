@@ -40,7 +40,6 @@ from steward.scene.mjcf import build_mjcf
 from steward.scene.schema import SceneState
 from steward.world.chat import ChatConfig, HarnessChat
 from steward.viewloop import ViewLoop, ViewSettings, frame_response
-from steward.world.goals import evaluate as evaluate_goal
 from steward.world.sim import EditError, PerceptionConfig, WorldSim, speed_json
 from steward.world.sensor_cameras import SensorCameras
 from steward.world.thinking import session_files
@@ -172,7 +171,8 @@ class StewardHost:
                                       masks=phase_modules(self.phase).get("masks", True),
                                       misnames=self._misnames_at(self.phase))
         self.sim = WorldSim(scenario["sceneState"], speed=self.speed, seed=self.seed, freeze_idle=self.freeze_idle,
-                            appearance=self.appearance, perception=perception.with_odometry_drift(self.odom_drift))
+                            appearance=self.appearance, perception=perception.with_odometry_drift(self.odom_drift),
+                            goal=scenario.get("goal"))
         self.scenario = scenario
         self.embodiments = scenario_embodiments(scenario)
         self.observer.reset()
@@ -235,12 +235,8 @@ class StewardHost:
 
     def goal_progress(self) -> dict | None:
         """Progress towards the loaded scenario's ``goal`` from the World State, or None without one."""
-        goal = (self.scenario or {}).get("goal")
-        if goal is None or self.sim is None:
-            return None
         sim = self.sim
-        with sim.lock:
-            return evaluate_goal(goal, sim._entity_pose)
+        return sim.goal_progress() if sim is not None else None
 
     def _require_sim(self) -> WorldSim:
         if self.sim is None:

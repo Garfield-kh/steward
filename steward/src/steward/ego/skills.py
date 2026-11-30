@@ -593,6 +593,8 @@ class SkillExecutor:
                     self._close(job, plan)
                 elif skill == "pour":
                     self._pour(job, plan)
+                elif skill == "wipe":
+                    self._wipe(job, plan)
                 elif skill == "tighten":
                     self._tighten(job, plan)
                 elif skill == "drive_screw":
@@ -676,6 +678,8 @@ class SkillExecutor:
                     self._close(job, plan)
                 elif skill == "pour":
                     self._pour(job, plan)
+                elif skill == "wipe":
+                    self._wipe(job, plan)
                 else:
                     raise SkillFailed(f"unknown skill {skill}")
                 if self._home_empty is not None and skill != 'complete_assembly':
@@ -2446,6 +2450,11 @@ class SkillExecutor:
         self._backoff(plan)
         job.message = f"tightened {plan['target']} into {plan['part']}"
         self._report_posterior(job, plan["part"], plan)
+
+    def _wipe(self, job: Job, plan: dict) -> None:
+        from steward.ego.wiping import execute
+
+        execute(self, job, plan)
 
     def _pour(self, job: Job, plan: dict) -> None:
         """Hold the container low over the spot, tip it slowly about the arm, wait for the contents

@@ -118,6 +118,12 @@
           "_fasten"
         ],
         "state": "succeeded"
+      },
+      "wipe": {
+        "dispatch": [
+          "_wipe"
+        ],
+        "state": "succeeded"
       }
     },
     "prediction": {
@@ -143,7 +149,8 @@
       "place": true,
       "pour": true,
       "regrasp_upright": true,
-      "seat_screw": true
+      "seat_screw": true,
+      "wipe": true
     },
     "routeHelpers": {
       "control": "def control(b):\n    if b.get('action') == 'acquire':\n        return runtime.acquire_control(b.get('owner', ''))\n    if b.get('action') == 'release':\n        return runtime.release_control(b.get('owner', ''))\n    raise ValueError('action must be acquire or release')",
@@ -367,6 +374,12 @@
           "_fasten"
         ],
         "state": "succeeded"
+      },
+      "wipe": {
+        "dispatch": [
+          "_wipe"
+        ],
+        "state": "succeeded"
       }
     },
     "prediction": {
@@ -394,7 +407,8 @@
       "place": true,
       "pour": true,
       "regrasp_upright": true,
-      "seat_screw": true
+      "seat_screw": true,
+      "wipe": true
     },
     "routeHelpers": {
       "control": "def control(b):\n    if b.get('action') == 'acquire':\n        return runtime.acquire_control(b.get('owner', ''))\n    if b.get('action') == 'release':\n        return runtime.release_control(b.get('owner', ''))\n    raise ValueError('action must be acquire or release')",

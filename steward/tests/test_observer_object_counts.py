@@ -63,6 +63,48 @@ def test_a_wall_cannot_take_the_bottles_match(monkeypatch):
     assert result["maxPositionErrorM"] == pytest.approx(0.30)
 
 
+def test_report_max_recall_uses_only_defined_scores(monkeypatch):
+    targets = [truth("wall", "wall", 0)]
+    observer = observer_with_truth(monkeypatch, targets)
+    ingest(observer, [observation("wall", "wall", "environment", 0)])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] is None
+    assert report["maxRecall"] is None
+
+    targets.extend([truth("cup", "cup", 1), truth("bottle", "pill_bottle", 2)])
+    ingest(observer, [])
+    assert observer.report()["w:robot-1"]["maxRecall"] == 0.0
+
+    ingest(observer, [observation("cup", "cup", "object", 1)])
+    assert observer.report()["w:robot-1"]["maxRecall"] == 0.5
+
+    ingest(observer, [])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] == 0.0
+    assert report["maxRecall"] == 0.5
+
+    targets.clear()
+    ingest(observer, [])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] is None
+    assert report["maxRecall"] == 0.5
+
+
+def test_report_distinguishes_rejected_frames_from_frames_without_objects(monkeypatch):
+    observer = observer_with_truth(monkeypatch, [truth("wall", "wall", 0)])
+    wall = observation("wall", "wall", "environment", 0)
+    ingest(observer, [dict(wall, id="w:wall")])
+    report = observer.report()["w:robot-1"]
+    assert report["leaks"] == 1
+    assert report["latest"] is None
+    assert report["maxRecall"] is None
+
+    ingest(observer, [wall])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] is None
+    assert report["maxRecall"] is None
+
+
 def test_only_matched_objects_contribute_to_quality_metrics(monkeypatch):
     observer = observer_with_truth(monkeypatch, [truth("cup", "cup", 0),
                                                 truth("bottle", "pill_bottle", 2)])

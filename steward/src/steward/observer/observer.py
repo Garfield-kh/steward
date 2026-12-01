@@ -182,7 +182,7 @@ class Observer:
                     "leaks": sum(1 for h in hist if "leak" in h),
                     "first": _brief(first),
                     "latest": _brief(scored[-1] if scored else None),
-                    "maxRecall": max((h["recall"] or 0) for h in scored) if scored else None,
+                    "maxRecall": max((h["recall"] for h in scored if h["recall"] is not None), default=None),
                 }
             return out
 

@@ -144,6 +144,16 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
+## Compare Git revisions
+
+From the repository root, set `[a].commit` and `[b].commit` in a [TOML comparison config](config/examples/batch-ab.toml). Both commits must provide `steward batch`. The runner exports each commit to its own temporary directory and validates that both versions select the same scenes, seed, and time limit.
+
+```sh
+steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
+```
+
+Remove `--dry-run` to run the two batches sequentially with the installed Ego Harness. Both commits must match its `steward/dsh` tree. The default selects training and validation. Set `splits = ["validation"]` to run validation alone. `report.json` pairs each scene's results under the data root's `ab/` directory.
+
 ## Windows
 
 Steward runs on Windows with the same commands: `uv sync` installs the `steward` executable under `.venv\Scripts`, and every `.sh` script has a PowerShell counterpart with the same name and arguments. If PowerShell refuses unsigned scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.

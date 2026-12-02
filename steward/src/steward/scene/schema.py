@@ -85,6 +85,22 @@ def primitive(
     return g
 
 
+def mesh(
+    ref: str,
+    at: dict | None = None,
+    rgba: list[float] | None = None,
+    texture: str | None = None,
+) -> dict:
+    """Triangle mesh. ``ref`` is a local mesh file. ``texture`` is a PNG placed with the mesh's
+    own texture coordinates."""
+    g = {"kind": "mesh", "ref": str(ref), "pose": at or pose()}
+    if rgba is not None:
+        g["rgba"] = [float(c) for c in rgba]
+    if texture is not None:
+        g["texture"] = str(texture)
+    return g
+
+
 @dataclass
 class Link:
     id: str

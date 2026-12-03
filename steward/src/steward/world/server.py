@@ -464,7 +464,8 @@ class StewardHost:
             ("POST", "/wca/episode"): guard(episode),
             ("GET", "/wca/render"): guard(render),
             ("GET", "/observer/latest"): guard(lambda q, b: self.observer.latest),
-            ("GET", "/observer/report"): guard(lambda q, b: self.observer.report()),
+            ("GET", "/observer/report"): guard(
+                lambda q, b: self.observer.report(continuity=q.get("continuity") == "1")),
             ("GET", "/assets/generators"): guard(lambda q, b: {"generators": a.generators()}),
             ("GET", "/assets"): guard(lambda q, b: {"assets": a.library.search(q.get("query"), q.get("category"))}),
             ("GET", "/assets/get"): guard(lambda q, b: a.library.get(q["name"], q.get("version"))),

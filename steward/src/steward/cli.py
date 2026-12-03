@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from steward.embodiments import EMBODIMENTS
+from steward.net import HttpError
 from steward.phases import LATEST_PHASE, PHASES, load_misnames
 from steward.world.chat import TURN_BUDGET_S
 
@@ -181,7 +182,7 @@ def _require_free(ports: dict[str, int]) -> None:
 
 def _chat_config(args):
     """Operator chat for the console: the steward-local DSH launcher, the World Harness home and
-    the robot's Ego Harness home. ``steward up`` fills in its own Ego API address after start."""
+    the robot's Ego Harness home. The host binds the Ego API after checking its identity."""
     from steward.world.chat import ChatConfig
 
     world, robot = getattr(args, "world_harness", None), getattr(args, "robot_harness", None)
@@ -192,23 +193,34 @@ def _chat_config(args):
     _dsh = _dsh_bin / ("dsh.CMD" if os.name == "nt" and (_dsh_bin / "dsh.CMD").exists() else "dsh")
     return ChatConfig(dsh=_dsh, cwd=STEWARD_DIR,
                       env_file=STEWARD_DIR / ".env", world_home=Path(world) if world else None,
-                      robot_home=Path(robot) if robot else None, ego_api=getattr(args, "ego_api", None),
+                      robot_home=Path(robot) if robot else None,
                       timeout_s=getattr(args, "turn_budget_s", TURN_BUDGET_S))
 
 
 def cmd_world(args) -> int:
     run_dir = Path(args.root) / "runs" / time.strftime("%Y%m%d-%H%M%S")
     host = _host(args, run_dir)
+    stop_discovery = threading.Event()
+
+    def discover_ego() -> None:
+        last_error = None
+        while not stop_discovery.is_set():
+            try:
+                host.refresh_external_ego_api(args.ego_api)
+            except (HttpError, OSError) as error:
+                message = str(error)
+                if message != last_error:
+                    print(f"steward world: waiting for Ego API: {message}", file=sys.stderr, flush=True)
+                last_error = message
+            else:
+                last_error = None
+            stop_discovery.wait(1)
+
     if args.ego_api:
-        # Whatever body this scenario has: its robots are the scenario's, not a fixed id.
-        robot = next(iter(host.scenario["robots"]), None)
-        if robot is None:
-            raise SystemExit("steward world: the scenario has no robots, so there is no robot to attach an Ego API to")
-        host.attach_ego_api(robot, args.ego_api,
-                            skills=EMBODIMENTS[host.embodiments[robot]["id"]]["skills"] if host.embodiments[robot]["registered"] else False)
+        threading.Thread(target=discover_ego, name="external-ego-discovery", daemon=True).start()
     print(json.dumps({"console": f"{host.wca.url}/console", "wca": host.wca.url, "robots": {k: v.url for k, v in host.robot_servers.items()},
                       "runDir": str(run_dir)}), flush=True)
-    _wait_forever([host.stop], host.pump)
+    _wait_forever([stop_discovery.set, host.stop], host.pump)
     return 0
 
 
@@ -228,14 +240,14 @@ def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float 
     from steward.ego.server import ego_api
 
     link = RobotLink(robot_url)
-    link.require_body(body)
+    identity = link.require_body(body)
     setup = prepare_body(body)
     setup.config.localization_config = localization_config
     setup.config.localization_apply = localization_apply
     runtime = EgoRuntime(link, setup.model, setup.config, out_dir=out_dir, segmenter=segmenter,
                          arm=setup.arm)
     runtime.start()
-    api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s).start()
+    api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity).start()
     return runtime, api
 
 
@@ -259,10 +271,10 @@ def cmd_cobot_ego(args) -> int:
 
     out_dir = Path(args.out_dir) if args.out_dir else Path(args.root) / "ego" / "observations"
     mission_kwargs = json.loads(args.mission_config) if args.mission_config else {}
-    runtime = CobotEgoRuntime(RobotLink(args.robot_url), task=args.task, out_dir=out_dir,
-                              mission_kwargs=mission_kwargs)
+    link = RobotLink(args.robot_url)
+    runtime = CobotEgoRuntime(link, task=args.task, out_dir=out_dir, mission_kwargs=mission_kwargs)
     api = cobot_ego_api(runtime.estimator, port=args.api_port, bind_wait_s=args.bind_wait,
-                        live=runtime.proprioception)
+                        live=runtime.proprioception, robot_id=link.identity()["robotId"])
     # The first line is the contract with the launcher: everything after it is the runtime's own.
     print(json.dumps({"egoApi": api.url, "robot": args.robot_url, "mission": args.task}), flush=True)
     runtime.start()
@@ -449,14 +461,13 @@ class EgoSupervisor:
                 proc = _EgoProcess(self.args, host.robot_servers[rid].url, self.run_dir / f"ego-{rid.removeprefix('w:')}",
                                    embodiment=body["id"], api_port=self.args.api_port if not self.procs else 0,
                                    task=task, mission_config=mission_config)
+                try:
+                    host.attach_ego_api(rid, proc.url)
+                except (HttpError, OSError):
+                    proc.stop()
+                    raise
                 self.procs[rid] = proc
-                host.attach_ego_api(rid, proc.url, skills=EMBODIMENTS[body["id"]]["skills"])
-            if host.chat.config is not None:
-                host.chat.config.ego_api = self.primary_url()
             return {rid: proc.url for rid, proc in self.procs.items()}
-
-    def primary_url(self) -> str | None:
-        return next((proc.url for proc in self.procs.values()), None)
 
     def check(self) -> None:
         with self._lock:
@@ -490,9 +501,10 @@ def cmd_up(args) -> int:
         host.on_episode_loaded = lambda: egos.reconcile(host)
         host.before_episode_reset = lambda: egos.retire(host)
         host.start()
-        primary = next(iter(host.scenario["robots"]), None)
+        target = host.primary_ego
+        primary = target.identity.robot_id if target else next(iter(host.scenario["robots"]), None)
         print(json.dumps({"console": f"{host.wca.url}/console", "wca": host.wca.url,
-                          "robot": host.robot_servers[primary].url if primary else None, "egoApi": egos.primary_url(),
+                          "robot": host.robot_servers[primary].url if primary else None, "egoApi": target.url if target else None,
                           "robots": {rid: {"url": host.robot_servers[rid].url, "embodiment": body["id"],
                                            "egoApi": host.ego_apis.get(rid)} for rid, body in host.embodiments.items()},
                           "runDir": str(run_dir), "task": host.scenario["task"]}, ensure_ascii=False), flush=True)
@@ -651,10 +663,11 @@ def _cobot_harness(args) -> int:
     host.on_episode_loaded = lambda: egos.reconcile(host)
     host.before_episode_reset = lambda: egos.retire(host)
     host.start()
-    primary = next(iter(host.scenario["robots"]), None)
+    target = host.primary_ego
+    primary = target.identity.robot_id if target else next(iter(host.scenario["robots"]), None)
     print(json.dumps({"console": f"{host.wca.url}/console", "wca": host.wca.url,
                       "robot": host.robot_servers[primary].url if primary else None,
-                      "egoApi": egos.primary_url(),
+                      "egoApi": target.url if target else None,
                       "task": host.scenario["task"], "phase": host.phase,
                       "chat": bool(host.chat.agents), "dispatchTask": True, "driver": "ego-harness",
                       "runDir": str(run_dir)}, ensure_ascii=False), flush=True)
@@ -688,11 +701,9 @@ def _cobot_scripted(args) -> int:
     skills = CobotSkills(command=lambda cmd: sim.command(robot_id, cmd), state=lambda: sim.sensors(robot_id))
     est = EgoEstimator(robot_model=cobot_magic().to_dict())
     rgbd = phase_modules(host.phase)["perception"] == "rgbd"
-    ego = cobot_ego_api(est, port=0, live=lambda: sim.proprioception(robot_id), skills=skills)
+    ego = cobot_ego_api(est, port=0, live=lambda: sim.proprioception(robot_id), skills=skills, robot_id=robot_id)
     board = ego.cobot_view
-    host.attach_ego_api(robot_id, ego.url, skills=True)
-    if host.chat.config is not None:
-        host.chat.config.ego_api = ego.url
+    host.attach_ego_api(robot_id, ego.url)
 
     def sensed_frame() -> dict:
         return decode_rgbd(sim.rgbd(robot_id, "wide_camera")) if rgbd else sim.sensors(robot_id)

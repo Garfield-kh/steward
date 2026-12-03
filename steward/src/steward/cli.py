@@ -3,6 +3,8 @@
     steward build-kitchen            generate, validate and publish the Phase 0 kitchen
     steward build-toy-assembly       two tables of disassembled airplane and car toys with screws
     steward build-screw-board        table with a four-hole board, four screws, and a screwdriver
+    steward import-mjcf              import a LIBERO/RoboCasa-style MJCF object into the asset library
+    steward compose-scene            compose a scene (and optionally a scenario) from library assets
     steward world                    run WSim + Observer + WCA + robot ports
     steward ego                      run the mobile robot's Ego Runtime + Ego API
     steward cobot-ego                run the Cobot Magic twin's Ego Runtime + Ego API (+ its scripted mission)
@@ -103,6 +105,53 @@ def cmd_import_usd(args) -> int:
         paths[kind].parent.mkdir(parents=True, exist_ok=True)
         paths[kind].write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(report | {"scenario": args.name}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_import_mjcf(args) -> int:
+    """Import an MJCF object and publish it to the data root's asset library."""
+    from steward.assets.mjcf_object import MjcfImportError, import_mjcf_object
+    from steward.authoring.service import AuthoringService
+
+    if not args.name or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for c in args.name):
+        raise SystemExit("import-mjcf: name must contain only letters, digits, hyphens and underscores")
+    root = Path(args.root).resolve()
+    service = AuthoringService(root)
+    try:
+        service.library.get(args.name)
+    except KeyError:
+        pass  # A new name is the only accepted case.
+    else:
+        raise SystemExit(f"import-mjcf: asset {args.name!r} already exists; choose a new --name")
+    try:
+        report = import_mjcf_object(Path(args.source), root / "imports" / args.name, category=args.category,
+                                    mass=args.mass, affordances=args.affordance or ["graspable"],
+                                    friction=args.friction, attribution=args.attribution, license=args.license)
+    except MjcfImportError as exc:
+        raise SystemExit(f"import-mjcf: {exc}") from exc
+    template = json.loads(Path(report["template"]).read_text(encoding="utf-8"))
+    meta = {"importer": "import-mjcf", "source": report["source"], "sha256": report["sha256"],
+            "attribution": args.attribution, "license": args.license, "report": str(root / "imports" / args.name / "report.json")}
+    published = service.publish_asset(args.name, template, meta=meta)
+    print(json.dumps(report | {"name": args.name, "version": published["version"], "previews": published["previews"]},
+                     indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_compose_scene(args) -> int:
+    """Compose a scene from library assets and, when the spec names robots, save its scenario."""
+    from steward.authoring.service import AuthoringError, AuthoringService
+
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    scenario = spec.pop("scenario", None)
+    service = AuthoringService(Path(args.root).resolve())
+    try:
+        result = service.compose_scene(spec)
+        if scenario is not None:
+            result["scenario"] = service.save_scenario({"name": spec["name"], "scene": spec["name"], **scenario})
+    except (AuthoringError, KeyError) as exc:
+        raise SystemExit(f"compose-scene: {exc}") from exc
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1031,6 +1080,19 @@ def main(argv: list[str] | None = None) -> int:
     usd.add_argument("--inertia-from-bounds", action="store_true", help="estimate missing inertias from uniform link bounding boxes")
     usd.add_argument("--drive-frequency", type=float, help="replace source gains with critically damped position drives at this frequency (Hz)")
     usd.set_defaults(fn=cmd_import_usd)
+    mjcf = sub.add_parser("import-mjcf", help="import a rigid MJCF object (LIBERO/RoboCasa layout) into the asset library")
+    mjcf.add_argument("source", help="object MJCF file (.xml)")
+    mjcf.add_argument("--name", required=True, help="new asset name")
+    mjcf.add_argument("--category", required=True, help="World State category, e.g. bowl or kettle")
+    mjcf.add_argument("--mass", type=float, required=True, help="object mass in kg")
+    mjcf.add_argument("--affordance", action="append", help="link affordance; repeatable; default: graspable")
+    mjcf.add_argument("--friction", type=float, default=0.9, help="sliding friction replacing the source contact parameters")
+    mjcf.add_argument("--attribution", help="attribution text recorded with the asset, e.g. 'RoboCasa (lightwheel), CC BY 4.0'")
+    mjcf.add_argument("--license", help="license identifier recorded with the asset, e.g. CC-BY-4.0")
+    mjcf.set_defaults(fn=cmd_import_mjcf)
+    compose = sub.add_parser("compose-scene", help="compose a scene from library assets; an optional 'scenario' key saves a scenario")
+    compose.add_argument("spec", help="JSON scene spec: name, entities, regions, optional scenario {robots, task, ...}")
+    compose.set_defaults(fn=cmd_compose_scene)
     sub.add_parser("build-kitchen").set_defaults(fn=cmd_build_kitchen)
     sub.add_parser("build-toy-assembly").set_defaults(fn=cmd_build_toy_assembly)
     sub.add_parser("build-screw-board").set_defaults(fn=cmd_build_screw_board)

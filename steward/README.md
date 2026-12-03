@@ -78,7 +78,34 @@ Choose Cobot Magic or Steward in the console body selector, select `merom-house`
 
 `up` starts the Ego Runtime and connects its perception reports and view to the console. Each episode's first successful perception update is reported immediately, including with `--freeze-idle`; later reports follow the configured cadence, and idle waits do not trigger the 60-second motion timeout. Enable **World: object labels** and **Ego: object labels** below the previews to show category names. An unknown task role leaves the perceived category visible. Phase 0 provides ideal detections; recall counts matched objects against all 105 house objects, including rooms outside the cameras' view. These metrics do not measure a learned vision model's accuracy.
 
-Local mesh geometry uses `kind: "mesh"` and a file `ref` in either the visual or collision list. Collision meshes require `link.inertial.value` with positive `mass`, three positive `diagonal` moments and a `pose`; visual meshes remain non-colliding and massless.
+Local mesh geometry uses `kind: "mesh"` and a file `ref` in either the visual or collision list, with an optional mesh `scale` and, for UV-mapped meshes, a PNG or JPEG `textureFile`. Collision meshes require `link.inertial.value` with positive `mass`, three positive `diagonal` moments and a `pose`; visual meshes remain non-colliding and massless.
+
+## Import an MJCF object
+
+`import-mjcf` converts one rigid object in the LIBERO or RoboCasa MJCF layout into a library asset, keeping its textured visual meshes and its source collision decomposition (boxes or convex meshes). From `steward/`:
+
+```sh
+.venv/bin/steward import-mjcf assets/open-objects/robocasa/lightwheel/kettle/Kettle003/model.xml --name robocasa-kettle \
+  --category kettle --mass 0.8 --affordance graspable --affordance container \
+  --attribution 'RoboCasa lightwheel objects' --license CC-BY-4.0
+.venv/bin/steward compose-scene my-kitchen.json
+.venv/bin/steward world --scenario my-kitchen
+```
+
+Import writes `template.json`, copied meshes and textures and `report.json` under `var/steward/imports/<name>/`, then publishes the asset to the library with its previews. Existing names are refused, and mesh references are absolute, so keep the directory in place. The source is rejected, with nothing written, when it has joints, rotated bodies, non-quaternion orientations, or geoms other than visual meshes and box or mesh collisions. The template origin lies under the centre of the visual bounds at the height of the lowest collision point. The mass is the given one, inertia is a uniform box over the visual bounds, and source contact parameters are replaced by `--friction`. Record the source license and attribution with `--license` and `--attribution`; LIBERO and RoboCasa assets are CC BY 4.0.
+
+`compose-scene` places library assets as the World Harness does: each entity gives `asset` and either `at` or `on` with an `offset`, and the scene must pass settling. An optional `scenario` object with `robots` and `task` saves a scenario of the same name:
+
+```json
+{"name": "my-kitchen",
+ "entities": [{"id": "w:room", "asset": "kitchen-room", "at": {"x": 0, "y": 0}},
+              {"id": "w:counter-1", "asset": "counter", "at": {"x": 0, "y": 2.18}},
+              {"id": "w:kettle", "asset": "robocasa-kettle", "on": "w:counter-1", "offset": [-0.5, 0]},
+              {"id": "w:robot-1", "asset": "steward-bot", "at": {"x": -1.8, "y": -1.2}}],
+ "scenario": {"robots": ["w:robot-1"], "task": "把水壶放到桌上。"}}
+```
+
+Run `build-kitchen` first for the kitchen assets. [assets/open-objects](assets/open-objects/README.md) holds ten LIBERO and RoboCasa objects and a script that imports them all. The `phase1-sam` vocabulary names kettles, pots, trays and baskets.
 
 ## Import a USD robot
 

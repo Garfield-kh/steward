@@ -183,6 +183,102 @@ def cabinet_mesh(width: float, depth: float, height: float) -> dict:
     return mesh(str(obj), pose([0, 0, 0], quat_from_yaw(-math.pi / 2)), [1.0, 1.0, 1.0, 1.0], str(png))
 
 
+def split_drawer_front(asset: str, size: tuple[float, float, float], yaw: float,
+                       opening: tuple[float, float, float, float], origin: tuple[float, float, float]) -> tuple[dict, dict]:
+    """Cut one drawer opening out of a fitted cabinet scan.
+
+    The scan is a solid block on the carcass, so a sliding joint never moves the picture.
+    Triangles on the front of ``opening`` become a mesh in the drawer link: ``origin`` is the
+    joint origin in the cabinet, and the returned mesh pose is the identity, so the photo front
+    rides the slide. Triangles filling the opening behind that skin are dropped, which leaves a
+    hole the moving drawer shows through. At slide position 0 the front sits back in the hole.
+    ``opening`` is ``(y0, y1, z0, z1)`` in the cabinet frame. ``size`` is the fitted
+    ``(width, depth, height)`` and ``yaw`` is the carcass mesh yaw.
+    """
+    y0, y1, z0, z1 = opening
+    tag = (f"{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}"
+           f"-{y0:.3f}-{y1:.3f}-{z0:.3f}-{z1:.3f}")
+    shell_path = _POLY / "fitted" / f"{asset}-shell-{tag}.obj"
+    front_path = _POLY / "fitted" / f"{asset}-front-{tag}.obj"
+    png = str(_POLY / asset / f"{asset}.png")
+    if not (shell_path.is_file() and front_path.is_file()):
+        fitted = _fit(_POLY, asset, size)
+        verts, uvs, faces = _parse_obj(fitted)
+        entity = [_rotate(v, yaw) for v in verts]
+        front_x = max(p[0] for p in entity)
+        back_x = min(p[0] for p in entity) + 0.04
+        shell_faces, front_faces = [], []
+        for corners in faces:
+            xs, ys, zs = zip(*(entity[vi - 1] for vi, _ in corners))
+            cx, cy, cz = sum(xs) / len(xs), sum(ys) / len(ys), sum(zs) / len(zs)
+            in_opening = y0 <= cy <= y1 and z0 <= cz <= z1 and cx > back_x
+            if in_opening and cx > front_x - 0.045:
+                front_faces.append(corners)
+            elif not in_opening:
+                shell_faces.append(corners)
+        if not front_faces or not shell_faces:
+            raise ValueError(f"{asset}: drawer opening {opening} did not cut a front out of the scan")
+        _write_obj(shell_path, verts, uvs, shell_faces, None)
+        _write_obj(front_path, verts, uvs, front_faces, lambda v: _sub(_rotate(v, yaw), origin))
+    shell = mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png)
+    front = mesh(str(front_path), pose(), [1.0, 1.0, 1.0, 1.0], png)
+    return shell, front
+
+
+def _rotate(v: tuple[float, float, float], yaw: float) -> tuple[float, float, float]:
+    c, s = math.cos(yaw), math.sin(yaw)
+    x, y, z = v
+    return (x * c - y * s, x * s + y * c, z)
+
+
+def _sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _parse_obj(path: Path) -> tuple[list[tuple[float, float, float]], list[str], list[list[tuple[int, int | None]]]]:
+    verts: list[tuple[float, float, float]] = []
+    uvs: list[str] = []
+    faces: list[list[tuple[int, int | None]]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("v "):
+            x, y, z = (float(n) for n in line.split()[1:4])
+            verts.append((x, y, z))
+        elif line.startswith("vt "):
+            uvs.append(line)
+        elif line.startswith("f "):
+            corners = []
+            for tok in line.split()[1:]:
+                parts = tok.split("/")
+                ti = int(parts[1]) if len(parts) > 1 and parts[1] else None
+                corners.append((int(parts[0]), ti))
+            faces.append(corners)
+    return verts, uvs, faces
+
+
+def _write_obj(path: Path, verts: list[tuple[float, float, float]], uvs: list[str],
+               faces: list[list[tuple[int, int | None]]],
+               transform) -> None:
+    remap: dict[int, int] = {}
+    used: list[tuple[float, float, float]] = []
+    lines: list[str] = []
+    face_lines: list[str] = []
+    for corners in faces:
+        tokens = []
+        for vi, ti in corners:
+            if vi not in remap:
+                remap[vi] = len(used) + 1
+                used.append(verts[vi - 1])
+            tokens.append(f"{remap[vi]}/{ti}" if ti else str(remap[vi]))
+        face_lines.append("f " + " ".join(tokens))
+    for v in used:
+        x, y, z = transform(v) if transform else v
+        lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
+    lines.extend(uvs)
+    lines.extend(face_lines)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _surface_box(size: tuple[float, float, float], tile: float) -> Path:
     """A box centred on the origin. Each face carries its own texture coordinates, in metres."""
     dest = _POLY / "surfaces" / f"box-{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}-{tile:.2f}.obj"

@@ -453,11 +453,10 @@ def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, 
     total_volume = sum(volumes) or 1.0
     body_name = body.get("name")
     mesh_pictures = [g for g in visual if g.get("kind") == "mesh"]
-    # One rigid scan can be the contact surface. A convex hull would fill a bowl and the space
-    # under a table, so the geom is an SDF. A link that also draws boxes (a drawer) keeps those
-    # boxes: the scan is only the front. An articulated body keeps its primitives too, because one
-    # scan cannot follow the moving piece.
-    mesh_is_the_contact = (len(ent.rigid.links) == 1 and bool(mesh_pictures)
+    # A single stand-in primitive can be replaced by the scan. Several primitives are the real
+    # support: a table's top and legs, a mug handle, a glass stem. The distance field of those
+    # scans bulges through the floor and throws the free body out of the room.
+    mesh_is_the_contact = (len(ent.rigid.links) == 1 and len(collision) == 1 and bool(mesh_pictures)
                            and not any(g.get("kind") != "mesh" for g in visual))
     for k, g in enumerate(collision):
         attrs = _geom_attrs(g, textures, appearance)

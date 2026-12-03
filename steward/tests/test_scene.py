@@ -6,6 +6,7 @@ import mujoco
 import pytest
 
 from steward.assets.generators import GENERATORS, steward_bot
+from steward.scene.extent import entity_obb
 from steward.scene.mjcf import build_mjcf
 from steward.scene.schema import Entity, Link, RigidTree, SceneState, exact, pose, primitive
 from steward.scene.validate import validate_ego, validate_world
@@ -95,6 +96,7 @@ def test_textured_contact_follows_the_mesh_and_flat_keeps_the_primitive():
         data = mujoco.MjData(model)
         model.opt.gravity[:] = 0
         build.apply_initial(model, data)
+        assert all(size > 0 for size in entity_obb(model, data, build.names["w:bowl"]).size)
         kinds = model.geom_type
         cylinder = next(i for i in range(model.ngeom) if kinds[i] == mujoco.mjtGeom.mjGEOM_CYLINDER)
         sdf = [i for i in range(model.ngeom) if kinds[i] == mujoco.mjtGeom.mjGEOM_SDF]
@@ -132,6 +134,29 @@ def test_textured_contact_follows_the_mesh_and_flat_keeps_the_primitive():
     assert boxes and all(model.geom_contype[g] == 1 for g in boxes)
     assert not any(model.geom_type[g] == mujoco.mjtGeom.mjGEOM_SDF and model.geom_bodyid[g] == carcass
                    for g in range(model.ngeom))
+
+
+def test_textured_table_keeps_its_legs_and_holds_a_bowl():
+    """The scanned table's distance field bulges into the floor, so the legs stay the contact."""
+    table = GENERATORS["dining_table"]()
+    table.id = "w:table"
+    bowl = GENERATORS["bowl"]()
+    bowl.id = "w:bowl"
+    bowl.pose.value["p"] = [0.1, 0.0, 0.75]
+    room = GENERATORS["building"](width=3.0, depth=3.0, height=1.0)
+    room.id = "w:room"
+    build = build_mjcf(SceneState(mode="world", entities=[room, table, bowl]), appearance="textured")
+    table_body = build.xml.split('name="w:table/body"', 1)[1].split("</body>", 1)[0]
+    assert 'type="sdf"' not in table_body and 'type="box"' in table_body
+    model = build.compile()
+    data = mujoco.MjData(model)
+    build.apply_initial(model, data)
+    for _ in range(800):
+        mujoco.mj_step(model, data)
+    table_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "w:table/body")
+    bowl_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "w:bowl/body")
+    assert data.xpos[table_id][2] == pytest.approx(0.0, abs=0.02)
+    assert data.xpos[bowl_id][2] == pytest.approx(0.75, abs=0.05)
 
 
 def test_textured_appearance_dresses_furniture_and_casts_a_key_light():

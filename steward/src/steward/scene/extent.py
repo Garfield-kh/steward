@@ -33,6 +33,7 @@ _CYLINDER = int(mujoco.mjtGeom.mjGEOM_CYLINDER)
 _CAPSULE = int(mujoco.mjtGeom.mjGEOM_CAPSULE)
 _PLANE = int(mujoco.mjtGeom.mjGEOM_PLANE)
 _MESH = int(mujoco.mjtGeom.mjGEOM_MESH)
+_SDF = int(mujoco.mjtGeom.mjGEOM_SDF)
 
 
 def _geom_half_extents(model: mujoco.MjModel, gid: int) -> np.ndarray:
@@ -69,7 +70,7 @@ def entity_obb(model: mujoco.MjModel, data: mujoco.MjData, names: EntityNames,
             continue
         r_g = data.geom_xmat[gid].reshape(3, 3)
         p_g = data.geom_xpos[gid]
-        if model.geom_type[gid] == _MESH:
+        if int(model.geom_type[gid]) in (_MESH, _SDF):
             center, half = model.geom_aabb[gid, :3], model.geom_aabb[gid, 3:]
             p_g = p_g + r_g @ center
         else:

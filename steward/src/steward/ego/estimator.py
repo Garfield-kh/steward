@@ -640,6 +640,7 @@ class EgoEstimator:
 
     # ----------------------------------------------------------------- update
     def update(self, frame: dict) -> None:
+        """Fuse one detection frame, giving the held object first claim on matching detections at the gripper."""
         self._note_perception(frame['stamp'])
         self.stamp = float(frame["stamp"])
         self.posed = True
@@ -707,7 +708,7 @@ class EgoEstimator:
             # the held track, one per camera, ahead of the nearest-first race: letting a free
             # track win them keeps a phantom alive beside the load (a held car body fed one at its
             # old dock spot for minutes, and the ids changed hands every pick+align cycle).
-            for k, (det, pos, _yaw, _sigma) in enumerate(measurements):
+            for k, (det, pos, *_) in enumerate(measurements):
                 cam = camera_of[k]
                 if held.id in seen_by[cam] or not compatible(det["category"], held.perceived_category):
                     continue

@@ -216,21 +216,46 @@ class _Textures:
 
     element: ET.Element
     files: dict[str, bytes] = field(default_factory=dict)
-    materials: dict[tuple[str, tuple[float, ...]], str] = field(default_factory=dict)
-    meshes: dict[str, str] = field(default_factory=dict)
+    materials: dict[tuple, str] = field(default_factory=dict)
+    meshes: dict[tuple, str] = field(default_factory=dict)
 
-    def mesh(self, ref: str) -> str:
-        """Load a local mesh once per compilation, retaining its bytes in the build."""
-        if ref not in self.meshes:
+    def mesh(self, ref: str, scale: list[float] | None = None) -> str:
+        """Load a local mesh once per compilation, retaining its bytes in the build.
+
+        ``scale`` is the MuJoCo mesh asset scale (applied when the mesh is loaded). The cache
+        key includes scale so the same file can appear at two sizes in one model.
+        """
+        key = (ref, tuple(float(s) for s in scale) if scale is not None else None)
+        if key not in self.meshes:
             path = Path(ref)
             content = path.read_bytes()
-            name = "mesh-" + hashlib.sha256(content).hexdigest() + "-" + path.suffix.lstrip(".")
+            digest = hashlib.sha256(content + repr(key[1]).encode()).hexdigest()
+            name = "mesh-" + digest + "-" + path.suffix.lstrip(".")
             filename = name + path.suffix
             if filename not in self.files:
                 self.files[filename] = content
-                ET.SubElement(self.element, "mesh", name=name, file=filename)
-            self.meshes[ref] = name
-        return self.meshes[ref]
+                attrs = {"name": name, "file": filename}
+                if scale is not None:
+                    attrs["scale"] = _fmt(scale)
+                ET.SubElement(self.element, "mesh", **attrs)
+            self.meshes[key] = name
+        return self.meshes[key]
+
+    def texture_2d(self, path: str) -> str:
+        """Register a 2D image as a MuJoCo material for UV-mapped mesh geoms; return its name."""
+        content = Path(path).read_bytes()
+        digest = hashlib.sha256(content).hexdigest()[:16]
+        key = ("tex2d", digest)
+        if key in self.materials:
+            return self.materials[key]
+        suffix = Path(path).suffix.lower() or ".png"
+        filename = f"tex2d-{digest}{suffix}"
+        self.files[filename] = content
+        name = f"m{len(self.materials)}"
+        ET.SubElement(self.element, "texture", name=name, type="2d", file=filename)
+        ET.SubElement(self.element, "material", name=name, texture=name, rgba="1 1 1 1")
+        self.materials[key] = name
+        return name
 
     def finish(self, rgba: list[float]) -> str | None:
         """Material name for a procedural finish of ``rgba``, or ``None`` when it stays flat."""
@@ -483,8 +508,13 @@ if _assembly_enabled():
 def _geom_attrs(g: dict, textures: _Textures, appearance: str) -> dict:
     if g["kind"] == "mesh":
         at = g.get("pose") or {"p": [0, 0, 0], "q": [1, 0, 0, 0]}
-        return {"type": "mesh", "mesh": textures.mesh(g["ref"]), "pos": _fmt(at["p"]),
-                "quat": _fmt(at["q"]), "rgba": _fmt(g.get("rgba", [0.7, 0.7, 0.7, 1]))}
+        attrs = {"type": "mesh", "mesh": textures.mesh(g["ref"], g.get("scale")),
+                 "pos": _fmt(at["p"]), "quat": _fmt(at["q"])}
+        if "textureFile" in g:
+            attrs["material"] = textures.texture_2d(g["textureFile"])
+        else:
+            attrs["rgba"] = _fmt(g.get("rgba", [0.7, 0.7, 0.7, 1]))
+        return attrs
     if g["kind"] != "primitive":
         raise NotImplementedError(f"{g['kind']} geometry is not simulated in Phase 0")
     shape, size = g["shape"], g["size"]

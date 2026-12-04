@@ -78,7 +78,34 @@ AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿�
 
 `up` 启动 Ego Runtime，将其感知报告和视图接入控制台。每个 Episode 的首个成功感知结果立即上报，启用 `--freeze-idle` 时也如此；后续报告保持配置的周期，空闲等待不会触发动作的 60 秒超时。勾选预览下方的 **World：物体标签** 和 **Ego：物体标签** 即可显示类别名称。任务角色未知时仍显示感知类别。Phase 0 提供理想检测；召回率以全屋 105 个物体为分母，包括相机视野外的其他房间。这些指标不代表学习式视觉模型的识别准确率。
 
-本地网格几何在视觉或碰撞列表中使用 `kind: "mesh"` 和文件 `ref`。碰撞网格要求 `link.inertial.value` 提供正数 `mass`、三个正数 `diagonal` 惯性矩和 `pose`；视觉网格不参与碰撞，也不增加质量。
+本地网格几何在视觉或碰撞列表中使用 `kind: "mesh"` 和文件 `ref`，可选网格 `scale`；带 UV 的网格可用 PNG 或 JPEG `textureFile`。碰撞网格要求 `link.inertial.value` 提供正数 `mass`、三个正数 `diagonal` 惯性矩和 `pose`；视觉网格不参与碰撞，也不增加质量。
+
+## 导入 MJCF 物体
+
+`import-mjcf` 把一个 LIBERO 或 RoboCasa MJCF 格式的刚体物体转换为资产库中的资产，保留带贴图的视觉网格和源资产自带的碰撞分解（盒子或凸网格）。在 `steward/` 下：
+
+```sh
+.venv/bin/steward import-mjcf assets/open-objects/robocasa/lightwheel/kettle/Kettle003/model.xml --name robocasa-kettle \
+  --category kettle --mass 0.8 --affordance graspable --affordance container \
+  --attribution 'RoboCasa lightwheel objects' --license CC-BY-4.0
+.venv/bin/steward compose-scene my-kitchen.json
+.venv/bin/steward world --scenario my-kitchen
+```
+
+导入在 `var/steward/imports/<name>/` 下写入 `template.json`、复制的网格与贴图以及 `report.json`，再把资产连同预览图发布到资产库。已存在的名称会被拒绝；网格引用是绝对路径，目录不要移动。源文件含关节、旋转的 body、非四元数朝向，或除视觉网格、盒子/网格碰撞以外的几何时会被拒绝，且不写任何输出。模板原点位于视觉包围盒中心正下方、最低碰撞点的高度。质量取给定值，惯性按视觉包围盒的均匀长方体估计，源接触参数由 `--friction` 替代。用 `--license` 和 `--attribution` 记录源许可与署名；LIBERO 和 RoboCasa 资产均为 CC BY 4.0。
+
+`compose-scene` 与 World Harness 一样摆放资产库中的资产：每个实体给出 `asset`，以及 `at` 或带 `offset` 的 `on`，场景必须通过稳定性检查。可选的 `scenario` 对象（含 `robots` 和 `task`）会保存同名场景任务：
+
+```json
+{"name": "my-kitchen",
+ "entities": [{"id": "w:room", "asset": "kitchen-room", "at": {"x": 0, "y": 0}},
+              {"id": "w:counter-1", "asset": "counter", "at": {"x": 0, "y": 2.18}},
+              {"id": "w:kettle", "asset": "robocasa-kettle", "on": "w:counter-1", "offset": [-0.5, 0]},
+              {"id": "w:robot-1", "asset": "steward-bot", "at": {"x": -1.8, "y": -1.2}}],
+ "scenario": {"robots": ["w:robot-1"], "task": "把水壶放到桌上。"}}
+```
+
+厨房资产需先运行 `build-kitchen` 生成。[assets/open-objects](assets/open-objects/README.zh.md) 收录了十个 LIBERO 和 RoboCasa 物体，以及一次导入全部物体的脚本。`phase1-sam` 词表包含 kettle、pot、tray 和 basket。
 
 ## 导入 USD 机器人
 

@@ -75,8 +75,8 @@ def _marble(at_z: float) -> Entity:
                   body=RigidTree(root=exact("free"), links=[link], joints=[]))
 
 
-def test_textured_contact_follows_the_mesh_and_flat_keeps_the_primitive():
-    """A point inside the pictured bowl misses the mesh and hits the old solid cylinder."""
+def test_textured_contact_keeps_the_fitted_primitive():
+    """Textured mode draws the scan but keeps fitted collision; SDF made the kitchen ~25× slower."""
     bowl = GENERATORS["bowl"]()
     bowl.id = "w:bowl"
     scene = SceneState(mode="world", entities=[bowl, _marble(0.03)])
@@ -85,11 +85,11 @@ def test_textured_contact_follows_the_mesh_and_flat_keeps_the_primitive():
     flat_body = flat.xml.split('name="w:bowl/body"', 1)[1].split("</body>", 1)[0]
     rich_body = rich.xml.split('name="w:bowl/body"', 1)[1].split("</body>", 1)[0]
     assert 'type="sdf"' not in flat.xml and 'type="cylinder"' in flat_body
-    assert 'type="sdf"' in rich_body and 'type="cylinder"' in rich_body
+    assert 'type="sdf"' not in rich_body and 'type="cylinder"' in rich_body and 'type="mesh"' in rich_body
     glass = GENERATORS["cup"]()
     glass.id = "w:g"
     glass_xml = build_mjcf(SceneState(mode="world", entities=[glass]), appearance="textured").xml
-    assert 'type="sdf"' in glass_xml and "<material " not in glass_xml
+    assert 'type="sdf"' not in glass_xml and "<material " not in glass_xml
 
     def settled(build: object) -> tuple[int, int, int]:
         model = build.compile()
@@ -105,7 +105,7 @@ def test_textured_contact_follows_the_mesh_and_flat_keeps_the_primitive():
     flat_contacts, flat_cylinder, flat_sdfs = settled(flat)
     rich_contacts, rich_cylinder, rich_sdfs = settled(rich)
     assert flat_contacts >= 1 and flat_cylinder == 1 and flat_sdfs == 0
-    assert rich_contacts == 0 and rich_cylinder == 0 and rich_sdfs == 1
+    assert rich_contacts >= 1 and rich_cylinder == 1 and rich_sdfs == 0
 
     bowl.pose.value["p"] = [0.0, 0.0, 0.2]
     room = GENERATORS["building"](width=2.0, depth=2.0, height=1.0)
@@ -118,9 +118,7 @@ def test_textured_contact_follows_the_mesh_and_flat_keeps_the_primitive():
         mujoco.mj_step(model, data)
     bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "w:bowl/body")
     assert data.xpos[bid][2] == pytest.approx(0.0, abs=0.01)
-    sdf = int(mujoco.mjtGeom.mjGEOM_SDF)
-    assert data.ncon > 0 and all(sdf in (int(model.geom_type[c.geom1]), int(model.geom_type[c.geom2]))
-                                 for c in data.contact)
+    assert data.ncon > 0
     scissors = GENERATORS["scissors"]()
     scissors.id = "w:cut"
     assert 'type="sdf"' not in build_mjcf(SceneState(mode="world", entities=[scissors]), appearance="textured").xml
@@ -132,12 +130,10 @@ def test_textured_contact_follows_the_mesh_and_flat_keeps_the_primitive():
     boxes = [g for g in range(model.ngeom)
              if model.geom_bodyid[g] == carcass and model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX]
     assert boxes and all(model.geom_contype[g] == 1 for g in boxes)
-    assert not any(model.geom_type[g] == mujoco.mjtGeom.mjGEOM_SDF and model.geom_bodyid[g] == carcass
-                   for g in range(model.ngeom))
 
 
 def test_textured_table_keeps_its_legs_and_holds_a_bowl():
-    """The scanned table's distance field bulges into the floor, so the legs stay the contact."""
+    """Furniture and tableware keep fitted contact under textured mode."""
     table = GENERATORS["dining_table"]()
     table.id = "w:table"
     bowl = GENERATORS["bowl"]()
@@ -147,7 +143,9 @@ def test_textured_table_keeps_its_legs_and_holds_a_bowl():
     room.id = "w:room"
     build = build_mjcf(SceneState(mode="world", entities=[room, table, bowl]), appearance="textured")
     table_body = build.xml.split('name="w:table/body"', 1)[1].split("</body>", 1)[0]
+    bowl_body = build.xml.split('name="w:bowl/body"', 1)[1].split("</body>", 1)[0]
     assert 'type="sdf"' not in table_body and 'type="box"' in table_body
+    assert 'type="sdf"' not in bowl_body and 'type="cylinder"' in bowl_body
     model = build.compile()
     data = mujoco.MjData(model)
     build.apply_initial(model, data)

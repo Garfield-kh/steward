@@ -27,7 +27,7 @@ else:
 from steward.assets.open_meshes import (
     airplane_mesh, bowl_mesh, chair_mesh, counter_mesh, cup_mesh, mug_mesh,
     perfume_mesh, pill_mesh, pistol_mesh, plate_mesh, scissors_mesh, screwdriver_mesh, sideboard_mesh,
-    split_drawer_front, surface_mesh, table_mesh, teddy_mesh, wine_glass_mesh,
+    scanned_drawer, split_drawer_front, surface_mesh, table_mesh, teddy_mesh, wine_glass_mesh,
 )
 from steward.scene.schema import Entity, Est, Joint, Link, RigidTree, exact, pose, primitive
 
@@ -182,14 +182,23 @@ def _drawer(parent: str, depth: float, opening_w: float, drawer_height: float, w
     return drawer, slide
 
 
-def _open_drawer_boxes(geoms: list[dict]) -> list[dict]:
-    """Drawer floor, sides and back, drawn only in the textured picture.
+def _open_drawer_boxes(geoms: list[dict], include_front: bool = False) -> list[dict]:
+    """Drawer cavity, drawn only in the textured picture.
 
-    The front panel and its handle stay collision-only: the scanned front replaces them, and
-    drawing both would fight. Flat mode never sees these, so the default picture is unchanged.
+    The front panel and its handle stay collision-only when a scanned front replaces them.
+    ``include_front`` draws that panel too, for a cupboard whose photo has no flat drawer face.
+    The cavity colour is unlisted, so textured mode does not paint it with birch grain.
+    Flat mode never sees these boxes.
     """
     front_x = max(g["pose"]["p"][0] for g in geoms)
-    return [{**g, "when": "textured"} for g in geoms if g["pose"]["p"][0] < front_x - 0.03]
+    cavity = [0.18, 0.13, 0.09, 1.0]
+    drawn = []
+    for geom in geoms:
+        if not include_front and geom["pose"]["p"][0] >= front_x - 0.03:
+            continue
+        rgba = geom["rgba"] if geom.get("rgba") == STEEL else cavity
+        drawn.append({**geom, "rgba": rgba, "when": "textured"})
+    return drawn
 
 
 def dining_table(width: float = 1.2, depth: float = 0.8, height: float = 0.75, mass: float = 25.0) -> Entity:
@@ -236,15 +245,12 @@ def cabinet_with_drawer(width: float = 0.6, depth: float = 0.5, height: float = 
         primitive("box", [wall, width, drawer_height], pose([-depth / 2 + wall / 2, 0, lower_h + drawer_height / 2]), CABINET_BLUE),
     ]
     origin = (wall / 2 + 0.005, 0.0, lower_h + 0.006)
-    shell, front = split_drawer_front(
-        "painted_cabinet", (width, depth, height), -math.pi / 2,
-        (-(width / 2 - wall - 0.005), width / 2 - wall - 0.005, lower_h + 0.008, lower_h + drawer_height - 0.008),
-        origin)
+    shell, front = scanned_drawer("nightstand", (width, depth, height), -math.pi / 2, origin)
     base = Link(id="carcass", name="carcass", geometry={
         "collision": carcass, "visual": [shell],
     }, affordances=[exact("support-surface")])
     drawer, slide = _drawer("carcass", depth, width, drawer_height, wall, lower_h)
-    drawer.geometry["visual"] = [front, *_open_drawer_boxes(drawer.geometry["collision"])]
+    drawer.geometry["visual"] = [front]
     return _entity("cabinet", "object", "fixed", [base, drawer], [slide])
 
 

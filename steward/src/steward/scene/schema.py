@@ -90,14 +90,17 @@ def mesh(
     at: dict | None = None,
     rgba: list[float] | None = None,
     texture: str | None = None,
+    scale: list[float] | None = None,
 ) -> dict:
     """Triangle mesh. ``ref`` is a local mesh file. ``texture`` is a PNG placed with the mesh's
-    own texture coordinates."""
+    own texture coordinates and stored as ``textureFile``. ``scale`` is an optional asset scale."""
     g = {"kind": "mesh", "ref": str(ref), "pose": at or pose()}
     if rgba is not None:
         g["rgba"] = [float(c) for c in rgba]
     if texture is not None:
-        g["texture"] = str(texture)
+        g["textureFile"] = str(texture)
+    if scale is not None:
+        g["scale"] = [float(s) for s in scale]
     return g
 
 

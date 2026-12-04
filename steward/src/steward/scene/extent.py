@@ -7,10 +7,12 @@ module.
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 
 import mujoco
 import numpy as np
+from scipy.spatial import ConvexHull, QhullError
 
 from steward.math3d import quat_from_matrix
 from steward.scene.mjcf import EntityNames
@@ -34,6 +36,23 @@ _CAPSULE = int(mujoco.mjtGeom.mjGEOM_CAPSULE)
 _PLANE = int(mujoco.mjtGeom.mjGEOM_PLANE)
 _MESH = int(mujoco.mjtGeom.mjGEOM_MESH)
 _SDF = int(mujoco.mjtGeom.mjGEOM_SDF)
+
+# Mesh convex-hull vertices in the geom frame. MuJoCo's geom_aabb follows the mesh's principal
+# inertia axes, so its rotated corners overstate the extent. A distance-field geom uses the same
+# mesh, and its type is not a primitive the corner loop can measure.
+_MESH_HULLS: weakref.WeakKeyDictionary[mujoco.MjModel, dict[int, np.ndarray]] = weakref.WeakKeyDictionary()
+
+
+def _mesh_hull(model: mujoco.MjModel, mesh_id: int) -> np.ndarray:
+    hulls = _MESH_HULLS.setdefault(model, {})
+    if mesh_id not in hulls:
+        start = int(model.mesh_vertadr[mesh_id])
+        verts = np.array(model.mesh_vert[start:start + int(model.mesh_vertnum[mesh_id])], dtype=float)
+        try:
+            hulls[mesh_id] = verts[ConvexHull(verts).vertices]
+        except QhullError:
+            hulls[mesh_id] = verts
+    return hulls[mesh_id]
 
 
 def _geom_half_extents(model: mujoco.MjModel, gid: int) -> np.ndarray:
@@ -71,10 +90,11 @@ def entity_obb(model: mujoco.MjModel, data: mujoco.MjData, names: EntityNames,
         r_g = data.geom_xmat[gid].reshape(3, 3)
         p_g = data.geom_xpos[gid]
         if int(model.geom_type[gid]) in (_MESH, _SDF):
-            center, half = model.geom_aabb[gid, :3], model.geom_aabb[gid, 3:]
-            p_g = p_g + r_g @ center
-        else:
-            half = _geom_half_extents(model, gid)
+            points = (_mesh_hull(model, int(model.geom_dataid[gid])) @ r_g.T + p_g - p_root) @ r_root
+            lo = np.minimum(lo, points.min(axis=0))
+            hi = np.maximum(hi, points.max(axis=0))
+            continue
+        half = _geom_half_extents(model, gid)
         for sx in (-1, 1):
             for sy in (-1, 1):
                 for sz in (-1, 1):

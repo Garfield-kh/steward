@@ -669,7 +669,7 @@ KITCHEN_ASSETS = {
     "plate": ("plate", {}),
     "steward-bot": ("steward_bot", {}),
     "drawer-sideboard": ("sideboard", {"drawer_width": 0.6, "drawer_height": 0.22}),
-    "tall-drawer-cabinet": ("cabinet_with_drawer", {"drawer_height": 0.24}),
+    "tall-drawer-cabinet": ("cabinet_with_drawer", {"drawer_height": 0.16}),
     # Diameters 30, 20 and 12 cm: nested, each bowl stands well clear of the wall of the one around
     # it, so every bowl can be seen and grasped by itself.
     "bowl-red-large": ("nesting_bowl", {"radius": 0.15, "height": 0.075, "mass": 0.6, "color": "red"}),

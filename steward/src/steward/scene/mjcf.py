@@ -74,16 +74,7 @@ class MjcfBuild:
     def compile(self) -> mujoco.MjModel:
         import mujoco
 
-        # The XML schema in MuJoCo 3.17 rejects mesh ``needsdf``, but an SDF geom is a convex
-        # hull until the spec flag is set. A convex hull would fill a bowl and the space under a table.
-        if 'type="sdf"' in self.xml:
-            spec = mujoco.MjSpec.from_string(self.xml, assets=self.assets or None)
-            for geom in spec.geoms:
-                if geom.type == mujoco.mjtGeom.mjGEOM_SDF and geom.meshname:
-                    spec.mesh(geom.meshname).needsdf = True
-            model = spec.compile()
-        else:
-            model = mujoco.MjModel.from_xml_string(self.xml, self.assets or None)
+        model = mujoco.MjModel.from_xml_string(self.xml, self.assets or None)
         # Optional anti-creep: MuJoCo noslip solver iterations. Off by default (unchanged behaviour).
         if _assembly_enabled():
             import os as _os
@@ -225,21 +216,27 @@ class _Textures:
 
     element: ET.Element
     files: dict[str, bytes] = field(default_factory=dict)
-    materials: dict[tuple[str, tuple[float, ...]], str] = field(default_factory=dict)
-    meshes: dict[str, str] = field(default_factory=dict)
+    materials: dict[tuple, str] = field(default_factory=dict)
+    meshes: dict[tuple, str] = field(default_factory=dict)
 
-    def mesh(self, ref: str) -> str:
+    def mesh(self, ref: str, scale: list[float] | None = None) -> str:
         """Load a local mesh once per compilation, retaining its bytes in the build."""
-        if ref not in self.meshes:
+        key = (ref, None if scale is None else tuple(float(s) for s in scale))
+        if key not in self.meshes:
             path = Path(ref)
             content = path.read_bytes()
-            name = "mesh-" + hashlib.sha256(content).hexdigest() + "-" + path.suffix.lstrip(".")
+            digest = hashlib.sha256(content).hexdigest() if scale is None else hashlib.sha256(
+                content + repr(key[1]).encode()).hexdigest()
+            name = "mesh-" + digest + "-" + path.suffix.lstrip(".")
             filename = name + path.suffix
             if filename not in self.files:
                 self.files[filename] = content
-                ET.SubElement(self.element, "mesh", name=name, file=filename)
-            self.meshes[ref] = name
-        return self.meshes[ref]
+                attrs = {"name": name, "file": filename}
+                if scale is not None:
+                    attrs["scale"] = _fmt(scale)
+                ET.SubElement(self.element, "mesh", **attrs)
+            self.meshes[key] = name
+        return self.meshes[key]
 
     def finish(self, rgba: list[float]) -> str | None:
         """Material name for a procedural finish of ``rgba``, or ``None`` when it stays flat."""
@@ -452,18 +449,11 @@ def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, 
     volumes = [_volume(g) for g in collision] if not explicit_inertia else [0.0] * len(collision)
     total_volume = sum(volumes) or 1.0
     body_name = body.get("name")
-    mesh_pictures = [g for g in visual if g.get("kind") == "mesh"]
-    # A single stand-in primitive can be replaced by the scan. Several primitives are the real
-    # support: a table's top and legs, a mug handle, a glass stem. The distance field of those
-    # scans bulges through the floor and throws the free body out of the room.
-    mesh_is_the_contact = (len(ent.rigid.links) == 1 and len(collision) == 1 and bool(mesh_pictures)
-                           and not any(g.get("kind") != "mesh" for g in visual))
+    # Textured mode draws open meshes but keeps the fitted primitives for contact. A scanned
+    # distance field made the kitchen tens of times slower.
     for k, g in enumerate(collision):
         attrs = _geom_attrs(g, textures, appearance)
         attrs["name"] = f"{body_name}::c{k}"
-        if mesh_is_the_contact:
-            attrs["contype"] = "0"
-            attrs["conaffinity"] = "0"
         if "friction" in material:
             attrs["friction"] = f"{material['friction']} 0.005 0.0001"
         if "contactTime" in material:
@@ -485,18 +475,6 @@ def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, 
         attrs = _geom_attrs(g, textures, appearance)
         attrs.update(name=f"{body_name}::v{k}", contype="0", conaffinity="0", group="1", density="0")
         ET.SubElement(body, "geom", **attrs)
-    if mesh_is_the_contact:
-        # Hidden, massless contact that follows the picture, including cavities. The primitives
-        # above keep the mass and stay out of contact.
-        for k, g in enumerate(mesh_pictures):
-            at = g.get("pose") or {"p": [0, 0, 0], "q": [1, 0, 0, 0]}
-            attrs = {"name": f"{body_name}::sdf{k}", "type": "sdf", "mesh": textures.mesh(g["ref"]),
-                     "pos": _fmt(at["p"]), "quat": _fmt(at["q"]), "group": "3", "mass": "0"}
-            if "friction" in material:
-                attrs["friction"] = f"{material['friction']} 0.005 0.0001"
-            if "contactTime" in material:
-                attrs["solref"] = f"{max(float(material['contactTime']), 0.004)} 1"
-            ET.SubElement(body, "geom", attrs)
     if _assembly_enabled():
         if finger_visual_enabled() and _is_fixed_jaw_gripper(ent, link_id):
             # Observer-only moving copies of the fixed jaw boxes (STEWARD_FINGER_VISUAL=1). They are
@@ -550,9 +528,10 @@ if _assembly_enabled():
 def _geom_attrs(g: dict, textures: _Textures, appearance: str) -> dict:
     if g["kind"] == "mesh":
         at = g.get("pose") or {"p": [0, 0, 0], "q": [1, 0, 0, 0]}
-        attrs = {"type": "mesh", "mesh": textures.mesh(g["ref"]), "pos": _fmt(at["p"]), "quat": _fmt(at["q"])}
-        if g.get("texture"):
-            attrs["material"] = textures.file_material(g["texture"])
+        attrs = {"type": "mesh", "mesh": textures.mesh(g["ref"], g.get("scale")),
+                 "pos": _fmt(at["p"]), "quat": _fmt(at["q"])}
+        if g.get("textureFile"):
+            attrs["material"] = textures.file_material(g["textureFile"])
         if "rgba" in g:
             attrs["rgba"] = _fmt(g["rgba"])
         elif "material" not in attrs:

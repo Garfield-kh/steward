@@ -177,31 +177,34 @@ def sideboard_mesh(length: float, depth: float, height: float) -> dict:
 
 
 def cabinet_mesh(width: float, depth: float, height: float) -> dict:
-    """Small cupboard with drawers and doors. Width runs along local y and the front faces +x."""
-    obj = _fit(_POLY, "painted_cabinet", (width, depth, height))
-    png = _POLY / "painted_cabinet" / "painted_cabinet.png"
+    """Painted nightstand. Width runs along local y and the front faces +x."""
+    obj = _fit(_POLY, "nightstand", (width, depth, height))
+    png = _POLY / "nightstand" / "nightstand.png"
     return mesh(str(obj), pose([0, 0, 0], quat_from_yaw(-math.pi / 2)), [1.0, 1.0, 1.0, 1.0], str(png))
 
 
 def split_drawer_front(asset: str, size: tuple[float, float, float], yaw: float,
-                       opening: tuple[float, float, float, float], origin: tuple[float, float, float]) -> tuple[dict, dict]:
+                       opening: tuple[float, float, float, float], origin: tuple[float, float, float],
+                       photo_front: bool = True) -> tuple[dict, dict | None]:
     """Cut one drawer opening out of a fitted cabinet scan.
 
     The scan is a solid block on the carcass, so a sliding joint never moves the picture.
-    Triangles on the front of ``opening`` become a mesh in the drawer link: ``origin`` is the
-    joint origin in the cabinet, and the returned mesh pose is the identity, so the photo front
-    rides the slide. Triangles filling the opening behind that skin are dropped, which leaves a
-    hole the moving drawer shows through. At slide position 0 the front sits back in the hole.
-    ``opening`` is ``(y0, y1, z0, z1)`` in the cabinet frame. ``size`` is the fitted
-    ``(width, depth, height)`` and ``yaw`` is the carcass mesh yaw.
+    With ``photo_front``, triangles on the front of ``opening`` become a mesh in the drawer
+    link: ``origin`` is the joint origin in the cabinet, and the returned mesh pose is the
+    identity, so the photo front rides the slide. A worn cupboard whose drawer face is not a
+    flat panel passes ``photo_front=False``: the opening is only a hole, and the caller draws
+    a plain box. Triangles filling the opening are dropped. At slide position 0 a photo front
+    sits back in the hole. ``opening`` is ``(y0, y1, z0, z1)`` in the cabinet frame.
     """
     y0, y1, z0, z1 = opening
+    kind = "skin" if photo_front else "hole"
     tag = (f"{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}"
-           f"-{y0:.3f}-{y1:.3f}-{z0:.3f}-{z1:.3f}")
+           f"-{y0:.3f}-{y1:.3f}-{z0:.3f}-{z1:.3f}-{kind}")
     shell_path = _POLY / "fitted" / f"{asset}-shell-{tag}.obj"
     front_path = _POLY / "fitted" / f"{asset}-front-{tag}.obj"
     png = str(_POLY / asset / f"{asset}.png")
-    if not (shell_path.is_file() and front_path.is_file()):
+    ready = shell_path.is_file() and (front_path.is_file() or not photo_front)
+    if not ready:
         fitted = _fit(_POLY, asset, size)
         verts, uvs, faces = _parse_obj(fitted)
         entity = [_rotate(v, yaw) for v in verts]
@@ -211,18 +214,64 @@ def split_drawer_front(asset: str, size: tuple[float, float, float], yaw: float,
         for corners in faces:
             xs, ys, zs = zip(*(entity[vi - 1] for vi, _ in corners))
             cx, cy, cz = sum(xs) / len(xs), sum(ys) / len(ys), sum(zs) / len(zs)
-            in_opening = y0 <= cy <= y1 and z0 <= cz <= z1 and cx > back_x
-            if in_opening and cx > front_x - 0.045:
+            on_skin = photo_front and y0 <= cy <= y1 and z0 <= cz <= z1 and cx > front_x - 0.045
+            pad = 0.015
+            in_mouth = ((y0 - pad) <= cy <= (y1 + pad) and (z0 - pad) <= cz <= (z1 + pad)
+                        and cx > back_x)
+            if on_skin:
                 front_faces.append(corners)
-            elif not in_opening:
+            elif not in_mouth:
                 shell_faces.append(corners)
-        if not front_faces or not shell_faces:
+        if not shell_faces or (photo_front and not front_faces):
             raise ValueError(f"{asset}: drawer opening {opening} did not cut a front out of the scan")
         _write_obj(shell_path, verts, uvs, shell_faces, None)
-        _write_obj(front_path, verts, uvs, front_faces, lambda v: _sub(_rotate(v, yaw), origin))
+        if photo_front:
+            _write_obj(front_path, verts, uvs, front_faces, lambda v: _sub(_rotate(v, yaw), origin))
     shell = mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png)
-    front = mesh(str(front_path), pose(), [1.0, 1.0, 1.0, 1.0], png)
+    front = mesh(str(front_path), pose(), [1.0, 1.0, 1.0, 1.0], png) if photo_front else None
     return shell, front
+
+
+def scanned_drawer(asset: str, size: tuple[float, float, float], yaw: float,
+                   origin: tuple[float, float, float]) -> tuple[dict, dict]:
+    """Carcass and the one drawer that the scan already models as its own mesh.
+
+    ``origin`` is the slide joint in the cabinet frame. The returned drawer mesh uses an identity
+    pose and rides that joint. Both parts use the whole object's scale, so the drawer stays in
+    its hole.
+    """
+    extent = _extent(_POLY, asset)
+    scale = tuple(size[i] / extent[i] for i in range(3))
+    tag = (f"{size[0]:.3f}-{size[1]:.3f}-{size[2]:.3f}"
+           f"-{origin[0]:.3f}-{origin[1]:.3f}-{origin[2]:.3f}")
+    shell_path = _scale_obj(_POLY / asset / f"{asset}-shell.obj", scale,
+                            _POLY / "fitted" / f"{asset}-shell-{tag}.obj")
+    drawer_path = _scale_obj(_POLY / asset / f"{asset}-drawer.obj", scale,
+                             _POLY / "fitted" / f"{asset}-drawer-{tag}.obj",
+                             lambda v: _sub(_rotate(v, yaw), origin))
+    png = str(_POLY / asset / f"{asset}.png")
+    shell = mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png)
+    drawer = mesh(str(drawer_path), pose(), [1.0, 1.0, 1.0, 1.0], png)
+    return shell, drawer
+
+
+def _scale_obj(source: Path, scale: tuple[float, float, float], dest: Path, transform=None) -> Path:
+    if dest.is_file():
+        return dest
+    out = []
+    for line in source.read_text(encoding="utf-8").splitlines():
+        if line.startswith("mtllib") or line.startswith("usemtl"):
+            continue
+        if line.startswith("v "):
+            point = tuple(float(v) * scale[i] for i, v in enumerate(line.split()[1:4]))
+            if transform is not None:
+                point = transform(point)
+            out.append(f"v {point[0]:.6f} {point[1]:.6f} {point[2]:.6f}")
+        else:
+            out.append(line)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return dest
 
 
 def _rotate(v: tuple[float, float, float], yaw: float) -> tuple[float, float, float]:

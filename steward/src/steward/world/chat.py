@@ -357,7 +357,7 @@ class _Agent:
     busy: bool = False
     turn_error: str | None = None
     proc: subprocess.Popen | None = None
-    cancelled: bool = False
+    cancellation: threading.Event | None = None
     # What the harness is waiting on during a busy turn: ``llm`` while the model answers,
     # ``run_code`` / ``tool`` while a tool call is open. Cleared when the turn ends.
     wait_kind: str | None = None
@@ -498,6 +498,7 @@ class HarnessChat:
             if agent.busy:
                 raise HttpError(409, f"{agent.label} is still working on the previous message")
             agent.busy = True
+            agent.cancellation = None
             agent.turn_error = None
             self._set_wait(agent, "llm")
             entry = self._add(key, "user", text)
@@ -538,18 +539,21 @@ class HarnessChat:
             raise HttpError(400, f"unknown chat target {key!r}")
         with self._lock:
             proc = agent.proc
-            if not agent.busy or proc is None or proc.poll() is not None:
+            if not agent.busy or proc is None or proc.poll() is not None or agent.cancellation is not None:
                 return {"stopped": False}
-            agent.cancelled = True
+            cancellation = agent.cancellation = threading.Event()
             endpoint = self.robot_endpoint
-        _terminate(proc)
-        with self._lock:
-            self._add(key, "system", f"已停止 {agent.label} 的本轮任务")
-        if key == "robot" and endpoint:
-            try:
-                call("POST", f"{endpoint}/skill/stop", {})
-            except (HttpError, OSError) as exc:
-                self._report(agent, f"停止机器人动作失败：{exc}")
+        try:
+            _terminate(proc)
+            with self._lock:
+                self._add(key, "system", f"已停止 {agent.label} 的本轮任务")
+            if key == "robot" and endpoint:
+                try:
+                    call("POST", f"{endpoint}/skill/stop", {})
+                except (HttpError, OSError) as exc:
+                    self._report(agent, f"停止机器人动作失败：{exc}")
+        finally:
+            cancellation.set()
         return {"stopped": True}
 
     def stop_turn(self, key: str) -> None:
@@ -693,11 +697,8 @@ class HarnessChat:
             if first and agent.key == "robot":
                 # Reflection quotes the text after the last follow_up marker as the instruction.
                 prefix = prefix.removesuffix(agent.follow_up) + capabilities_digest(agent.home) + agent.follow_up
-            proc.stdin.write(prefix + text)
-            proc.stdin.close()
             err_reader = threading.Thread(target=lambda: stderr_tail.extend(proc.stderr), daemon=True)
             err_reader.start()
-            agent.cancelled = False
             timed_out = False
 
             def _on_timeout() -> None:
@@ -707,17 +708,25 @@ class HarnessChat:
 
             timer = threading.Timer(cfg.timeout_s, _on_timeout)
             timer.start()
-            last_text: str | None = None
-            for line in proc.stdout:
-                last_text = self._ingest(agent, line, last_text)
-            code = proc.wait()
-            timer.cancel()
+            try:
+                try:
+                    with proc.stdin as stdin:
+                        stdin.write(prefix + text)
+                except BrokenPipeError:
+                    if not timed_out and agent.cancellation is None:
+                        raise
+                last_text: str | None = None
+                for line in proc.stdout:
+                    last_text = self._ingest(agent, line, last_text)
+                code = proc.wait()
+            finally:
+                timer.cancel()
             err_reader.join(2)
             if timed_out:
                 with self._lock:
                     self._add(agent.key, "system",
                               f"{agent.label} 回合预算（{cfg.timeout_s:.0f} 秒）到时，本轮已按设计结束，非异常")
-            elif code != 0 and code != -15 and not agent.cancelled:
+            elif code != 0 and code != -15 and agent.cancellation is None:
                 detail = "".join(stderr_tail[-6:]).strip() or f"exit code {code}"
                 self._report(agent, f"{agent.label} 运行失败：{detail}")
                 if agent.on_failure is not None:
@@ -728,6 +737,10 @@ class HarnessChat:
             self._report(agent, f"无法启动 {agent.label}：{exc}")
         finally:
             patch.unlink(missing_ok=True)
+            with self._lock:
+                cancellation = agent.cancellation
+            if cancellation is not None:
+                cancellation.wait()
             if controlled and agent.after_turn is not None:
                 try:
                     agent.after_turn()

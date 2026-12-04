@@ -5,5 +5,3 @@ build/
 dist/
 .venv/
 
-# AscendSim checkout (planned git submodule); not tracked in this branch
-ascendsim/

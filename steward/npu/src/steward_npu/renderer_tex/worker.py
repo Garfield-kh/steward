@@ -1,6 +1,6 @@
 """NPU side: resident T2 render worker (one card, one process).
 
-Protocol on stdin/stdout, one pickled dict per message:
+Protocol on stdin/stdout, one pickled dict of plain Python values per message (``protocol.py``):
   {"op": "load", "key", "pack", "texpack", "entities"}  -> {"ok", "timing"}
   {"op": "render", "key", "poses", "intrinsics", "world_from_camera", "near", "far",
    "width", "height", "cull", "shm"}                    -> {"ok", "timing"}
@@ -10,7 +10,6 @@ into the caller-owned shared-memory block ``shm``.
 """
 
 import os
-import pickle
 import sys
 import time
 from multiprocessing import resource_tracker, shared_memory
@@ -19,7 +18,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from steward_npu.renderer_tex import paths
+from steward_npu.renderer_tex import paths, protocol
 from steward_npu.renderer_tex.codes import segmentation_tables
 
 
@@ -35,24 +34,49 @@ def _attach(name, cache):
     return block
 
 
+def memory_fraction():
+    """Card memory fraction for the worker: ``STEWARD_NPU_TEX_MEMORY_FRACTION``, default 0.4."""
+    fraction = float(os.environ.get("STEWARD_NPU_TEX_MEMORY_FRACTION", "0.4"))
+    if not 0 < fraction <= 1:
+        raise ValueError(f"STEWARD_NPU_TEX_MEMORY_FRACTION must be in (0, 1], got {fraction}")
+    return fraction
+
+
+def pin_memory_fraction(npu, fraction, device=0):
+    """Set ``fraction`` on ``device`` and make later ``set_per_process_memory_fraction`` calls keep it.
+
+    The T2 ``Renderer`` constructor sets 8/64 of the card, which is too small for large textured
+    scenes; ``npu`` is the ``torch.npu`` module.
+    """
+    setter = npu.set_per_process_memory_fraction
+    setter(fraction, device)
+
+    def keep(_requested, target=None):
+        setter(fraction, device if target is None else target)
+
+    npu.set_per_process_memory_fraction = keep
+
+
 def main():
     started = time.perf_counter()
     sys.path.insert(0, str(paths.t2_source_dir()))
     import torch
     import torch_npu  # noqa: F401
+
+    torch.npu.set_device(0)
+    pin_memory_fraction(torch.npu, memory_fraction())
     from proxy2real_render.pipeline import Renderer
     from proxy2real_render.scene import CameraView, Frame, pose7_to_mat
 
     vendor = paths.vendor_dir()
     if not (vendor / "op_api" / "lib" / "libcust_opapi.so").is_file():
         raise RuntimeError(f"Compiled Ascriptor operators not found in {vendor}")
-    torch.npu.set_device(0)
     imported = time.perf_counter() - started
     scenes, blocks = {}, {}
     stdin, stdout = sys.stdin.buffer, PROTOCOL
     while True:
         try:
-            message = pickle.load(stdin)
+            message = protocol.receive(stdin)
         except EOFError:
             return
         try:
@@ -102,8 +126,7 @@ def main():
 
             traceback.print_exc()
             reply = {"ok": False, "error": f"{type(error).__name__}: {error}"[:3000]}
-        pickle.dump(reply, stdout, protocol=5)
-        stdout.flush()
+        protocol.send(stdout, reply)
 
 
 if __name__ == "__main__":

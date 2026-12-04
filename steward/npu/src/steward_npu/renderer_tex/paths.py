@@ -1,13 +1,13 @@
-"""Locations of the AscendSim code used by this backend.
+"""Locations of the T2 renderer and scene-export code used by this backend.
 
-AscendSim is expected at ``steward/npu/ascendsim`` (planned as a git submodule).
-``STEWARD_ASCENDSIM_DIR`` overrides that location. Only these AscendSim subpaths are used:
+The T2 renderer and scene-export code is in ``steward/npu/ascendsim``;
+``STEWARD_ASCENDSIM_DIR`` overrides that location. Subpaths used:
 
 - ``common/npu_ascriptor_t2/src_tree/src`` (Python package ``proxy2real_render``, NPU side only)
 - ``libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py`` (MuJoCo scene export, CPU side)
 
 The compiled Ascend C operator package is built from the first path with
-AscendSim's ``common/npu_ascriptor_t2/compile.sh`` into
+``common/npu_ascriptor_t2/compile.sh`` into
 ``common/npu_ascriptor_t2/build/custom_op/vendors/customize``; set ``STEWARD_NPU_TEX_VENDOR``
 only for a package built elsewhere.
 """

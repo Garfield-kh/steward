@@ -94,9 +94,9 @@ NPU 在头部大图上比 CPU 快，小图更慢；三种画面均比 A800 慢�
 
 `renderer_tex/` 是另一个独立的渲染后端，用 AscendSim 的 Ascriptor T2 渲染器（Ascend C 算子）绘制实时 MuJoCo 场景：不打光的贴图白模，即材质颜色或贴图颜色乘一个固定方向的白模系数，没有光源、阴影和高光。深度（米，与 MuJoCo 相同）和分割（每像素 `objid`、`objtype`）与 `mujoco.Renderer` 一致。不限于 toy 配置，支持长方体、圆柱、球、胶囊、平面和网格（含网格 UV 贴图和立方体贴图；2D 自动贴图坐标已导出，但尚未与原生图像对照）。与 MuJoCo 一样剔除背面，`STEWARD_NPU_TEX_CULL=0` 改为双面绘制；不绘制 `mjGEOM_SDF`、高度场、天空盒和 site 贴图。
 
-AscendSim 代码从 `steward/npu/ascendsim` 读取（可用 `STEWARD_ASCENDSIM_DIR` 改位置）。这个目录计划作为指向 AscendSim 仓库的 git 子模块；登记后用 `git submodule update --init steward/npu/ascendsim` 取得，在此之前可以把 AscendSim 的检出放在这里。后端只用到 `common/npu_ascriptor_t2/src_tree/src`（NPU 进程）和 `libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py`（仿真进程里的场景导出）。
+`steward/npu/ascendsim/` 存放 `npu_tex` 使用的 T2 渲染器和场景导出代码，源自 AscendSim（Apache-2.0，见 `ascendsim/LICENSE`）：`common/npu_ascriptor_t2/`（`src_tree/src` 下的 Python 包 `proxy2real_render`、Ascend C 算子工程和 `compile.sh`）供 NPU worker 使用，`libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py` 用于仿真进程里的场景导出。`STEWARD_ASCENDSIM_DIR` 可让后端改用别处的副本。
 
-Ascend C 算子用 AscendSim 自带的脚本编译一次：
+Ascend C 算子编译一次：
 
 ```sh
 cd steward/npu/ascendsim/common/npu_ascriptor_t2
@@ -113,6 +113,8 @@ python -m steward_npu.renderer_tex <steward.cli 参数>
 ```
 
 模型的第一帧在仿真进程里把编译后的 `MjModel`（几何、逐三角形材质、贴图）导出到 `STEWARD_NPU_TEX_CACHE`（默认在系统临时目录下按用户区分），键为模型数组、可见 geom/site 组、MuJoCo 版本和导出代码的哈希；改动单个 geom 的颜色、组、尺寸或位置会重新导出。之后每帧只发送导出物体的世界位姿和相机（取自 `mjv_updateScene` 的视锥，自由相机和各传感器的近平面都适用）。每个仿真进程一个常驻 worker 进程独占一张卡并保留已上传的场景；一帧的 RGB、深度和分割一次算出，经共享内存返回。`STEWARD_NPU_TEX_PYTHON`（或 `STEWARD_NPU_PYTHON`）指定 worker 的解释器，需要 NumPy、PyTorch、torch_npu 和本包。测试：`tests/test_renderer_tex.py`（只用 CPU）；硬件对照：`tests/compare_renderer_tex.py`。
+
+worker 把显存上限设为整卡的 `STEWARD_NPU_TEX_MEMORY_FRACTION`（默认 0.4）；T2 渲染器自己会设 8/64，对贴图很大的场景（如 RoboCasa 厨房，贴图图集约 500 MB）不够用。绘制哪些 geom 由调用方的 `MjvOption.geomgroup` 决定，与 `mujoco.Renderer` 相同：第 0 组的碰撞 geom 会被画出，除非调用方像 robosuite 那样隐藏该组。与 worker 之间的消息只含普通 Python 值（像素走共享内存），所以仿真进程和 worker 可以用不同的 NumPy 版本，例如 RoboCasa 用 NumPy 2、worker 用 NumPy 1.26。
 
 ## 验证
 

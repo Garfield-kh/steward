@@ -1,13 +1,18 @@
 """CPU-only tests of the T2 texture backend adapter; no accelerator or worker process is started."""
 
+import io
+import os
+import pickletools
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import mujoco
 import numpy as np
 
-from steward_npu.renderer_tex import codes, paths, scene_export, tex_renderer
+from steward_npu.renderer_tex import codes, paths, protocol, scene_export, tex_renderer, worker
 
 XML = """
 <mujoco>
@@ -207,6 +212,50 @@ class AdapterTests(unittest.TestCase):
         finally:
             if previous is not None:
                 paths.os.environ["STEWARD_RENDER_BACKEND"] = previous
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_messages_hold_no_numpy_objects(self):
+        message = {"op": "render", "poses": np.zeros((2, 7)), "intrinsics": (np.float64(500.0), 1.0, 2.0, 3.0),
+                   "world_from_camera": np.eye(4, dtype=np.float32), "width": np.int64(64), "cull": 1.0,
+                   "timing": {"device_s": np.float32(0.5)}, "shm": "block"}
+        stream = io.BytesIO()
+        protocol.send(stream, message)
+        # no class references at all: the bytes unpickle with any NumPy version, or without NumPy
+        globals_ = [op.name for op, _arg, _pos in pickletools.genops(stream.getvalue())
+                    if op.name in ("GLOBAL", "STACK_GLOBAL", "INST", "OBJ", "REDUCE", "NEWOBJ", "NEWOBJ_EX")]
+        self.assertEqual(globals_, [])
+        stream.seek(0)
+        received = protocol.receive(stream)
+        self.assertEqual(received["poses"], [[0.0] * 7] * 2)
+        self.assertEqual(received["world_from_camera"][1], [0.0, 1.0, 0.0, 0.0])
+        self.assertEqual(received["intrinsics"], (500.0, 1.0, 2.0, 3.0))
+        self.assertIs(type(received["width"]), int)
+        self.assertIs(type(received["timing"]["device_s"]), float)
+
+    def test_rejects_other_objects(self):
+        with self.assertRaises(TypeError):
+            protocol.send(io.BytesIO(), {"path": Path("x")})
+
+
+class MemoryFractionTests(unittest.TestCase):
+    def test_default_and_override(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STEWARD_NPU_TEX_MEMORY_FRACTION", None)
+            self.assertEqual(worker.memory_fraction(), 0.4)
+        with mock.patch.dict(os.environ, {"STEWARD_NPU_TEX_MEMORY_FRACTION": "0.75"}):
+            self.assertEqual(worker.memory_fraction(), 0.75)
+        for bad in ("0", "1.5", "-0.1"):
+            with mock.patch.dict(os.environ, {"STEWARD_NPU_TEX_MEMORY_FRACTION": bad}):
+                with self.assertRaises(ValueError):
+                    worker.memory_fraction()
+
+    def test_pinned_fraction_survives_renderer_setting(self):
+        calls = []
+        npu = SimpleNamespace(set_per_process_memory_fraction=lambda fraction, device: calls.append((fraction, device)))
+        worker.pin_memory_fraction(npu, 0.4)
+        npu.set_per_process_memory_fraction(8 / 64, 0)  # what the T2 Renderer constructor does
+        self.assertEqual(calls, [(0.4, 0), (0.4, 0)])
 
 
 if __name__ == "__main__":

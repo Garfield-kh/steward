@@ -35,6 +35,8 @@ def _load_exporter():
             raise RuntimeError(f"AscendSim exporter files missing in {directory}: {missing}")
         if str(directory) not in sys.path:
             sys.path.insert(0, str(directory))
+        # mj_dump first, so the exporter modules all resolve from this directory
+        importlib.import_module("mj_dump")
         mjx_dump = importlib.import_module("mjx_dump")
         mujoco_export = importlib.import_module("mujoco_export")
         digest = hashlib.sha256()

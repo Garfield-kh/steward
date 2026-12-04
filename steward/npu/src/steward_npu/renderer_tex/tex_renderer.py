@@ -3,7 +3,6 @@
 import atexit
 import json
 import os
-import pickle
 import subprocess
 import sys
 import threading
@@ -14,7 +13,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-from . import scene_export
+from . import protocol, scene_export
 
 _ORIGINAL = mujoco.Renderer
 _lock = threading.RLock()
@@ -40,9 +39,8 @@ class _Worker:
 
     def request(self, message):
         try:
-            pickle.dump(message, self.process.stdin, protocol=5)
-            self.process.stdin.flush()
-            reply = pickle.load(self.process.stdout)
+            protocol.send(self.process.stdin, message)
+            reply = protocol.receive(self.process.stdout)
         except (BrokenPipeError, EOFError, OSError) as error:
             raise RuntimeError("NPU tex render worker exited") from error
         if not reply.get("ok"):

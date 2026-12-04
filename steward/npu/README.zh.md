@@ -92,7 +92,7 @@ NPU 在头部大图上比 CPU 快，小图更慢；三种画面均比 A800 慢�
 
 ## T2 贴图白模渲染（`npu_tex`）
 
-`renderer_tex/` 是另一个独立的渲染后端，用 AscendSim 的 Ascriptor T2 渲染器（Ascend C 算子）绘制实时 MuJoCo 场景：不打光的贴图白模，即材质颜色或贴图颜色乘一个固定方向的白模系数，没有光源、阴影和高光。深度（米，与 MuJoCo 相同）和分割（每像素 `objid`、`objtype`）与 `mujoco.Renderer` 一致。不限于 toy 配置，支持长方体、圆柱、球、胶囊、平面和网格（含网格 UV 贴图、2D 自动贴图坐标和立方体贴图）；不绘制 `mjGEOM_SDF`、高度场、天空盒和 site 贴图。
+`renderer_tex/` 是另一个独立的渲染后端，用 AscendSim 的 Ascriptor T2 渲染器（Ascend C 算子）绘制实时 MuJoCo 场景：不打光的贴图白模，即材质颜色或贴图颜色乘一个固定方向的白模系数，没有光源、阴影和高光。深度（米，与 MuJoCo 相同）和分割（每像素 `objid`、`objtype`）与 `mujoco.Renderer` 一致。不限于 toy 配置，支持长方体、圆柱、球、胶囊、平面和网格（含网格 UV 贴图和立方体贴图；2D 自动贴图坐标已导出，但尚未与原生图像对照）。与 MuJoCo 一样剔除背面，`STEWARD_NPU_TEX_CULL=0` 改为双面绘制；不绘制 `mjGEOM_SDF`、高度场、天空盒和 site 贴图。
 
 AscendSim 代码从 `steward/npu/ascendsim` 读取（计划作为 git 子模块；可用 `STEWARD_ASCENDSIM_DIR` 改位置），只用到 `common/npu_ascriptor_t2/src_tree/src`（NPU 进程）和 `libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py`（仿真进程里的场景导出）。算子用 `common/npu_ascriptor_t2/compile.sh` 编译一次；编译产物不在 `common/npu_ascriptor_t2/build/custom_op/` 下时，用 `STEWARD_NPU_TEX_VENDOR` 指向其 `vendors/customize` 目录。
 

@@ -144,6 +144,8 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
+The console sends tasks to the first robot in scenario order with an identified Ego API. Its label, first-message instructions, and control requests all use that binding. If the robot, runtime instance, or reported capabilities change, the next task starts a fresh conversation. For external APIs, see [Ego API identity](../docs/upgrade-guide/v0.2.2-alpha.2/steward-ego-identity/guide.md).
+
 ## Compare Git revisions
 
 From the repository root, set `[a].commit` and `[b].commit` in a [TOML comparison config](config/examples/batch-ab.toml). Both commits must provide `steward batch`. The runner exports each commit to its own temporary directory and validates that both versions select the same scenes, seed, and time limit.

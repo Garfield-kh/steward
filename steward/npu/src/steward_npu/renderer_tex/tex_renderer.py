@@ -33,6 +33,7 @@ class _Worker:
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         python = os.environ.get("STEWARD_NPU_TEX_PYTHON") or os.environ.get("STEWARD_NPU_PYTHON") or sys.executable
         started = time.perf_counter()
+        self.owner_pid = os.getpid()
         self.process = subprocess.Popen([python, "-m", "steward_npu.renderer_tex.worker"], env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.spawn_s = time.perf_counter() - started
@@ -78,7 +79,8 @@ def _cull():
 
 def _get_worker():
     global _worker
-    if _worker is None or not _worker.alive():
+    # A worker belongs to the process that started it; a forked child starts its own.
+    if _worker is None or _worker.owner_pid != os.getpid() or not _worker.alive():
         _loaded.clear()
         _worker = _Worker()
     return _worker
@@ -245,3 +247,9 @@ def install():
     if os.environ.get("STEWARD_RENDER_BACKEND") != "npu_tex":
         raise RuntimeError("STEWARD_RENDER_BACKEND=npu_tex required")
     mujoco.Renderer = TexNpuRenderer
+    # Start the worker and wait for its torch_npu/CANN import (several seconds) here, before
+    # Steward starts, so it does not delay the first frame, which may be requested by a mission
+    # thread that waits only 10 s for the main thread to render.
+    if os.environ.get("STEWARD_NPU_TEX_EAGER", "1") != "0" and os.environ.get("NPU_DEVICE", "").isdecimal():
+        with _lock:
+            _get_worker().request({"op": "ping"})

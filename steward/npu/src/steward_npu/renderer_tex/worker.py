@@ -1,6 +1,7 @@
 """NPU side: resident T2 render worker (one card, one process).
 
 Protocol on stdin/stdout, one pickled dict of plain Python values per message (``protocol.py``):
+  {"op": "ping"}                                        -> {"ok", "timing"}  (answered once imports are done)
   {"op": "load", "key", "pack", "texpack", "entities"}  -> {"ok", "timing"}
   {"op": "render", "key", "poses", "intrinsics", "world_from_camera", "near", "far",
    "width", "height", "cull", "shm"}                    -> {"ok", "timing"}
@@ -81,7 +82,9 @@ def main():
             return
         try:
             begin = time.perf_counter()
-            if message["op"] == "load":
+            if message["op"] == "ping":
+                reply = {"ok": True, "timing": {"worker_import_s": imported}}
+            elif message["op"] == "load":
                 if message["key"] not in scenes:
                     shim = SimpleNamespace(benchmark="steward", geometry=Path(message["pack"]),
                                            scene=Path(message["texpack"]), texture_store=None,

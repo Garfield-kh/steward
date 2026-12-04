@@ -133,6 +133,7 @@ class _FakeWorker:
 
     def __init__(self):
         self.spawn_s = 0.0
+        self.owner_pid = os.getpid()
 
     def alive(self):
         return True
@@ -175,6 +176,34 @@ class AdapterTests(unittest.TestCase):
         else:
             paths.os.environ["STEWARD_NPU_TEX_CACHE"] = self._env
         self._cache.cleanup()
+
+    def test_install_starts_worker_eagerly(self):
+        saved = {k: paths.os.environ.get(k) for k in ("STEWARD_RENDER_BACKEND", "NPU_DEVICE", "STEWARD_NPU_TEX_EAGER")}
+        renderer = tex_renderer.mujoco.Renderer
+        try:
+            paths.os.environ["STEWARD_RENDER_BACKEND"] = "npu_tex"
+            paths.os.environ["NPU_DEVICE"] = "0"
+            paths.os.environ["STEWARD_NPU_TEX_EAGER"] = "0"
+            tex_renderer.install()
+            self.assertIsNone(tex_renderer._worker)
+            paths.os.environ.pop("STEWARD_NPU_TEX_EAGER")
+            _FakeWorker.requests = []
+            tex_renderer.install()
+            self.assertIsInstance(tex_renderer._worker, _FakeWorker)
+            self.assertEqual(_FakeWorker.requests, ["ping"])
+        finally:
+            tex_renderer.mujoco.Renderer = renderer
+            for k, v in saved.items():
+                if v is None:
+                    paths.os.environ.pop(k, None)
+                else:
+                    paths.os.environ[k] = v
+
+    def test_forked_child_starts_its_own_worker(self):
+        first = tex_renderer._get_worker()
+        self.assertIs(tex_renderer._get_worker(), first)
+        first.owner_pid = -1  # as seen from a forked child
+        self.assertIsNot(tex_renderer._get_worker(), first)
 
     def test_mujoco_renderer_contract(self):
         model, data = _model()

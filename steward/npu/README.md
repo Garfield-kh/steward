@@ -136,6 +136,21 @@ The successful episode first reached four screws after about 81.7 minutes and en
 after 131.1 minutes; maximum lateral error was 16.55 mm. A 32-episode study is in
 progress.
 
+## T2 texture renderer (`npu_tex`)
+
+`renderer_tex/` is a second, independent rendering backend. It draws live MuJoCo scenes with the AscendSim Ascriptor T2 renderer (Ascend C operators): unlit textured clay, i.e. the material colour or texture texel multiplied by a fixed directional clay factor, with no lights, shadows or specular. Depth (metres, MuJoCo convention) and segmentation (`objid`, `objtype` per pixel) follow `mujoco.Renderer`. It is not limited to the toy profile and draws boxes, cylinders, spheres, capsules, planes and meshes, including mesh UV textures, 2D texgen textures and cube textures. `mjGEOM_SDF` geoms, height fields, skyboxes and site textures are not drawn.
+
+AscendSim code is read from `steward/npu/ascendsim` (planned as a git submodule; `STEWARD_ASCENDSIM_DIR` overrides the location). The backend uses only `common/npu_ascriptor_t2/src_tree/src` (NPU worker) and `libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py` (scene export in the simulation process). Build the operators once with `common/npu_ascriptor_t2/compile.sh` and set `STEWARD_NPU_TEX_VENDOR` to the resulting `vendors/customize` directory when it is not under `common/npu_ascriptor_t2/build/custom_op/`.
+
+```sh
+source /path/to/cann/set_env.sh
+source "$STEWARD_NPU_TEX_VENDOR/bin/set_env.bash"
+export NPU_DEVICE=0 STEWARD_RENDER_BACKEND=npu_tex
+python -m steward_npu.renderer_tex <steward.cli arguments>
+```
+
+On the first frame of a model the simulation process exports the compiled `MjModel` (geometry, per-triangle materials, textures) into `STEWARD_NPU_TEX_CACHE` (default: a per-user directory under the system temporary directory), keyed by a hash of the model arrays, the visible geom/site groups, the MuJoCo version and the exporter source. Edits to per-geom colour, group, size or placement trigger a new export. Each frame sends only the world poses of the exported bodies and the camera (taken from the `mjv_updateScene` frustum, so free cameras and per-sensor near planes work). One resident worker process per simulation process owns the card and keeps every uploaded scene; RGB, depth and segmentation of a frame are computed in one pass and returned through shared memory. `STEWARD_NPU_TEX_PYTHON` (or `STEWARD_NPU_PYTHON`) selects the worker interpreter, which needs NumPy, PyTorch, torch_npu and this package. Tests: `tests/test_renderer_tex.py` (CPU only); hardware comparison: `tests/compare_renderer_tex.py`.
+
 ## Validation
 
 ```sh

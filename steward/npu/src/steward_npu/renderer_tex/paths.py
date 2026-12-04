@@ -1,0 +1,51 @@
+"""Locations of the AscendSim code used by this backend.
+
+AscendSim is expected at ``steward/npu/ascendsim`` (planned as a git submodule).
+``STEWARD_ASCENDSIM_DIR`` overrides that location. Only these AscendSim subpaths are used:
+
+- ``common/npu_ascriptor_t2/src_tree/src`` (Python package ``proxy2real_render``, NPU side only)
+- ``libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py`` (MuJoCo scene export, CPU side)
+
+The compiled Ascend C operator package is built from the first path with
+``common/npu_ascriptor_t2/compile.sh``; set ``STEWARD_NPU_TEX_VENDOR`` to its
+``vendors/customize`` directory when it is not at the default build location.
+"""
+
+import os
+from pathlib import Path
+
+EXPORTER_SUBPATH = Path("libero/torch_gpu/fast_tex")
+T2_SUBPATH = Path("common/npu_ascriptor_t2")
+EXPORTER_FILES = ("mj_dump.py", "mjx_dump.py", "mujoco_export.py")
+
+
+def ascendsim_dir() -> Path:
+    env = os.environ.get("STEWARD_ASCENDSIM_DIR")
+    if env:
+        return Path(env)
+    # src/steward_npu/renderer_tex/paths.py -> steward/npu/ascendsim
+    return Path(__file__).resolve().parents[3] / "ascendsim"
+
+
+def exporter_dir() -> Path:
+    return ascendsim_dir() / EXPORTER_SUBPATH
+
+
+def t2_source_dir() -> Path:
+    return ascendsim_dir() / T2_SUBPATH / "src_tree" / "src"
+
+
+def vendor_dir() -> Path:
+    env = os.environ.get("STEWARD_NPU_TEX_VENDOR")
+    if env:
+        return Path(env)
+    return ascendsim_dir() / T2_SUBPATH / "build" / "custom_op" / "vendors" / "customize"
+
+
+def cache_dir() -> Path:
+    env = os.environ.get("STEWARD_NPU_TEX_CACHE")
+    if env:
+        return Path(env)
+    import tempfile
+
+    return Path(tempfile.gettempdir()) / f"steward_npu_tex_cache_{os.getuid()}"

@@ -90,6 +90,21 @@ NPU 在头部大图上比 CPU 快，小图更慢；三种画面均比 A800 慢�
 不支持通用网格、透明材质、完整 OpenGL 阴影/抗锯齿等效果。NPU 与 GPU/CPU 的图像
 不是逐像素一致，边缘可能有很大的深度误差。
 
+## T2 贴图白模渲染（`npu_tex`）
+
+`renderer_tex/` 是另一个独立的渲染后端，用 AscendSim 的 Ascriptor T2 渲染器（Ascend C 算子）绘制实时 MuJoCo 场景：不打光的贴图白模，即材质颜色或贴图颜色乘一个固定方向的白模系数，没有光源、阴影和高光。深度（米，与 MuJoCo 相同）和分割（每像素 `objid`、`objtype`）与 `mujoco.Renderer` 一致。不限于 toy 配置，支持长方体、圆柱、球、胶囊、平面和网格（含网格 UV 贴图、2D 自动贴图坐标和立方体贴图）；不绘制 `mjGEOM_SDF`、高度场、天空盒和 site 贴图。
+
+AscendSim 代码从 `steward/npu/ascendsim` 读取（计划作为 git 子模块；可用 `STEWARD_ASCENDSIM_DIR` 改位置），只用到 `common/npu_ascriptor_t2/src_tree/src`（NPU 进程）和 `libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py`（仿真进程里的场景导出）。算子用 `common/npu_ascriptor_t2/compile.sh` 编译一次；编译产物不在 `common/npu_ascriptor_t2/build/custom_op/` 下时，用 `STEWARD_NPU_TEX_VENDOR` 指向其 `vendors/customize` 目录。
+
+```sh
+source /path/to/cann/set_env.sh
+source "$STEWARD_NPU_TEX_VENDOR/bin/set_env.bash"
+export NPU_DEVICE=0 STEWARD_RENDER_BACKEND=npu_tex
+python -m steward_npu.renderer_tex <steward.cli 参数>
+```
+
+模型的第一帧在仿真进程里把编译后的 `MjModel`（几何、逐三角形材质、贴图）导出到 `STEWARD_NPU_TEX_CACHE`（默认在系统临时目录下按用户区分），键为模型数组、可见 geom/site 组、MuJoCo 版本和导出代码的哈希；改动单个 geom 的颜色、组、尺寸或位置会重新导出。之后每帧只发送导出物体的世界位姿和相机（取自 `mjv_updateScene` 的视锥，自由相机和各传感器的近平面都适用）。每个仿真进程一个常驻 worker 进程独占一张卡并保留已上传的场景；一帧的 RGB、深度和分割一次算出，经共享内存返回。`STEWARD_NPU_TEX_PYTHON`（或 `STEWARD_NPU_PYTHON`）指定 worker 的解释器，需要 NumPy、PyTorch、torch_npu 和本包。测试：`tests/test_renderer_tex.py`（只用 CPU）；硬件对照：`tests/compare_renderer_tex.py`。
+
 ## 验证
 
 ```sh

@@ -140,7 +140,16 @@ progress.
 
 `renderer_tex/` is a second, independent rendering backend. It draws live MuJoCo scenes with the AscendSim Ascriptor T2 renderer (Ascend C operators): unlit textured clay, i.e. the material colour or texture texel multiplied by a fixed directional clay factor, with no lights, shadows or specular. Depth (metres, MuJoCo convention) and segmentation (`objid`, `objtype` per pixel) follow `mujoco.Renderer`. It is not limited to the toy profile and draws boxes, cylinders, spheres, capsules, planes and meshes, including mesh UV textures and cube textures (2D texgen textures are exported but have not been compared with native images yet). Back faces are culled as in MuJoCo; `STEWARD_NPU_TEX_CULL=0` draws both sides. `mjGEOM_SDF` geoms, height fields, skyboxes and site textures are not drawn.
 
-AscendSim code is read from `steward/npu/ascendsim` (planned as a git submodule; `STEWARD_ASCENDSIM_DIR` overrides the location). The backend uses only `common/npu_ascriptor_t2/src_tree/src` (NPU worker) and `libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py` (scene export in the simulation process). Build the operators once with `common/npu_ascriptor_t2/compile.sh` and set `STEWARD_NPU_TEX_VENDOR` to the resulting `vendors/customize` directory when it is not under `common/npu_ascriptor_t2/build/custom_op/`.
+AscendSim code is read from `steward/npu/ascendsim` (`STEWARD_ASCENDSIM_DIR` overrides the location). That directory is planned as a git submodule pointing at the AscendSim repository; once it is registered, `git submodule update --init steward/npu/ascendsim` fetches it, and until then an AscendSim checkout can be placed there. The backend uses only `common/npu_ascriptor_t2/src_tree/src` (NPU worker) and `libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py` (scene export in the simulation process).
+
+Build the Ascend C operators once with AscendSim's own script:
+
+```sh
+cd steward/npu/ascendsim/common/npu_ascriptor_t2
+ASCEND_TOOLKIT_HOME=/path/to/cann ASCENDSIM_NPU_PYTHON=/path/to/python ./compile.sh
+```
+
+`ASCEND_TOOLKIT_HOME` defaults to `/usr/local/Ascend/cann-8.5.2`. `ASCENDSIM_NPU_PYTHON` is the interpreter with torch_npu; instead of it, `ASCENDSIM_CONDA` can name a conda root whose `ta_sam3` environment is used. The package is written to `common/npu_ascriptor_t2/build/custom_op/vendors/customize`, which is the default of `STEWARD_NPU_TEX_VENDOR`; set that variable only for a package built elsewhere.
 
 ```sh
 source /path/to/cann/set_env.sh

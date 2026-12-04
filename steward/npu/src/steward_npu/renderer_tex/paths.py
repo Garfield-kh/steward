@@ -7,8 +7,9 @@ AscendSim is expected at ``steward/npu/ascendsim`` (planned as a git submodule).
 - ``libero/torch_gpu/fast_tex/{mj_dump,mjx_dump,mujoco_export}.py`` (MuJoCo scene export, CPU side)
 
 The compiled Ascend C operator package is built from the first path with
-``common/npu_ascriptor_t2/compile.sh``; set ``STEWARD_NPU_TEX_VENDOR`` to its
-``vendors/customize`` directory when it is not at the default build location.
+AscendSim's ``common/npu_ascriptor_t2/compile.sh`` into
+``common/npu_ascriptor_t2/build/custom_op/vendors/customize``; set ``STEWARD_NPU_TEX_VENDOR``
+only for a package built elsewhere.
 """
 
 import os

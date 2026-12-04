@@ -156,20 +156,19 @@ def test_robot_chat_takes_control_for_the_turn_and_gives_it_back(tmp_path):
     assert [m["agent"] for m in chat.state()["messages"]] == ["robot"] * 3
 
 
-def test_stopping_a_robot_turn_ends_the_run_and_releases_control(tmp_path):
+@pytest.mark.parametrize("bound", [False, True], ids=["standalone", "bound-runtime"])
+def test_stopping_a_robot_turn_ends_the_run_and_releases_control(tmp_path, bound):
     robot = _home(tmp_path, "robot-1", "ego")
     script = _launcher(tmp_path, "sys.stdin.read()\nprint('{\"type\": \"session\", \"sessionId\": \"s-1\"}', flush=True)\ntime.sleep(30)\n")
     calls = []
 
-    def control(q, b):
-        calls.append(b["action"])
-        return {"owner": None}
-
-    ego = JsonServer({("POST", "/ego/control"): control, ("GET", "/ego/control"): lambda q, b: {"owner": None},
-                      ("POST", "/skill/stop"): lambda q, b: calls.append("stop") or {"stopped": None}}).start()
+    identity = EgoIdentity.create("w:bench", "agilex-usd", skills=("pick",))
+    ego = _robot_ego(calls, (lambda: identity) if bound else None)
     try:
         chat = HarnessChat(ChatConfig(dsh=script, cwd=tmp_path, env_file=tmp_path / ".env", robot_home=robot,
-                                      ego_api=ego.url), lambda: "unused")
+                                      ego_api=None if bound else ego.url), lambda: "unused")
+        if bound:
+            chat.bind_robot(EgoTarget(ego.url, identity))
         chat.send("robot", "去拿椅子")
         deadline = time.time() + 5
         while chat.agents["robot"].session_id is None and time.time() < deadline:
@@ -349,7 +348,7 @@ def test_a_task_given_anew_stops_the_running_turn_and_starts_a_new_conversation(
     assert calls == ["acquire", "stop", "release", "acquire", "release"]
 
 
-@pytest.mark.parametrize("scenario_name", ["phase0-kitchen", "test-pack-through-gate"])
+@pytest.mark.parametrize("scenario_name", ["phase0-kitchen", "phase0-chores", "test-pack-through-gate"])
 def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads_or_resets(
     kitchen_root, tmp_path, scenario_name,
 ):
@@ -414,10 +413,8 @@ def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads
 
 
 def test_a_turn_ended_by_the_budget_reports_a_designed_stop_not_a_failure(tmp_path):
-    """The wall-clock budget ends long turns by design: ``_terminate`` kills the harness process, and
-    on Windows that exit is non-zero with a stderr tail holding only the node startup warning, which
-    used to be reported as a run failure and alarmed the operator. A budget timeout (like an operator
-    cancel) must read as a designed end: no error entry, no failure alert."""
+    """A launcher with unread input cannot block the turn budget. A budget stop produces a system
+    message without a failure alert even when the process exits with a nonzero status."""
     script = _launcher(tmp_path, "time.sleep(30)\n")
     calls = []
 
@@ -429,7 +426,7 @@ def test_a_turn_ended_by_the_budget_reports_a_designed_stop_not_a_failure(tmp_pa
     try:
         chat = HarnessChat(ChatConfig(dsh=script, cwd=tmp_path, env_file=tmp_path / ".env", robot_home=_home(tmp_path, "robot-1", "ego"),
                                       ego_api=ego.url, timeout_s=0.4), lambda: "unused")
-        chat.send("robot", "慢慢来")
+        chat.send("robot", "慢慢来" + "x" * (1024 * 1024))
         _wait_idle(chat, "robot")
     finally:
         ego.stop()

@@ -70,6 +70,14 @@ class _Worker:
         process.stdout.close()
 
 
+def _cull():
+    """Back-face culling like MuJoCo's OpenGL renderer (1, default) or none (0)."""
+    value = os.environ.get("STEWARD_NPU_TEX_CULL", "1")
+    if value not in ("0", "1"):
+        raise ValueError("STEWARD_NPU_TEX_CULL must be 0 or 1")
+    return float(value)
+
+
 def _get_worker():
     global _worker
     if _worker is None or not _worker.alive():
@@ -208,6 +216,7 @@ class TexNpuRenderer:
                                 "poses": scene_export.entity_poses(self._data, export.ent_bodies),
                                 "intrinsics": intrinsics, "world_from_camera": world_from_camera,
                                 "near": near, "far": far, "width": self._width, "height": self._height,
+                                "cull": _cull(),
                                 "shm": block.name})
         h, w = self._height, self._width
         rgb = np.ndarray((h, w, 3), np.uint8, block.buf, 0).copy()

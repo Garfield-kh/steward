@@ -3,7 +3,7 @@
 Protocol on stdin/stdout, one pickled dict per message:
   {"op": "load", "key", "pack", "texpack", "entities"}  -> {"ok", "timing"}
   {"op": "render", "key", "poses", "intrinsics", "world_from_camera", "near", "far",
-   "width", "height", "shm"}                            -> {"ok", "timing"}
+   "width", "height", "cull", "shm"}                    -> {"ok", "timing"}
 Rendered RGB (uint8 HxWx3), depth (float32 HxW, metres, far plane where nothing is hit)
 and the MuJoCo segmentation (int32 HxWx2: objid, objtype; -1 background) are written
 into the caller-owned shared-memory block ``shm``.
@@ -75,7 +75,7 @@ def main():
                 height, width = int(message["height"]), int(message["width"])
                 view = CameraView("cam", tuple(float(x) for x in message["intrinsics"]),
                                   np.asarray(message["world_from_camera"], np.float64), height, width,
-                                  cull=0.0, near=float(message["near"]))
+                                  cull=float(message.get("cull", 1.0)), near=float(message["near"]))
                 poses = pose7_to_mat(np.asarray(message["poses"], np.float64), normalize=True)
                 with torch.no_grad():
                     image = renderer.render(renderer.prepare_views(Frame(0, poses, (view,))))[0]

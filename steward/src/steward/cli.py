@@ -196,6 +196,7 @@ def _host(args, run_dir: Path, start: bool = True):
                        freeze_idle=args.freeze_idle, body=getattr(args, "body", None),
                        dispatch_task=getattr(args, "dispatch_task", False),
                        odom_drift=getattr(args, "odom_drift", False),
+                       appearance=getattr(args, "appearance", "flat"),
                        misnames=load_misnames(args.misnames_config) if getattr(args, "misnames_config", "") else None)
     return host.start() if start else host
 
@@ -1125,6 +1126,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--freeze-idle", action="store_true",
                        help="no world time passes while no robot acts, e.g. while the agents think")
         p.add_argument("--seed", type=int, default=0)
+        if name in ("up", "world"):
+            p.add_argument("--appearance", choices=("flat", "textured"), default="flat",
+                           help="flat keeps the primitive colours; textured draws the open mesh assets")
         p.add_argument("--phase", choices=sorted(PHASES), default=None,
                        help="phase level of the replaceable modules for every episode (switchable at run time "
                             f"from the console); default: the scenario's declared level, else {LATEST_PHASE}")

@@ -223,13 +223,15 @@ class _Textures:
         """Load a local mesh once per compilation, retaining its bytes in the build.
 
         ``scale`` is the MuJoCo mesh asset scale (applied when the mesh is loaded). The cache
-        key includes scale so the same file can appear at two sizes in one model.
+        key includes scale so the same file can appear at two sizes in one model. Unscaled
+        meshes keep a content-only digest so existing names stay stable.
         """
-        key = (ref, tuple(float(s) for s in scale) if scale is not None else None)
+        key = (ref, None if scale is None else tuple(float(s) for s in scale))
         if key not in self.meshes:
             path = Path(ref)
             content = path.read_bytes()
-            digest = hashlib.sha256(content + repr(key[1]).encode()).hexdigest()
+            digest = hashlib.sha256(content).hexdigest() if scale is None else hashlib.sha256(
+                content + repr(key[1]).encode()).hexdigest()
             name = "mesh-" + digest + "-" + path.suffix.lstrip(".")
             filename = name + path.suffix
             if filename not in self.files:
@@ -253,7 +255,9 @@ class _Textures:
         self.files[filename] = content
         name = f"m{len(self.materials)}"
         ET.SubElement(self.element, "texture", name=name, type="2d", file=filename)
-        ET.SubElement(self.element, "material", name=name, texture=name, rgba="1 1 1 1")
+        # Scanned UV atlases must not be remapped as if the texture were uniform.
+        ET.SubElement(self.element, "material", name=name, texture=name, texuniform="false",
+                      rgba="1 1 1 1")
         self.materials[key] = name
         return name
 
@@ -293,7 +297,6 @@ class _Textures:
         ET.SubElement(self.element, "material", name=name, texture=name, rgba="1 1 1 1")
         self.materials[key] = name
         return name
-
 
 def _solid_png(colour: tuple[float, ...], width: int, height: int) -> bytes:
     """A PNG of one RGB colour."""
@@ -341,13 +344,22 @@ def _emit_entity(world: ET.Element, actuators: ET.Element, ent: Entity, initial:
             ET.SubElement(body, "freejoint", name=jname)
             names.root_joints.append(jname)
     names.bodies[root_link.id] = body_name
-    _emit_link(body, ent, root_link.id, names, textures, appearance)
-    _emit_children(body, actuators, ent, root_link.id, names, initial, textures, appearance)
+    covered = appearance == "textured" and _entity_has_mesh(ent)
+    _emit_link(body, ent, root_link.id, names, textures, appearance, covered)
+    _emit_children(body, actuators, ent, root_link.id, names, initial, textures, appearance, covered)
     return names
 
 
+def _entity_has_mesh(ent: Entity) -> bool:
+    for link in ent.rigid.links:
+        for geom in link.geometry.get("visual", []):
+            if geom.get("kind") == "mesh":
+                return True
+    return False
+
+
 def _emit_children(parent_el: ET.Element, actuators: ET.Element, ent: Entity, parent_id: str, names: EntityNames,
-                   initial: dict, textures: _Textures, appearance: str) -> None:
+                   initial: dict, textures: _Textures, appearance: str, covered: bool) -> None:
     tree = ent.rigid
     for joint in tree.joints:
         if joint.parent != parent_id:
@@ -382,8 +394,8 @@ def _emit_children(parent_el: ET.Element, actuators: ET.Element, ent: Entity, pa
                 lim = joint.limits.value if joint.limits else None
                 names.actuators[joint.id] = _emit_actuator(actuators, jname, jname, joint.actuator, lim)
                 names.actuator_joints[joint.id] = jname
-        _emit_link(body, ent, joint.child, names, textures, appearance)
-        _emit_children(body, actuators, ent, joint.child, names, initial, textures, appearance)
+        _emit_link(body, ent, joint.child, names, textures, appearance, covered)
+        _emit_children(body, actuators, ent, joint.child, names, initial, textures, appearance, covered)
 
 
 def _emit_actuator(actuators: ET.Element, name: str, joint: str, act: dict, limits: dict | None) -> str:
@@ -416,11 +428,28 @@ def _emit_actuator(actuators: ET.Element, name: str, joint: str, act: dict, limi
 
 
 def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, textures: _Textures,
-               appearance: str) -> None:
+               appearance: str, covered: bool = False) -> None:
     link = ent.rigid.link(link_id)
     material = link.material.value if link.material else {}
     collision = link.geometry.get("collision", [])
-    visual = link.geometry.get("visual", [])
+    # Open-license meshes are the textured picture. Flat keeps the primitives, so the default
+    # frame and the ideal-detection bounds stay on the collision shapes.
+    # Open scans are marked ``when="textured"`` so flat mode keeps fitted primitives (and ideal
+    # OBBs). Imported MJCF meshes have no ``when`` and stay visible in both appearances.
+    raw_visual = [g for g in link.geometry.get("visual", []) if g.get("when") in (None, appearance)]
+    if appearance == "textured":
+        meshes = [g for g in raw_visual if g.get("kind") == "mesh"]
+        # A scanned body covers a part that has no picture of its own, such as the second scissor
+        # blade. A drawer that brings its own front mesh and interior boxes is drawn: the boxes are
+        # marked ``when="textured"`` so the flat picture stays the collision primitives.
+        if meshes:
+            visual = meshes + [g for g in raw_visual if g.get("kind") != "mesh"]
+        elif covered:
+            visual = []
+        else:
+            visual = raw_visual
+    else:
+        visual = raw_visual
     mass = link.inertial.value.get("mass") if link.inertial else None
     inertia = link.inertial.value if link.inertial else {}
     explicit_inertia = "diagonal" in inertia
@@ -431,6 +460,8 @@ def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, 
     volumes = [_volume(g) for g in collision] if not explicit_inertia else [0.0] * len(collision)
     total_volume = sum(volumes) or 1.0
     body_name = body.get("name")
+    # Textured mode draws open meshes but keeps the fitted primitives for contact. A scanned
+    # distance field made the kitchen tens of times slower.
     for k, g in enumerate(collision):
         attrs = _geom_attrs(g, textures, appearance)
         attrs["name"] = f"{body_name}::c{k}"
@@ -447,7 +478,7 @@ def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, 
             attrs["density"] = f"{material['density']}"
         if "rgba" not in attrs:
             attrs["rgba"] = "0.6 0.6 0.6 1" if visual else "0.7 0.7 0.7 1"
-        if visual:
+        if visual or covered:
             attrs["group"] = "3"
         ET.SubElement(body, "geom", **attrs)
         names.collision_geoms.append(attrs["name"])
@@ -510,10 +541,12 @@ def _geom_attrs(g: dict, textures: _Textures, appearance: str) -> dict:
         at = g.get("pose") or {"p": [0, 0, 0], "q": [1, 0, 0, 0]}
         attrs = {"type": "mesh", "mesh": textures.mesh(g["ref"], g.get("scale")),
                  "pos": _fmt(at["p"]), "quat": _fmt(at["q"])}
-        if "textureFile" in g:
+        if g.get("textureFile"):
             attrs["material"] = textures.texture_2d(g["textureFile"])
-        else:
-            attrs["rgba"] = _fmt(g.get("rgba", [0.7, 0.7, 0.7, 1]))
+        if "rgba" in g:
+            attrs["rgba"] = _fmt(g["rgba"])
+        elif "material" not in attrs:
+            attrs["rgba"] = "0.7 0.7 0.7 1"
         return attrs
     if g["kind"] != "primitive":
         raise NotImplementedError(f"{g['kind']} geometry is not simulated in Phase 0")

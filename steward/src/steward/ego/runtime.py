@@ -282,11 +282,13 @@ class RobotLink:
         """The registered embodiment on this robot port, without scene or object state."""
         return call("GET", f"{self.url}/identity")
 
-    def require_body(self, body: str) -> None:
-        """Reject a controller whose model does not match the connected robot."""
-        actual = self.identity()["embodiment"]
+    def require_body(self, body: str) -> dict:
+        """Return the connected robot identity after checking its controller model."""
+        identity = self.identity()
+        actual = identity["embodiment"]
         if actual != body:
             raise ValueError(f"Controller for {body!r} cannot drive {actual!r}; use steward ego --body {actual}")
+        return identity
 
     def sensors(self) -> dict:
         if _assembly_enabled():
@@ -1882,6 +1884,11 @@ class EgoRuntime:
             return self.estimator.resettle(drawer_id, np.asarray(delta, float), before)
 
     # ------------------------------------------------------------- Ego API
+    @property
+    def selectable_arms(self) -> tuple[str, ...]:
+        """Arm names accepted by prediction and skill execution."""
+        return tuple(self._arm_esims)
+
     def summary(self) -> dict:
         if _assembly_enabled():
             from steward.ego import supply_reliability as sr

@@ -35,23 +35,22 @@ _CYLINDER = int(mujoco.mjtGeom.mjGEOM_CYLINDER)
 _CAPSULE = int(mujoco.mjtGeom.mjGEOM_CAPSULE)
 _PLANE = int(mujoco.mjtGeom.mjGEOM_PLANE)
 _MESH = int(mujoco.mjtGeom.mjGEOM_MESH)
-_SDF = int(mujoco.mjtGeom.mjGEOM_SDF)
 
-# Mesh convex-hull vertices in the geom frame. MuJoCo's geom_aabb follows the mesh's principal
-# inertia axes, so its rotated corners overstate the extent. A distance-field geom uses the same
-# mesh, and its type is not a primitive the corner loop can measure.
+
+# Mesh convex-hull vertices in the geom frame, per compiled model and mesh id. MuJoCo's geom_aabb
+# is aligned with the mesh's principal inertia axes, so its rotated corners overstate the extent.
 _MESH_HULLS: weakref.WeakKeyDictionary[mujoco.MjModel, dict[int, np.ndarray]] = weakref.WeakKeyDictionary()
 
 
 def _mesh_hull(model: mujoco.MjModel, mesh_id: int) -> np.ndarray:
     hulls = _MESH_HULLS.setdefault(model, {})
     if mesh_id not in hulls:
-        start = int(model.mesh_vertadr[mesh_id])
-        verts = np.array(model.mesh_vert[start:start + int(model.mesh_vertnum[mesh_id])], dtype=float)
+        start = model.mesh_vertadr[mesh_id]
+        verts = np.array(model.mesh_vert[start:start + model.mesh_vertnum[mesh_id]], dtype=float)
         try:
             hulls[mesh_id] = verts[ConvexHull(verts).vertices]
         except QhullError:
-            hulls[mesh_id] = verts
+            hulls[mesh_id] = verts  # A flat or degenerate mesh has no 3D hull; all vertices bound it.
     return hulls[mesh_id]
 
 
@@ -89,7 +88,7 @@ def entity_obb(model: mujoco.MjModel, data: mujoco.MjData, names: EntityNames,
             continue
         r_g = data.geom_xmat[gid].reshape(3, 3)
         p_g = data.geom_xpos[gid]
-        if int(model.geom_type[gid]) in (_MESH, _SDF):
+        if model.geom_type[gid] == _MESH:
             points = (_mesh_hull(model, int(model.geom_dataid[gid])) @ r_g.T + p_g - p_root) @ r_root
             lo = np.minimum(lo, points.min(axis=0))
             hi = np.maximum(hi, points.max(axis=0))

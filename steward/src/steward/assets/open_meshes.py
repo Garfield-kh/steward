@@ -44,10 +44,15 @@ def _fit(folder: Path, asset: str, size: tuple[float, float, float]) -> Path:
     return dest
 
 
+def _scan(g: dict) -> dict:
+    """Mark an open scan so flat appearance keeps the fitted primitives instead."""
+    return {**g, "when": "textured"}
+
+
 def _geom(folder: Path, asset: str, size: tuple[float, float, float], rgba: list[float]) -> dict:
     obj = _fit(folder, asset, size)
     png = folder / asset / f"{asset}.png"
-    return mesh(str(obj), None, rgba, str(png))
+    return _scan(mesh(str(obj), None, rgba, str(png)))
 
 
 def _extent(folder: Path, asset: str) -> list[float]:
@@ -72,7 +77,7 @@ def _fit_height(folder: Path, asset: str, height: float) -> Path:
 
 
 def _textured(folder: Path, asset: str, obj: Path, rgba: list[float]) -> dict:
-    return mesh(str(obj), None, list(rgba), str(folder / asset / f"{asset}.png"))
+    return _scan(mesh(str(obj), None, list(rgba), str(folder / asset / f"{asset}.png")))
 
 
 def bowl_mesh(radius: float, height: float, rgba: list[float]) -> dict:
@@ -85,7 +90,7 @@ def bowl_mesh(radius: float, height: float, rgba: list[float]) -> dict:
     del height
     obj = _fit_diameter(_GSO, "cereal_bowl", radius * 2)
     png = _GSO / "cereal_bowl" / "cereal_bowl.png"
-    return mesh(str(obj), None, list(rgba), str(png))
+    return _scan(mesh(str(obj), None, list(rgba), str(png)))
 
 
 def table_mesh(width: float, depth: float, height: float) -> dict:
@@ -136,14 +141,14 @@ def cup_mesh(radius: float, height: float, rgba: list[float]) -> dict:
     del radius
     obj = _fit_height(_GSO, "tumbler_cup", height)
     if len(rgba) > 3 and float(rgba[3]) < 0.9:
-        return mesh(str(obj), None, list(rgba))
+        return _scan(mesh(str(obj), None, list(rgba)))
     return _textured(_GSO, "tumbler_cup", obj, list(rgba))
 
 
 def wine_glass_mesh(height: float, rgba: list[float]) -> dict:
     """Stemmed wine glass, scaled uniformly to the collision stack's height. No photograph."""
     obj = _fit_height(_GSO, "wine_glass", height)
-    return mesh(str(obj), None, list(rgba))
+    return _scan(mesh(str(obj), None, list(rgba)))
 
 
 def _fit_span(folder: Path, asset: str, length: float, axis: int = 0) -> Path:
@@ -166,21 +171,21 @@ def counter_mesh(width: float, depth: float, height: float) -> dict:
     """Long wooden cabinet, fitted to this counter's top. The slatted front faces local -y."""
     obj = _fit(_POLY, "modern_cabinet", (width, depth, height))
     png = _POLY / "modern_cabinet" / "modern_cabinet.png"
-    return mesh(str(obj), pose([0, 0, 0], quat_from_yaw(math.pi)), [1.0, 1.0, 1.0, 1.0], str(png))
+    return _scan(mesh(str(obj), pose([0, 0, 0], quat_from_yaw(math.pi)), [1.0, 1.0, 1.0, 1.0], str(png)))
 
 
 def sideboard_mesh(length: float, depth: float, height: float) -> dict:
     """The same cabinet turned so its length runs along local y and its front faces +x."""
     obj = _fit(_POLY, "modern_cabinet", (length, depth, height))
     png = _POLY / "modern_cabinet" / "modern_cabinet.png"
-    return mesh(str(obj), pose([0, 0, 0], quat_from_yaw(-math.pi / 2)), [1.0, 1.0, 1.0, 1.0], str(png))
+    return _scan(mesh(str(obj), pose([0, 0, 0], quat_from_yaw(-math.pi / 2)), [1.0, 1.0, 1.0, 1.0], str(png)))
 
 
 def cabinet_mesh(width: float, depth: float, height: float) -> dict:
     """Painted nightstand. Width runs along local y and the front faces +x."""
     obj = _fit(_POLY, "nightstand", (width, depth, height))
     png = _POLY / "nightstand" / "nightstand.png"
-    return mesh(str(obj), pose([0, 0, 0], quat_from_yaw(-math.pi / 2)), [1.0, 1.0, 1.0, 1.0], str(png))
+    return _scan(mesh(str(obj), pose([0, 0, 0], quat_from_yaw(-math.pi / 2)), [1.0, 1.0, 1.0, 1.0], str(png)))
 
 
 def split_drawer_front(asset: str, size: tuple[float, float, float], yaw: float,
@@ -227,8 +232,8 @@ def split_drawer_front(asset: str, size: tuple[float, float, float], yaw: float,
         _write_obj(shell_path, verts, uvs, shell_faces, None)
         if photo_front:
             _write_obj(front_path, verts, uvs, front_faces, lambda v: _sub(_rotate(v, yaw), origin))
-    shell = mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png)
-    front = mesh(str(front_path), pose(), [1.0, 1.0, 1.0, 1.0], png) if photo_front else None
+    shell = _scan(mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png))
+    front = _scan(mesh(str(front_path), pose(), [1.0, 1.0, 1.0, 1.0], png)) if photo_front else None
     return shell, front
 
 
@@ -250,8 +255,8 @@ def scanned_drawer(asset: str, size: tuple[float, float, float], yaw: float,
                              _POLY / "fitted" / f"{asset}-drawer-{tag}.obj",
                              lambda v: _sub(_rotate(v, yaw), origin))
     png = str(_POLY / asset / f"{asset}.png")
-    shell = mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png)
-    drawer = mesh(str(drawer_path), pose(), [1.0, 1.0, 1.0, 1.0], png)
+    shell = _scan(mesh(str(shell_path), pose([0, 0, 0], quat_from_yaw(yaw)), [1.0, 1.0, 1.0, 1.0], png))
+    drawer = _scan(mesh(str(drawer_path), pose(), [1.0, 1.0, 1.0, 1.0], png))
     return shell, drawer
 
 
@@ -363,7 +368,7 @@ def surface_mesh(size: tuple[float, float, float], at: dict, texture: str, tile:
     """A flat surface the size of a floor or a wall, covered with a repeating photograph."""
     obj = _surface_box(tuple(size), tile)
     png = _POLY / "surfaces" / f"{texture}.png"
-    return mesh(str(obj), at, [1.0, 1.0, 1.0, 1.0], str(png))
+    return _scan(mesh(str(obj), at, [1.0, 1.0, 1.0, 1.0], str(png)))
 
 
 def teddy_mesh(height: float) -> dict:

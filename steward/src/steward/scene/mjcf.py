@@ -220,7 +220,12 @@ class _Textures:
     meshes: dict[tuple, str] = field(default_factory=dict)
 
     def mesh(self, ref: str, scale: list[float] | None = None) -> str:
-        """Load a local mesh once per compilation, retaining its bytes in the build."""
+        """Load a local mesh once per compilation, retaining its bytes in the build.
+
+        ``scale`` is the MuJoCo mesh asset scale (applied when the mesh is loaded). The cache
+        key includes scale so the same file can appear at two sizes in one model. Unscaled
+        meshes keep a content-only digest so existing names stay stable.
+        """
         key = (ref, None if scale is None else tuple(float(s) for s in scale))
         if key not in self.meshes:
             path = Path(ref)
@@ -237,6 +242,24 @@ class _Textures:
                 ET.SubElement(self.element, "mesh", **attrs)
             self.meshes[key] = name
         return self.meshes[key]
+
+    def texture_2d(self, path: str) -> str:
+        """Register a 2D image as a MuJoCo material for UV-mapped mesh geoms; return its name."""
+        content = Path(path).read_bytes()
+        digest = hashlib.sha256(content).hexdigest()[:16]
+        key = ("tex2d", digest)
+        if key in self.materials:
+            return self.materials[key]
+        suffix = Path(path).suffix.lower() or ".png"
+        filename = f"tex2d-{digest}{suffix}"
+        self.files[filename] = content
+        name = f"m{len(self.materials)}"
+        ET.SubElement(self.element, "texture", name=name, type="2d", file=filename)
+        # Scanned UV atlases must not be remapped as if the texture were uniform.
+        ET.SubElement(self.element, "material", name=name, texture=name, texuniform="false",
+                      rgba="1 1 1 1")
+        self.materials[key] = name
+        return name
 
     def finish(self, rgba: list[float]) -> str | None:
         """Material name for a procedural finish of ``rgba``, or ``None`` when it stays flat."""
@@ -274,20 +297,6 @@ class _Textures:
         ET.SubElement(self.element, "material", name=name, texture=name, rgba="1 1 1 1")
         self.materials[key] = name
         return name
-
-    def file_material(self, path: str) -> str:
-        """PNG albedo using the mesh's texture coordinates."""
-        key = ("file", path)
-        if key in self.materials:
-            return self.materials[key]
-        name = f"m{len(self.materials)}"
-        filename = name + ".png"
-        self.files[filename] = Path(path).read_bytes()
-        ET.SubElement(self.element, "texture", name=name, type="2d", file=filename)
-        ET.SubElement(self.element, "material", name=name, texture=name, texuniform="false", rgba="1 1 1 1")
-        self.materials[key] = name
-        return name
-
 
 def _solid_png(colour: tuple[float, ...], width: int, height: int) -> bytes:
     """A PNG of one RGB colour."""
@@ -425,6 +434,8 @@ def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, 
     collision = link.geometry.get("collision", [])
     # Open-license meshes are the textured picture. Flat keeps the primitives, so the default
     # frame and the ideal-detection bounds stay on the collision shapes.
+    # Open scans are marked ``when="textured"`` so flat mode keeps fitted primitives (and ideal
+    # OBBs). Imported MJCF meshes have no ``when`` and stay visible in both appearances.
     raw_visual = [g for g in link.geometry.get("visual", []) if g.get("when") in (None, appearance)]
     if appearance == "textured":
         meshes = [g for g in raw_visual if g.get("kind") == "mesh"]
@@ -438,7 +449,7 @@ def _emit_link(body: ET.Element, ent: Entity, link_id: str, names: EntityNames, 
         else:
             visual = raw_visual
     else:
-        visual = [g for g in raw_visual if g.get("kind") != "mesh"]
+        visual = raw_visual
     mass = link.inertial.value.get("mass") if link.inertial else None
     inertia = link.inertial.value if link.inertial else {}
     explicit_inertia = "diagonal" in inertia
@@ -531,7 +542,7 @@ def _geom_attrs(g: dict, textures: _Textures, appearance: str) -> dict:
         attrs = {"type": "mesh", "mesh": textures.mesh(g["ref"], g.get("scale")),
                  "pos": _fmt(at["p"]), "quat": _fmt(at["q"])}
         if g.get("textureFile"):
-            attrs["material"] = textures.file_material(g["textureFile"])
+            attrs["material"] = textures.texture_2d(g["textureFile"])
         if "rgba" in g:
             attrs["rgba"] = _fmt(g["rgba"])
         elif "material" not in attrs:

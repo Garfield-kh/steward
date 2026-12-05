@@ -752,7 +752,17 @@ class SkillExecutor:
             angle = evidence["orientation"]
             job.log.append(f"[RSI_PLACE_YAW] {object_id} {angle['status']} "
                            f"axisDeltaDeg={angle.get('axisDeltaDeg')}; directed yaw unverified")
-        job.message = f"release executed for {object_id}; placement unverified: {evidence['reason']}"
+        posterior = job.posterior or {}
+        if evidence.get("status") == "observed" or posterior.get("observed"):
+            # A look after the release measured where the object stands: say so, with the residual.
+            obs = evidence.get("observation") or {}
+            spot = obs.get("centreM") or posterior.get("p")
+            message = f"placed {object_id}; observed at {spot}"
+            if evidence.get("deltaXYM") is not None:
+                message += f" (deltaXYM={evidence['deltaXYM']})"
+            job.message = message
+        else:
+            job.message = f"release executed for {object_id}; placement unverified: {evidence['reason']}"
 
     def _report_posterior(self, job: Job, object_id: str, plan: dict) -> None:
         """Look at ``object_id`` once more after the skill moved it, and carry what is now believed
@@ -2123,6 +2133,7 @@ class SkillExecutor:
                 for key in ('wrist_roll','wrist_yaw'):
                     if abs(self._state()['joints'].get(key,0.)) >= self.config.joint_tol:
                         self._set_joint(key,0.)
+                self._report_posterior(job, plan['object'], plan)
                 self._report_placement(job, plan['object'])
                 return
             # Once the object is released the place has succeeded: an exit that hits a USD hole (common
@@ -2177,6 +2188,7 @@ class SkillExecutor:
                 except (SkillFailed, OutOfReach):
                     pass
             job.message = f"placed {plan['object']} on {plan['support']}"
+            self._report_posterior(job, plan["object"], plan)
             self._report_placement(job, plan["object"])
     else:
         def _place(self, job: Job, plan: dict) -> None:

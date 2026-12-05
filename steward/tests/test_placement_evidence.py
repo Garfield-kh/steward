@@ -4,6 +4,7 @@ from itertools import product
 import numpy as np
 import pytest
 
+from steward.assembly_profile import enabled as assembly_enabled
 from steward.assets.generators import steward_bot
 from steward.ego.estimator import EgoEstimator, Track
 from steward.ego.perception import Segment
@@ -126,6 +127,30 @@ def test_rejected_cloud_does_not_produce_evidence():
     track.pinned = True
     see(est, track)
     assert est.placement_evidence(track.id)["status"] == "unknown"
+
+
+@pytest.mark.skipif(not assembly_enabled(), reason="exercises the assembly place's stayNear exit")
+def test_assembly_staynear_place_reports_the_posterior_before_the_evidence():
+    state = {"stamp": 10., "joints": {"reach": .1}}
+    commands, order = [], []
+    executor = SkillExecutor(commands.append, lambda: state, lambda eid: eid,
+                             posterior=lambda oid, plan: (order.append('posterior'),
+                                 {"observed": True, "p": [.2, .3, .8], "predictedSpot": None})[1],
+                             placement_evidence=lambda eid: (order.append('placement'),
+                                 {"ok": None, "status": "unknown", "entity": eid,
+                                  "reason": "no independent post-release observation"})[1])
+    # Actuator stubs exercise the real place sequence, without a simulator or body connection.
+    for name in ("_dock", "_set_joint", "_ramp_joint", "_align_lateral", "_reach_out", "_reach_over",
+                 "_wait", "_settle_for_release", "_withdraw", "_untilt", "_backoff", "_exit_long_reach"):
+        setattr(executor, name, lambda *a, **kw: None)
+    executor._over_support = lambda plan: True
+    job = Job("j", "place", "r")
+    plan = {"object": "load", "support": "surface", "spot": [.2, .3], "floor": [.2, .3],
+            "lift": .8, "stayNear": True}
+    executor._place(job, plan)
+    assert order == ['posterior', 'placement']  # the look precedes the evidence report
+    assert job.posterior["observed"] is True and job.posterior["p"][2] == pytest.approx(.8)
+    assert "unverified" not in job.message
 
 
 @pytest.mark.parametrize("floor", [False, True])

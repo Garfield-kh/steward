@@ -570,6 +570,7 @@ class EgoRuntime:
                                           self._mark_held, self.config.motion,
                                           shift=self._shift_track, on_error=lambda msg: self.alert(msg, "skill"),
                                           on_finish=self._skill_finished, on_release=self._released,
+                                          posterior=self._posterior_look,
                                           placement_evidence=self._placement_evidence,
                                           on_release_target=self._released,
                                           assemble_onto=self._assemble_onto,

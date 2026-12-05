@@ -249,6 +249,13 @@ def robot_brief(identity: EgoIdentity | None) -> str:
     lines = []
     if body is not None:
         lines.append(f"本体：{body['label']}。{body['description']}。")
+    if identity.fixed_base and getattr(identity, "fixed_heading", False):
+        lines.append("你的底座固定在原地，既不能移动也不能转动：没有导航；每只手臂只能沿它现在朝向的那条线伸缩工作，"
+                     "目标要在某只手臂的这条线上，用 arm 参数选那只手臂；相机固定，没有环视（look_around）；"
+                     "够不到的物体如实汇报，不要尝试走过去或转过去。")
+    elif identity.fixed_base:
+        lines.append("你的底座固定在原地，不能移动：没有导航，只能转动手臂、在手臂从这里够得到的范围内工作；"
+                     "相机固定、不随手臂转动，没有环视（look_around）；够不到的物体如实汇报，不要尝试走过去。")
     if identity.skills:
         lines.append("当前运行时技能：" + "、".join(identity.skills) + "。")
     if identity.arms:

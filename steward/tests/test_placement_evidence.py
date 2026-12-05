@@ -31,6 +31,22 @@ def see(est, track, stamp=11, border=False, invalid=0., centre=(.35, .28, .8)):
                             "size": np.array([.08, .06, .04]), "yaw": 0}, np.zeros(3))
 
 
+def test_release_and_evidence_follow_merged_identity():
+    est, track = setup_release()
+    survivor = Track(id="e:90", category_counts={"box": 1}, pos=np.array([.5, .5, .8]),
+                     var=np.full(3, .01**2), yaw=0, yaw_var=.01, size=np.array([.08, .06, .04]),
+                     observations=5, first_seen=0, last_seen=1)
+    est.tracks[survivor.id] = survivor
+    est._drop(track, "merged: part of a larger object", into=survivor)
+    assert est.canonical_id("load") == "e:90"
+    est.release_at("load", [.2, .3], body={"stamp": 10})  # the id the skill still holds
+    assert survivor.pos[:2] == pytest.approx([.2, .3])  # the belief lands on the survivor
+    see(est, survivor)
+    evidence = est.placement_evidence("load")
+    assert evidence["status"] == "observed"
+    assert evidence["entity"] == "load" and evidence["resolvedEntity"] == "e:90"
+
+
 def test_release_prediction_is_never_an_observation():
     est, track = setup_release()
     assert track.pos[:2] == pytest.approx([.2, .3])

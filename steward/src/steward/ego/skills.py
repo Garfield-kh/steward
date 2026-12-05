@@ -746,13 +746,23 @@ class SkillExecutor:
                 job.postcondition.update(public(binding),
                     newReleaseExecuted=bool(binding.get('newReleaseExecuted')),
                     specifiedTargetReleased=bool(binding.get('newReleaseExecuted') and binding['transportCommitted']))
+        posterior = job.posterior or {}
+        if evidence.get("status") != "observed" and posterior.get("observed"):
+            # The placement record has no post-release sensor sample of its own yet, but the
+            # posterior look did see the object again after the release: that look is this
+            # place's post-release observation, so the postcondition states it instead of an
+            # unknown that would contradict the message.
+            evidence["status"] = "observed"
+            evidence["observation"] = {"centreM": [round(float(v), 3) for v in posterior.get("p") or []],
+                                       "source": "posterior_look"}
+            evidence["reason"] = ("the post-release posterior look observed the object at this pose; "
+                                  "the placement record's own sensor sample is still pending")
         job.log.append(f"[RSI_PLACE_EVIDENCE] {object_id} {evidence['status']} "
                        f"deltaXYM={evidence.get('deltaXYM')}; ok=null")
         if "orientation" in evidence:
             angle = evidence["orientation"]
             job.log.append(f"[RSI_PLACE_YAW] {object_id} {angle['status']} "
                            f"axisDeltaDeg={angle.get('axisDeltaDeg')}; directed yaw unverified")
-        posterior = job.posterior or {}
         if evidence.get("status") == "observed" or posterior.get("observed"):
             # A look after the release measured where the object stands: say so, with the residual.
             obs = evidence.get("observation") or {}

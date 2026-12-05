@@ -182,6 +182,41 @@ def test_untriggered_job_serialization_and_optional_callback_are_unchanged():
     assert job.message == "original" and job.log == []
 
 
+def test_postcondition_follows_a_successful_posterior_look():
+    """The receipt must not say 'observed at' in its message while its postcondition still reports
+    unknown: the posterior look is this place's post-release observation, in both fields."""
+    state = {"stamp": 10., "joints": {"reach": .1}}
+    executor = SkillExecutor(lambda cmd: None, lambda: state, lambda eid: eid,
+                             posterior=lambda oid, plan: {"observed": True, "p": [.6, 0., .78],
+                                                          "predictedSpot": None},
+                             placement_evidence=lambda eid: {"ok": None, "status": "unknown", "entity": eid,
+                                                             "reason": "no independent post-release observation"})
+    job = Job("j", "place", "r")
+    executor._report_posterior(job, "load", {})
+    executor._report_placement(job, "load")
+    post = job.postcondition
+    assert post["status"] == "observed"
+    assert post["observation"]["centreM"] == pytest.approx([.6, 0., .78])
+    assert post["observation"]["source"] == "posterior_look"
+    assert "pending" in post["reason"]  # the record's own stricter sample is still owed
+    assert "unverified" not in job.message and "observed at" in job.message
+
+
+def test_postcondition_stays_unknown_when_the_posterior_look_sees_nothing():
+    """A failed or empty posterior look must not dress the release up as observed anywhere."""
+    state = {"stamp": 10., "joints": {"reach": .1}}
+    executor = SkillExecutor(lambda cmd: None, lambda: state, lambda eid: eid,
+                             posterior=lambda oid, plan: {"observed": False, "note": "nothing there"},
+                             placement_evidence=lambda eid: {"ok": None, "status": "unknown", "entity": eid,
+                                                             "reason": "no independent post-release observation"})
+    job = Job("j", "place", "r")
+    executor._report_posterior(job, "load", {})
+    executor._report_placement(job, "load")
+    assert job.postcondition["status"] == "unknown"
+    assert job.postcondition.get("observation") is None
+    assert "observed at" not in job.message and "unverified" in job.message
+
+
 def test_evidence_failure_after_release_does_not_imply_rollback():
     def unavailable(eid):
         raise RuntimeError("sensor disconnected")

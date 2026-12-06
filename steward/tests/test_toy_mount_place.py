@@ -66,3 +66,50 @@ def test_place_screw_seats_on_the_wheel_hub():
     wheel = scene.entity("e:wheel")
     wx, wy = wheel.pose.value["p"][0], wheel.pose.value["p"][1]
     assert receipt["plan"]["spot"] == pytest.approx([wx, wy], abs=1e-3)
+
+
+def test_place_hole_survives_merged_id_churn():
+    """Ids the belief merged away resolve before the fit: post-churn names still seat the mount."""
+    from steward.ego.estimator import EgoEstimator
+    model = steward_bot().to_dict()
+    est = EgoEstimator(robot_model=model)
+    est.odometry = {"x": 0.0, "y": 1.0, "yaw": -math.pi / 2, "sigma": {"pos": 0.0, "yaw": 0.0}}
+    est.joints = {"lift": 0.85, "reach": 0.1, "wrist_yaw": 0.0, "wrist_roll": 0.0}
+    est.tracks["e:table"] = _track("e:table", "table", [0.0, 0.0, 0.375], [0.8, 0.8, 0.75])
+    est.tracks["e:76"] = _track("e:76", "car_body", [0.25, 0.1, 0.772], [0.16, 0.10, 0.045])
+    est.tracks["e:38"] = _track("e:38", "car_wheel", [0.35, 0.3, 0.758], [0.05, 0.05, 0.016])
+    est.merged_into["e:3"] = "e:76"
+    est.merged_into["e:15"] = "e:38"
+    est.held_id = "e:38"
+    est.tracks["e:38"].held = True
+    # The runtime canonicalises the caller's pre-churn ids before prediction.
+    params = {"target": est.canonical_id("e:15"), "on": est.canonical_id("e:3"), "hole": "wheel_0"}
+    receipt = _esim(model).predict(est.to_scene(), "place", params)
+    assert receipt["feasible"], receipt["issues"]
+    assert any("aligned screw holes on e:76" in i and "hub->wheel_0" in i for i in receipt["issues"])
+    assert receipt["plan"]["spot"] == pytest.approx([0.30, 0.148], abs=1e-3)
+
+
+def test_place_hole_on_a_box_support_says_why_it_cannot_mate():
+    """A hole-targeted call must never degrade into a silent box placement: the receipt names the
+    mismatch instead of seat-and-forget."""
+    model, scene = _car_scene("e:wheel")
+    scene.entity("e:body").category.value = "box"
+    receipt = _esim(model).predict(scene, "place", {"on": "e:body", "hole": "wheel_0"})
+    assert not receipt["feasible"]
+    assert any("hole target unavailable" in i and "box" in i for i in receipt["issues"])
+    # Without the hole target the box placement keeps its ordinary path.
+    plain = _esim(model).predict(scene, "place", {"on": "e:body"})
+    assert "hole target unavailable" not in str(plain["issues"])
+
+
+def test_place_wheel_hub_seats_in_the_mate_heading_not_the_carry_heading():
+    """A round hub cannot verify a half turn: the catalogue seat keeps the mate's heading, so a
+    carried rotation cannot leave the wheel 180 degrees off its mount."""
+    from steward.scene.schema import Est
+    model, scene = _car_scene("e:wheel")
+    wheel = scene.entity("e:wheel")
+    wheel.state_vars["orientation"] = Est(value={"graspWorldYawRad": math.pi / 2})
+    receipt = _esim(model).predict(scene, "place", {"on": "e:body", "hole": "wheel_0"})
+    assert receipt["feasible"], receipt["issues"]
+    assert receipt["plan"]["yaw"] == pytest.approx(0.0, abs=1e-6)  # the body's heading

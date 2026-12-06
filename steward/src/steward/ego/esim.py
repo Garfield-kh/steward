@@ -1853,6 +1853,14 @@ class Esim:
             raise PredictionError("the gripper is not holding anything")
         support = es.find(params.get("on", "")) if "on" in params else None
         if support is not None and support.category.value == "box":
+            if (params.get("hole") is not None or params.get("alignTo") is not None
+                    or params.get("alignHoles") is True):
+                # A hole-targeted call must never degrade into a silent box placement: say why
+                # the target cannot mate instead of seat-and-forget.
+                raise PredictionError(
+                    f"hole target unavailable: {support.id} is categorized as a box, and box "
+                    "placement has no screw-hole mating; re-identify the support (a wheel mount "
+                    "lives on a car_body) or drop hole/alignTo for an ordinary box placement")
             from steward.ego.box_placement import predict
             return predict(self, es, params, held, support)
         seat_entry = None
@@ -2821,13 +2829,13 @@ class Esim:
         candidates = []
         for held_frames, mate_frames in frames:
             for hh, mh in itertools.product(held_frames, mate_frames):
-                for o, a, pairs in self._fit_one_hole_frame(held, hh, mate, mh, yaw):
+                for o, a, pairs in self._fit_one_hole_frame(held, hh, mate, mh, yaw, grouped):
                     if not any(abs(_wrap(a - angle)) < 1e-7 and np.linalg.norm(o - off) < 1e-7
                                for off, angle, _ in candidates):
                         candidates.append((o, a, pairs))
         return candidates
 
-    def _fit_one_hole_frame(self, held, held_holes, mate, mate_holes, yaw):
+    def _fit_one_hole_frame(self, held, held_holes, mate, mate_holes, yaw, grouped=False):
         cfg = getattr(self, "config", None) or EsimConfig()
         n, m = len(held_holes), len(mate_holes)
         if not n or n > m:
@@ -2845,12 +2853,18 @@ class Esim:
         # Coincident points, like a single point, cannot constrain rotation.
         free_yaw = n == 1 or float(np.linalg.norm(ha)) < 1e-9
         if free_yaw and yaw is None:
-            orientation = getattr(held, "state_vars", {}).get("orientation")
-            before = (orientation.value or {}).get("graspWorldYawRad") if orientation is not None else None
-            # A circular outline has an arbitrary frame, but encoders still tell
-            # us how much we rotated it since grasping. Undo that transport turn
-            # instead of inheriting the heading of the pick's retreat waypoint.
-            yaw = float(before) if before is not None else yaw_from_quat(held.pose.value["q"])
+            if grouped and held.category.value != "toy_screw":
+                # A catalogue-mated structural part seats in the mate's interface frame: a round
+                # hub leaves the half turn (and any transport wobble) unverifiable, so the seat
+                # keeps the mate's heading instead of restoring an arbitrary carried one.
+                yaw = myaw
+            else:
+                orientation = getattr(held, "state_vars", {}).get("orientation")
+                before = (orientation.value or {}).get("graspWorldYawRad") if orientation is not None else None
+                # A circular outline has an arbitrary frame, but encoders still tell
+                # us how much we rotated it since grasping. Undo that transport turn
+                # instead of inheriting the heading of the pick's retreat waypoint.
+                yaw = float(before) if before is not None else yaw_from_quat(held.pose.value["q"])
         candidates = []
         for indices in itertools.permutations(range(m), n):
             matched = mp[list(indices)]

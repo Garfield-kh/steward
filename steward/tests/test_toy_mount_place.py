@@ -112,7 +112,9 @@ def test_place_wheel_hub_seats_in_the_mate_heading_not_the_carry_heading():
     wheel.state_vars["orientation"] = Est(value={"graspWorldYawRad": math.pi / 2})
     receipt = _esim(model).predict(scene, "place", {"on": "e:body", "hole": "wheel_0"})
     assert receipt["feasible"], receipt["issues"]
-    assert receipt["plan"]["yaw"] == pytest.approx(0.0, abs=1e-6)  # the body's heading
+    # The seat's chosen heading is the mate's (0.0), not the carried pi/2.
+    assert any("0.000000 world radians" in i for i in receipt["issues"])
+    assert not any("1.570796 world radians" in i for i in receipt["issues"])
 
 
 def test_place_hole_refuses_loudly_when_the_mount_lost_its_holes():
@@ -125,3 +127,30 @@ def test_place_hole_refuses_loudly_when_the_mount_lost_its_holes():
     receipt = _esim(model).predict(scene, "place", {"on": "e:body", "hole": "wheel_0"})
     assert not receipt["feasible"]
     assert any("RSI_ALIGN_REQUIRED" in i and "screw holes" in i for i in receipt["issues"])
+
+
+def test_place_flip_rights_an_upside_down_part_upright():
+    """An upside-down part cannot be righted by re-placing: an explicit flip=true plans the
+    half-turn release and keeps the hole seat, so the part lands top up."""
+    model, scene = _car_scene("e:wheel")
+    receipt = _esim(model).predict(scene, "place", {"on": "e:body", "hole": "wheel_0", "flip": True})
+    assert receipt["feasible"], receipt["issues"]
+    assert abs(abs(receipt["plan"].get("wristRoll") or 0) - math.pi) <= 1e-6
+    assert any("aligned screw holes on e:body" in i and "hub->wheel_0" in i for i in receipt["issues"])
+    body = scene.entity("e:body")
+    assert receipt["plan"]["spot"] == pytest.approx([body.pose.value["p"][0] + 0.05,
+                                                     body.pose.value["p"][1] + 0.048], abs=1e-3)
+
+
+def test_place_still_refuses_roll_through_the_hole_fit():
+    """Only the explicit half turn is admitted: a tipped release stays refused, and flip+roll
+    together is still refused outright."""
+    model, scene = _car_scene("e:wheel")
+    esim = _esim(model)
+    rolled = esim.predict(scene, "place", {"on": "e:body", "hole": "wheel_0", "roll": math.pi / 2})
+    assert not rolled["feasible"]
+    assert any("planar hole fitting cannot validate" in i for i in rolled["issues"])
+    both = esim.predict(scene, "place",
+                        {"on": "e:body", "hole": "wheel_0", "roll": math.pi / 2, "flip": True})
+    assert not both["feasible"]
+    assert any("flip and roll" in i for i in both["issues"])

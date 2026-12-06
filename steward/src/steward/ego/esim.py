@@ -2043,10 +2043,11 @@ class Esim:
                                     "observed directed yaw. Explicit yaw overrides this default")
         mating_on = False
         if _assembly_enabled():
+            structural = held.category.value != "toy_screw"
             if aligned_offset is not None:
                 place_params["offset"] = list(aligned_offset)
                 place_params["clearance"] = 0.0
-                if aligned_yaw is not None and (place_params.get("yaw") is None or
+                if aligned_yaw is not None and (structural or place_params.get("yaw") is None or
                         any(issue.startswith("[LEVEL_ALIGNMENT_COMPONENT_HOLES]") for issue in align_issues)):
                     place_params["yaw"] = aligned_yaw
             if self._affords(support, "receptacle"):
@@ -2639,9 +2640,17 @@ class Esim:
             if ((held.category.value == "toy_screw" and mate.category.value in ("car_wheel", "screw_board"))
                     or self._side_mounted_holes(mate_holes)):
                 return self._planar_hole_align(held, held_holes, mate, mate_holes, support, params)
-        if params.get("flip") or abs(float(params.get("roll") or 0)) > 1e-6:
-            raise PredictionError("[RSI_ASSEMBLY_POSTURE] planar hole fitting cannot validate a flipped/rolled release; "
-                                  "recover posture separately on a clear stable support, reobserve, then mate")
+        rolled = abs(float(params.get("roll") or 0)) > 1e-6
+        if params.get("flip") or rolled:
+            selected = self._select_holes(held_holes, params.get("heldHole"), held.id)
+            # A half-turn release mirrors the part across the arm axis. A single concentric
+            # interface hole (the wheel hub) lands on the same offset either way, so an explicit
+            # flip can right an upside-down part; any other interface stays refused.
+            concentric = (bool(params.get("flip")) and not rolled and len(selected) == 1
+                          and math.hypot(selected[0]["p"][0], selected[0]["p"][1]) <= 0.005)
+            if not concentric:
+                raise PredictionError("[RSI_ASSEMBLY_POSTURE] planar hole fitting cannot validate a flipped/rolled release; "
+                                      "recover posture separately on a clear stable support, reobserve, then mate")
         posture_warnings = []
         for obj in (held, mate):
             orient = getattr(obj, 'state_vars', {}).get('orientation')
@@ -2673,9 +2682,12 @@ class Esim:
             return np.array([c * dx - s * dy, s * dx + c * dy])
 
         use_catalog = params.get("hole") is None and params.get("heldHole") is None
+        # An explicitly hole-targeted call declares interface mating: the seat keeps the mate's
+        # interface heading (a round hub leaves the carried heading unverified). Casual
+        # catalogue fits keep the transport-restore default.
         group_pairs, grouped = self._hole_group_pairs(held_holes, mate_holes, use_catalog)
         candidates = self._hole_fit_candidates(held, held_holes, mate, mate_holes, params.get("yaw"),
-                                               use_catalog=use_catalog)
+                                               use_catalog=use_catalog, prefer_mate_yaw=requested)
         candidates = [(on_support(o), a, pairs) for o, a, pairs in candidates]
         # An explicit offset selects among same-yaw alternatives; it never overrides the fit.
         if params.get("offset") is not None:
@@ -2825,7 +2837,8 @@ class Esim:
         return pairs, True
 
     def _hole_fit_candidates(self, held: Entity, held_holes: list[dict], mate: Entity,
-                             mate_holes: list[dict], yaw: float | None = None, *, use_catalog=True):
+                             mate_holes: list[dict], yaw: float | None = None, *, use_catalog=True,
+                             prefer_mate_yaw=False):
         cfg = getattr(self, "config", None) or EsimConfig()
         groups, grouped = self._hole_group_pairs(held_holes, mate_holes, use_catalog)
         if grouped and not groups:
@@ -2839,13 +2852,13 @@ class Esim:
         candidates = []
         for held_frames, mate_frames in frames:
             for hh, mh in itertools.product(held_frames, mate_frames):
-                for o, a, pairs in self._fit_one_hole_frame(held, hh, mate, mh, yaw, grouped):
+                for o, a, pairs in self._fit_one_hole_frame(held, hh, mate, mh, yaw, prefer_mate_yaw):
                     if not any(abs(_wrap(a - angle)) < 1e-7 and np.linalg.norm(o - off) < 1e-7
                                for off, angle, _ in candidates):
                         candidates.append((o, a, pairs))
         return candidates
 
-    def _fit_one_hole_frame(self, held, held_holes, mate, mate_holes, yaw, grouped=False):
+    def _fit_one_hole_frame(self, held, held_holes, mate, mate_holes, yaw, prefer_mate_yaw=False):
         cfg = getattr(self, "config", None) or EsimConfig()
         n, m = len(held_holes), len(mate_holes)
         if not n or n > m:
@@ -2863,7 +2876,7 @@ class Esim:
         # Coincident points, like a single point, cannot constrain rotation.
         free_yaw = n == 1 or float(np.linalg.norm(ha)) < 1e-9
         if free_yaw and yaw is None:
-            if grouped and held.category.value != "toy_screw":
+            if prefer_mate_yaw:
                 # A catalogue-mated structural part seats in the mate's interface frame: a round
                 # hub leaves the half turn (and any transport wobble) unverifiable, so the seat
                 # keeps the mate's heading instead of restoring an arbitrary carried one.

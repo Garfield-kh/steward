@@ -113,3 +113,15 @@ def test_place_wheel_hub_seats_in_the_mate_heading_not_the_carry_heading():
     receipt = _esim(model).predict(scene, "place", {"on": "e:body", "hole": "wheel_0"})
     assert receipt["feasible"], receipt["issues"]
     assert receipt["plan"]["yaw"] == pytest.approx(0.0, abs=1e-6)  # the body's heading
+
+
+def test_place_hole_refuses_loudly_when_the_mount_lost_its_holes():
+    """A mount whose hole features are gone (re-identified, category drifted) must not free-place
+    a hole-targeted call: the receipt refuses and says the interface is missing."""
+    model, scene = _car_scene("e:wheel")
+    body = scene.entity("e:body")
+    body.rigid.links[0].affordances = [a for a in body.rigid.links[0].affordances
+                                       if not (isinstance(a.value, dict) and "screw-hole" in a.value)]
+    receipt = _esim(model).predict(scene, "place", {"on": "e:body", "hole": "wheel_0"})
+    assert not receipt["feasible"]
+    assert any("RSI_ALIGN_REQUIRED" in i and "screw holes" in i for i in receipt["issues"])

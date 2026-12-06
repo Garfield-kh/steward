@@ -2017,6 +2017,16 @@ class Esim:
                     # Quarter-turn stands the screw: extents swap like other tipped places.
                     held_h, held_half = 2.0 * held_half, held_h / 2.0
         mate, aligned_offset, aligned_yaw, align_issues = self._place_hole_align(es, held, support, params)
+        if (params.get("alignHoles") is not False
+                and (params.get("hole") is not None or params.get("alignTo") is not None
+                     or params.get("alignHoles") is True) and aligned_offset is None):
+            # A hole-targeted place must either seat the declared interface or say loudly why it
+            # cannot: a silent free-place fallback hides the unmet target from the caller.
+            raise PredictionError(
+                f"[RSI_ALIGN_REQUIRED] hole-targeted place on {support.id} produced no mating fit "
+                "(the support carries no usable screw-hole interface); refusing to free-place. "
+                "Re-identify the support and observe its holes, or drop hole/alignTo for an "
+                "ordinary placement")
         place_params = dict(params)
         # Transport yaw keeps interface parts oriented for later mating on a surface. A receptacle
         # (open drawer, bowl) only needs the object inside; restoring graspWorldYawRad there often

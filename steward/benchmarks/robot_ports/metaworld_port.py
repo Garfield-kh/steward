@@ -264,6 +264,7 @@ class MetaWorldPort(lb.LiberoPort):
                "success_now": self.success_now, "success": self.success_step is not None,
                "success_step": self.success_step, "info": self.last_info, "n_frames": self.n_frames,
                "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": lb.renderer_choice(),
+               "official_comparable": rf.is_native(),
                "cameras": list(self.cameras), "image": IMG,
                "rot_ignored_deg": round(self.rot_ignored, 2)}
         tmp = os.path.join(self.out, "eval.json.tmp")

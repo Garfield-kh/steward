@@ -224,6 +224,7 @@ class VLABenchPort(lb.LiberoPort):
                "success_now": self.success_now, "success": self.success_step is not None,
                "success_step": self.success_step, "ik_fail": self.ik_fail, "n_frames": self.n_frames,
                "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": lb.renderer_choice(),
+               "official_comparable": rf.is_native(),
                "cameras": list(self.cameras), "image": IMG}
         tmp = os.path.join(self.out, "eval.json.tmp")
         with open(tmp, "w") as f:

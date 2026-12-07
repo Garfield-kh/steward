@@ -158,6 +158,24 @@ class RecordingProxyTest(unittest.TestCase):
         self.assertEqual([(r["status"], r["prefix_len"]) for r in rows], [(200, 0), (429, 0), (200, 0)])
         self.assertEqual([r["request_messages"][-1]["content"] for r in replay_trace(rows)], ["a", "fail", "b"])
 
+    def test_buffered_sse_under_json_content_type(self):
+        sse = (b'data: {"model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+               b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        proxy = OpenAIBridgeServer(
+            BridgeConfig(upstream_base_url="http://unused/v1", trace_path=self.trace),
+            transport=lambda method, url, headers, body, timeout: (200, "application/json", [sse])).start()
+        try:
+            req = urllib.request.Request(proxy.base_url + "/chat/completions", method="POST",
+                                         data=json.dumps({"stream": True, "messages": [{"role": "user", "content": "x"}]}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.headers["Content-Type"], "text/event-stream")
+                self.assertEqual(resp.read(), sse)
+        finally:
+            proxy.stop()
+        row = json.loads(self.trace.read_text().splitlines()[-1])
+        self.assertEqual((row["status"], row["assistant_message"]["content"], row["finish_reason"]), (200, "hi", "stop"))
+
     def test_models_endpoint_is_forwarded(self):
         with urllib.request.urlopen(self.proxy.base_url + "/models", timeout=10) as resp:
             self.assertEqual(json.loads(resp.read())["data"][0]["id"], "local-4b")

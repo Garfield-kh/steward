@@ -338,6 +338,14 @@ class OpenAIBridgeServer:
                         bridge._record(payload, None, status, t0, None, None, None)
                         self._error(status, data.decode("utf-8", errors="replace"))
                         return
+                    if stream and data.lstrip().startswith(b"data:"):
+                        # A buffering forwarder returned the SSE body under a JSON content type.
+                        asm = StreamAssembler()
+                        asm.feed(data + b"\n")
+                        bridge._record(payload, asm.message(), status, t0, asm.model,
+                                       asm.finish_reason, asm.usage)
+                        self._send(status, data, "text/event-stream")
+                        return
                     # Record before replying so the row exists once the caller has the answer.
                     try:
                         resp = json.loads(data.decode("utf-8"))

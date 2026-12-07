@@ -2,12 +2,17 @@
 
 [English](README.md) | 中文
 
-这是一个新增的可选目录，组织方式与 `steward/npu`、`steward/rsi` 相同。里面是 robot port 适配层，让 Steward 可以驱动两个公开的操作类 benchmark：
+这是一个新增的可选目录，组织方式与 `steward/npu`、`steward/rsi` 相同。里面是 robot port 适配层，让 Steward 可以驱动公开的操作类 benchmark：
 
 | Benchmark | 机器人 | 仿真器 | 适配层 |
 |---|---|---|---|
 | RoboCasa | PandaOmron（移动底盘，Panda 机械臂） | MuJoCo（robosuite） | [`robocasa/`](robocasa/) |
 | SimplerEnv | Google 机器人（固定底座，7 自由度机械臂） | SAPIEN 2（ManiSkill2 real2sim） | [`simplerenv/`](simplerenv/) |
+| CALVIN（env D） | Franka Panda（装在桌上） | PyBullet | [`robot_ports/`](robot_ports/) |
+| LIBERO | MountedPanda | MuJoCo（robosuite） | [`robot_ports/`](robot_ports/) |
+| VLABench | Franka | MuJoCo（dm_control） | [`robot_ports/`](robot_ports/) |
+| ManiSkill2 | Franka Panda | SAPIEN 2 | [`robot_ports/`](robot_ports/) |
+| MetaWorld v3 | Sawyer（mocap 驱动的手） | MuJoCo | [`robot_ports/`](robot_ports/) |
 
 每个适配层启动 benchmark 自己的环境，在它上面提供 Steward 的 robot port HTTP 接口（`/identity`、`/sensors`、`/command` 等），并上报 benchmark 自己的成功判定。外部团队让 Steward 连上这个 port 运行，自行判断结果。
 

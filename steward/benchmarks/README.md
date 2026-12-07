@@ -3,12 +3,17 @@
 English | [中文](README.zh.md)
 
 This is an optional, additive directory, organized like `steward/npu` and `steward/rsi`. It holds robot-port
-adapters that let Steward drive two public manipulation benchmarks:
+adapters that let Steward drive public manipulation benchmarks:
 
 | Benchmark | Robot | Simulator | Adapter |
 |---|---|---|---|
 | RoboCasa | PandaOmron (mobile base, Panda arm) | MuJoCo (robosuite) | [`robocasa/`](robocasa/) |
 | SimplerEnv | Google robot (fixed base, 7-DoF arm) | SAPIEN 2 (ManiSkill2 real2sim) | [`simplerenv/`](simplerenv/) |
+| CALVIN (env D) | Franka Panda (table-mounted) | PyBullet | [`robot_ports/`](robot_ports/) |
+| LIBERO | MountedPanda | MuJoCo (robosuite) | [`robot_ports/`](robot_ports/) |
+| VLABench | Franka | MuJoCo (dm_control) | [`robot_ports/`](robot_ports/) |
+| ManiSkill2 | Franka Panda | SAPIEN 2 | [`robot_ports/`](robot_ports/) |
+| MetaWorld v3 | Sawyer (mocap hand) | MuJoCo | [`robot_ports/`](robot_ports/) |
 
 Each adapter starts the benchmark's own environment and serves Steward's robot-port HTTP API (`/identity`,
 `/sensors`, `/command`, ...) on top of it, and reports the benchmark's own success signal. Outside teams run

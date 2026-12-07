@@ -1,7 +1,7 @@
 # mujoco_glfast_lb2.py - faster LIBERO-family S1-S3 frame: same model as mujoco_glfast_lb.render_lit_fast_lb, but world-space vertices are transformed ONCE per frame (static entities once per episode)
 # and shared by the G-buffer raster, the 4-sample visibility, both texture lookups, the transparent pass and the mirror pass. Pure torch.
 # Reuse: Ep(pk, tp, gp, static_ent) per episode; frame_lb2(ep, ...) -> (lit dict as render_lit_fast_lb, zt of the 1-sample G-buffer = rast_torch5.render(...)[5]); tex2(tp, Vc, F, zt, K, H, W) = TT.tex_albedo.
-"""What changed vs mujoco_glfast_lb / mujoco_glfixed_fast.render_lit_fast2 (profiled on an idle A800, libero_pro kitchen, 369k triangles: ~28 % of GPU time was batched 3x3 bmm from einsum over
+"""What changed vs mujoco_glfast_lb / mujoco_glfixed_fast.render_lit_fast2 (profiled on an idle GPU, libero_pro kitchen, 369k triangles: ~28 % of GPU time was batched 3x3 bmm from einsum over
 every vertex / triangle corner, ~30 % big gathers of per-vertex 4x4 poses; the transforms were repeated in rast_torch5.render, vis_ms, tex_albedo (x2), the mirror pass and the corner table):
   * Ep.world(i, poses): world vertices; static-entity rows computed once per episode with the SAME einsum as before, moving rows per frame.
   * vis2: vis_ms on given camera-space vertices; optional extra 1-sample pass at the pixel centre with rast_torch5.render's own arithmetic (z = 1/(w0/za+..)), giving the G-buffer zt in the same

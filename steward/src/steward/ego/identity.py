@@ -19,12 +19,16 @@ class EgoIdentity:
     arms: tuple[str, ...] = ()
     head_recording: bool = False
     prediction: bool = False
+    fixed_base: bool = False
+    fixed_heading: bool = False
 
     @classmethod
     def create(cls, robot_id: str, embodiment: str, *, skills: tuple[str, ...] = (),
-               arms: tuple[str, ...] = (), head_recording: bool = False, prediction: bool = False) -> "EgoIdentity":
+               arms: tuple[str, ...] = (), head_recording: bool = False, prediction: bool = False,
+               fixed_base: bool = False, fixed_heading: bool = False) -> "EgoIdentity":
         """Assign a fresh identity to an Ego API as it starts."""
-        return cls(robot_id, embodiment, uuid4().hex, skills, arms, head_recording, prediction)
+        return cls(robot_id, embodiment, uuid4().hex, skills, arms, head_recording, prediction, fixed_base,
+                   fixed_heading)
 
     @property
     def path_prefix(self) -> str:
@@ -41,7 +45,8 @@ class EgoIdentity:
         """Return the JSON fields served by GET /ego/identity."""
         return {"robotId": self.robot_id, "embodiment": self.embodiment, "instance": self.instance,
                 "skills": list(self.skills), "arms": list(self.arms), "headRecording": self.head_recording,
-                "prediction": self.prediction}
+                "prediction": self.prediction, **({"fixedBase": True} if self.fixed_base else {}),
+                **({"fixedHeading": True} if self.fixed_heading else {})}
 
     @classmethod
     def read(cls, url: str) -> "EgoIdentity":
@@ -58,12 +63,14 @@ class EgoIdentity:
             robot, body, instance = (data.get(key) for key in ("robotId", "embodiment", "instance"))
             skills, arms = data.get("skills"), data.get("arms")
             recording, prediction = data.get("headRecording"), data.get("prediction")
+            fixed = data.get("fixedBase", False)
+            heading = data.get("fixedHeading", False)
             if (all(isinstance(value, str) and value for value in (robot, body, instance))
                     and re.fullmatch(r"[A-Za-z0-9_-]+", instance)
                     and all(isinstance(values, list) and all(isinstance(v, str) and v for v in values)
                             for values in (skills, arms))
-                    and isinstance(recording, bool) and isinstance(prediction, bool)):
-                return cls(robot, body, instance, tuple(skills), tuple(arms), recording, prediction)
+                    and isinstance(recording, bool) and isinstance(prediction, bool) and isinstance(fixed, bool) and isinstance(heading, bool)):
+                return cls(robot, body, instance, tuple(skills), tuple(arms), recording, prediction, fixed, heading)
         raise HttpError(502, f"Ego API at {url} returned invalid identity or capabilities")
 
 

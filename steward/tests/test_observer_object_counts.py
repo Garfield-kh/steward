@@ -63,6 +63,48 @@ def test_a_wall_cannot_take_the_bottles_match(monkeypatch):
     assert result["maxPositionErrorM"] == pytest.approx(0.30)
 
 
+def test_report_max_recall_uses_only_defined_scores(monkeypatch):
+    targets = [truth("wall", "wall", 0)]
+    observer = observer_with_truth(monkeypatch, targets)
+    ingest(observer, [observation("wall", "wall", "environment", 0)])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] is None
+    assert report["maxRecall"] is None
+
+    targets.extend([truth("cup", "cup", 1), truth("bottle", "pill_bottle", 2)])
+    ingest(observer, [])
+    assert observer.report()["w:robot-1"]["maxRecall"] == 0.0
+
+    ingest(observer, [observation("cup", "cup", "object", 1)])
+    assert observer.report()["w:robot-1"]["maxRecall"] == 0.5
+
+    ingest(observer, [])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] == 0.0
+    assert report["maxRecall"] == 0.5
+
+    targets.clear()
+    ingest(observer, [])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] is None
+    assert report["maxRecall"] == 0.5
+
+
+def test_report_distinguishes_rejected_frames_from_frames_without_objects(monkeypatch):
+    observer = observer_with_truth(monkeypatch, [truth("wall", "wall", 0)])
+    wall = observation("wall", "wall", "environment", 0)
+    ingest(observer, [dict(wall, id="w:wall")])
+    report = observer.report()["w:robot-1"]
+    assert report["leaks"] == 1
+    assert report["latest"] is None
+    assert report["maxRecall"] is None
+
+    ingest(observer, [wall])
+    report = observer.report()["w:robot-1"]
+    assert report["latest"]["recall"] is None
+    assert report["maxRecall"] is None
+
+
 def test_only_matched_objects_contribute_to_quality_metrics(monkeypatch):
     observer = observer_with_truth(monkeypatch, [truth("cup", "cup", 0),
                                                 truth("bottle", "pill_bottle", 2)])
@@ -100,3 +142,54 @@ def test_a_box_beside_a_wall_uses_its_own_match_for_phantom_alerts(
         result = ingest(observer, [box], stamp)
         assert [a["key"] for a in result.get("anomalies", [])] == (["phantom:e:box"] if expected else [])
         assert reports == (["phantom:e:box"] if expected and frame >= 3 else [])
+
+
+def test_match_continuity_reports_interruptions_recoveries_and_direct_switches(monkeypatch):
+    observer = observer_with_truth(monkeypatch, [truth("drawer", "drawer", 0), truth("pill", "pill_bottle", 2)])
+    for frame, track in enumerate((None, "a", "a", None, None, "b", "c", None, "c")):
+        observer._sim().time = frame * 0.25
+        ingest(observer, [observation(track, "drawer", "object", 0)] if track else [])
+
+    report = observer.report(continuity=True)["w:robot-1"]
+    assert report["matchContinuity"] == [
+        {"frame": frame, "t": frame * 0.25, "target": "w:drawer", "kind": kind, "from": old, "to": new}
+        for frame, kind, old, new in [
+            (3, "interrupted", "e:a", None),
+            (5, "recovered", "e:a", "e:b"),
+            (6, "switched", "e:b", "e:c"),
+            (7, "interrupted", "e:c", None),
+            (8, "recovered", "e:c", "e:c"),
+        ]
+    ]
+    assert "matchContinuity" not in observer.report()["w:robot-1"]
+
+
+def test_unscored_snapshot_breaks_continuity_even_during_an_interruption(monkeypatch):
+    observer = observer_with_truth(monkeypatch, [truth("cup", "cup", 0)])
+    a = observation("a", "cup", "object", 0)
+    b = observation("b", "cup", "object", 0)
+    invalid = dict(a, id="w:leak")
+    for entities in ([a], [invalid], [b], [], [invalid], [a]):
+        ingest(observer, entities)
+    assert observer.report(continuity=True)["w:robot-1"]["matchContinuity"] == [
+        {"frame": 1, "t": 10.0, "kind": "unscored"},
+        {"frame": 3, "t": 10.0, "target": "w:cup", "kind": "interrupted", "from": "e:b", "to": None},
+        {"frame": 4, "t": 10.0, "kind": "unscored"},
+    ]
+
+
+def test_interruption_through_end_of_history_has_no_recovery_or_boundary(monkeypatch):
+    observer = observer_with_truth(monkeypatch, [truth("wall", "wall", 0)])
+    for entities in ([observation("a", "wall", "environment", 0)], [], []):
+        ingest(observer, entities)
+    assert observer.report(continuity=True)["w:robot-1"]["matchContinuity"] == [
+        {"frame": 1, "t": 10.0, "target": "w:wall", "kind": "interrupted", "from": "e:a", "to": None}
+    ]
+
+
+def test_first_match_and_stable_match_leave_the_event_list_empty(monkeypatch):
+    observer = observer_with_truth(monkeypatch, [truth("cup", "cup", 0), truth("pill", "pill_bottle", 2)])
+    cup = observation("cup", "cup", "object", 0)
+    for entities in ([], [cup], [cup]):
+        ingest(observer, entities)
+    assert observer.report(continuity=True)["w:robot-1"]["matchContinuity"] == []

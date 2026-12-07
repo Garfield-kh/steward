@@ -285,13 +285,14 @@ def _segmenter(config: str, root: str):
 
 def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float = 0.0, segmenter=None,
                body: str = "steward-bot", localization_config: str | None = None, localization_apply: bool = False):
-    from steward.ego.bodies import prepare_body
+    from steward.ego.bodies import declared_arm, declared_base, prepare_body
     from steward.ego.runtime import EgoRuntime, RobotLink
     from steward.ego.server import ego_api
 
     link = RobotLink(robot_url)
     identity = link.require_body(body)
-    setup = prepare_body(body)
+    # A port may declare the base (footprint, pivot) and arm envelope it really has; the body's own otherwise.
+    setup = prepare_body(body, base_footprint=declared_base(identity), arm_envelope=declared_arm(identity))
     setup.config.localization_config = localization_config
     setup.config.localization_apply = localization_apply
     runtime = EgoRuntime(link, setup.model, setup.config, out_dir=out_dir, segmenter=segmenter,

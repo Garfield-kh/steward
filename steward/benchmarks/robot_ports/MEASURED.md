@@ -63,7 +63,7 @@ Steward from this branch (`steward ego --body <id>`) with its Ego Harness on a D
 
 ## Remaining upstream Steward blockers observed across these ports
 
-- Hardcoded `0.85 m` lift floor in `motion_policy.py` and `skills.py` without a `fixed_root` / envelope ceiling guard.
+- `MotionPolicyConfig.approach_floor = 0.85 m` (`motion_policy.py`) enters `max(...)` with the body's own working and stow lifts wherever the arm approaches, unfurls or works; `bodies._fixed_root_motion` lowers `working_lift` and `stow_lift` for a fixed-root grid body but not `approach_floor`, so the arm is still sent above its envelope ceiling (CALVIN holds about 0.70 m).
 - `skills.py` place lowering requires `lift` within `joint_tol = 0.01 m`, failing when surface/container contact stops the arm slightly above setpoint.
 - `esim.py` `z = 0` floor-snapping on tabletop robots (`robot0_base` on LIBERO).
 - Low perception recall at official 128x128 resolution (ManiSkill2, LIBERO).

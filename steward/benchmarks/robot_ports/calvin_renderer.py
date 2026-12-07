@@ -504,8 +504,10 @@ class CalvinLiveExport:
     def ent_rgb(self) -> np.ndarray:
         rgb = self._base_rgb.copy()
         for idx, lg in self._lights:
-            state = bool(getattr(lg, "state", 0))
-            col = getattr(lg, "color_on" if state else "color_off", None)
+            # calvin_env's Light.state is a LightState enum (always truthy); its value is 0 (off) or 1 (on)
+            state = getattr(lg, "state", 0)
+            on = bool(getattr(state, "value", state))
+            col = getattr(lg, "color_on" if on else "color_off", None)
             if col is not None:
                 rgb[idx] = np.asarray(col[:3], dtype=np.float32)
         return rgb

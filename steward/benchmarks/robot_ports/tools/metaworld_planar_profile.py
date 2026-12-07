@@ -33,6 +33,20 @@ a["envelope"] = {"grid": {"yaw": [0.0], "roll": [0.0], "pitch": [0.0], "lift": l
                  "note": "translation-only hand: circle of radius %.3f m about the box centre (%.3f, %.3f), lifts %.3f..%.3f m"
                          % (rmax, cx, cy, z0 + dz, z1 + dz)}
 a["tool_offset"], a["lateral"] = 0.0, 0.0
+# Everything the profile poses in the base frame is posed about the pivot (embodiment_from_model.body_links puts the
+# root body at -pivot): moving the pivot moves the root bodies, the cameras on them and the world cameras with it.
+old = [float(v) for v in p["base"]["pivot"]]
 p["base"]["pivot"] = [round(cx, 4), round(cy, 4)]
-json.dump(p, open(dst, "w"), indent=1)
+shift = [old[0] - p["base"]["pivot"][0], old[1] - p["base"]["pivot"][1]]
+for link in p.get("links") or []:
+    if link["parent"] is None:
+        link["origin"]["p"][:2] = [round(link["origin"]["p"][i] + shift[i], 4) for i in range(2)]
+for cam in p.get("cameras") or []:
+    if cam.get("world"):
+        cam["mount"]["p"][:2] = [round(cam["mount"]["p"][i] + shift[i], 4) for i in range(2)]
+# the hand sits at the mocap joints (x, y); its reach is the distance from the pivot
+a["home_tcp"]["reach"] = round(float(np.hypot(home["joints"]["mw_x"] - cx, home["joints"]["mw_y"] - cy)), 4)
+with open(dst, "w") as f:
+    json.dump(p, f, indent=1)
+    f.write("\n")
 print(dst, "pivot", p["base"]["pivot"], "rmax", rmax, "lifts", z0 + dz, z1 + dz, "cells", int(bm.sum()))

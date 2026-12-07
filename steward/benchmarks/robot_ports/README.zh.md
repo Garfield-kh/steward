@@ -64,6 +64,6 @@ MLSPACES_ASSETS_DIR=/path/to/assets NLTK_DATA=/path/to/nltk_data \
 `steward/embodiments/generated/` 中的身体档案由 `steward/tools/embodiment_from_model.py` 从各 benchmark 自己的机器人模型文件自动生成，`generated.sources` 记录了读取的每个文件及其 sha256；相机尺寸按官方观测分辨率写入（`tools/camera_size.py`）。其中两个档案做了实测收紧：
 
 - `calvin-panda`：CALVIN 自带 IK 的实际可达高度上限低于 URDF 理论上限（reach 0.35 m 时只能保持 lift 0.70 m，而非 0.85 m）。通过 `tools/calvin_reach_probe.py` 实测并由 `tools/mask_envelope.py` 裁去超限网格（`arms[0].envelope.measured`）。
-- `metaworld-sawyer`：MetaWorld 仅支持末端平移（mocap）。`tools/metaworld_planar_profile.py` 将平面枢轴设在工作盒中心，半径取盒内最大内切圆，高度取工作盒范围，腕角仅保留 0。
+- `metaworld-sawyer`：MetaWorld 仅支持末端平移（mocap）。`tools/metaworld_planar_profile.py` 将平面枢轴设在工作盒中心，半径取盒内最大内切圆，高度取工作盒范围，腕角仅保留 0；根节点及其上的相机随枢轴一起平移（在枢轴坐标系中根节点位于 `-pivot`）。
 
 全部连通检查结果与 Steward 实测记录见 `MEASURED.md`。

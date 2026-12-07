@@ -64,6 +64,6 @@ MLSPACES_ASSETS_DIR=/path/to/assets NLTK_DATA=/path/to/nltk_data \
 The profiles in `steward/embodiments/generated/` are generated from each benchmark's own robot model files by `steward/tools/embodiment_from_model.py`; `generated.sources` records every file read and its sha256. The cameras are listed at the official observation size (`tools/camera_size.py`). Two profiles are narrowed by measurement:
 
 - `calvin-panda`: CALVIN's own IK holds a lower ceiling than the URDF allows (at reach 0.35 m it holds lift 0.70 m, not 0.85 m). `tools/calvin_reach_probe.py` commands tool-down cells through the CALVIN port and `tools/mask_envelope.py` drops the envelope cells above the highest held lift at each reach (`arms[0].envelope.measured`).
-- `metaworld-sawyer`: MetaWorld moves the hand by translation only (mocap). `tools/metaworld_planar_profile.py` gives the planar arm a pivot at the centre of the hand's box, a reach out to the largest circle inside the box, the box's lifts, and wrist angles 0 only.
+- `metaworld-sawyer`: MetaWorld moves the hand by translation only (mocap). `tools/metaworld_planar_profile.py` gives the planar arm a pivot at the centre of the hand's box, a reach out to the largest circle inside the box, the box's lifts, and wrist angles 0 only; the root body and the cameras on it move with the pivot (the root sits at `-pivot` in the pivot frame).
 
 `MEASURED.md` lists what the smoke checks and episodes with Steward reported.

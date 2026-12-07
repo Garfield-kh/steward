@@ -8,14 +8,15 @@ process.
 
 Modes (``--mode``):
   - ``npu_tex``      : ``steward_npu.renderer_tex.TexNpuRenderer`` (unlit textured clay + metric depth on NPU).
-  - ``tex_lit``      : PyTorch lit rasterizer from ``common/lib/torch_render/core`` (Gouraud Blinn-Phong lights,
+  - ``tex_lit``      : PyTorch lit rasterizer in ``steward/npu/ascendsim/common/tex_lit`` (Gouraud Blinn-Phong lights,
                        shadows, textures, reflections, transparency, and metric depth on NPU, CUDA GPU, or CPU).
   - ``torch_render`` : ``torch_render.mujoco.Renderer`` with fallback to ``TexNpuRenderer`` (default).
 
 Environment variables:
   - ``LB_SIDE_HIDE_GROUPS``       : comma-separated geom groups to hide (default ``"0"``).
   - ``LB_SIDE_HIDE_SITES``        : ``1``/``true``/``yes`` to hide all site groups.
-  - ``ASCENDSIM_COMMON_LIB``      : path to ``common/lib`` containing ``torch_render/core`` (or set ``PYTHONPATH``).
+  - ``ASCENDSIM_COMMON_LIB``      : optional; a ``common/lib`` directory whose ``torch_render/core`` replaces the
+                                    rasterizer in ``steward/npu/ascendsim/common/tex_lit``.
   - ``STEWARD_TEX_LIT_DEVICE``    : optional device override for ``tex_lit`` (``npu`` / ``cuda`` / ``cpu``).
   - ``STEWARD_TEX_LIT_AA``        : ``1``/``true``/``yes`` to enable 4x MSAA in ``tex_lit`` (default 1-spp).
   - ``STEWARD_TEX_LIT_CULL``      : back-face culling sign in ``tex_lit`` (default ``"1.0"``).
@@ -127,7 +128,7 @@ _TEX_LIT_RUNTIME = None
 
 
 def _init_tex_lit_runtime():
-    """Import PyTorch and the ``torch_render/core`` lit rasterizer once per sidecar process."""
+    """Import PyTorch and the ``tex_lit`` lit rasterizer once per sidecar process."""
     global _TEX_LIT_RUNTIME
     if _TEX_LIT_RUNTIME is not None:
         return _TEX_LIT_RUNTIME
@@ -181,8 +182,8 @@ def _init_tex_lit_runtime():
         import rast_torch5 as RT5
     except ImportError as exc:
         raise RuntimeError(
-            "tex_lit requires torch_render/core modules from common/lib; "
-            "set ASCENDSIM_COMMON_LIB or PYTHONPATH to include common/lib"
+            "tex_lit could not import its rasterizer modules from steward/npu/ascendsim/common/tex_lit "
+            "(or from ASCENDSIM_COMMON_LIB when set)"
         ) from exc
 
     GPL.install()

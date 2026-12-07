@@ -47,8 +47,8 @@ and a unified `STEWARD_BENCH_RENDERER` selector switches between four renderer m
 13-benchmark matrix and 8-card NPU host layout):
 
 - `native` (default): the benchmark's own renderer (MuJoCo EGL/OSMesa, SAPIEN 2/3 Vulkan/lavapipe, PyBullet). This is the setting comparable with official numbers.
-- `npu_tex` (T2): unlit textured clay + metric depth via `steward_npu.renderer_tex` (Ascend C `npu_ascriptor_t2`, vendored in `steward/npu`).
-- `tex_lit` (T3): lit Blinn-Phong + shadows + metric depth via self-contained PyTorch NPU rasterizers (`_sapien2_lit.py`, `sapien3_renderer.py`, `calvin_renderer.py`, and vendored `steward/npu/ascendsim/common/tex_lit` for MuJoCo ports).
+- `npu_tex` (T2, NPU rendering acceleration operators): unlit textured clay + metric depth via `steward_npu.renderer_tex` (Ascend C `npu_ascriptor_t2`, vendored in `steward/npu`).
+- `tex_lit` (T3, NPU rendering acceleration operators): lit Blinn-Phong + shadows + metric depth via self-contained PyTorch NPU rasterizers (`_sapien2_lit.py`, `sapien3_renderer.py`, `calvin_renderer.py`, and vendored `steward/npu/ascendsim/common/tex_lit` for MuJoCo ports).
 - `module.path:factory_fn`: plugin hook for external lit or neural renderers without modifying any port.
 
 Both `npu_tex` and `tex_lit` images differ from native renderers, so results taken with them are reported separately.

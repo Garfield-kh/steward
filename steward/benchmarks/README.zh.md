@@ -33,8 +33,8 @@
 全部 13 个适配层（RoboCasa、SimplerEnv 以及 [`robot_ports/`](robot_ports/) 下的 11 个 port）的物理均在 CPU 上计算，并统一通过 `STEWARD_BENCH_RENDERER` 切换四种渲染模式（13 个 benchmark 的完整实测矩阵与 8 卡昇腾 NPU 部署方式见 [`robot_ports/setup.md`](robot_ports/setup.md) 与 [`robot_ports/MEASURED.md`](robot_ports/MEASURED.md)）：
 
 - `native`（默认）：benchmark 自己的原生渲染器（MuJoCo EGL/OSMesa、SAPIEN 2/3 Vulkan/lavapipe、PyBullet），是可与官方数字比较的设置。
-- `npu_tex`（T2）：仓库自带的昇腾 NPU 纹理白模渲染器（`steward/npu`，`steward_npu.renderer_tex`，底层为 Ascend C `npu_ascriptor_t2`）。
-- `tex_lit`（T3）：仓库自包含的 PyTorch NPU 光照+阴影渲染器（非 MuJoCo 走 `_sapien2_lit.py`、`sapien3_renderer.py`、`calvin_renderer.py`，MuJoCo 8 个 port 走内置 `steward/npu/ascendsim/common/tex_lit`）。
+- `npu_tex`（T2，NPU 渲染加速算子）：仓库自带的昇腾 NPU 纹理白模渲染器（`steward/npu`，`steward_npu.renderer_tex`，底层为 Ascend C `npu_ascriptor_t2`）。
+- `tex_lit`（T3，NPU 渲染加速算子）：仓库自包含的 PyTorch NPU 光照+阴影渲染器（非 MuJoCo 走 `_sapien2_lit.py`、`sapien3_renderer.py`、`calvin_renderer.py`，MuJoCo 8 个 port 走内置 `steward/npu/ascendsim/common/tex_lit`）。
 - `module.path:factory_fn`：插件式渲染器入口，无需修改任何 port 即可接入外部光照或神经渲染后端。
 
 `npu_tex` 与 `tex_lit` 的成像均不同于原生渲染器，因此使用它们测得的分数均单独报告。

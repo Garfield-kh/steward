@@ -25,8 +25,8 @@ The nine fixed-root single-arm ports (CALVIN, LIBERO, LIBERO-Plus, LIBERO-PRO, V
 All 13 adapters (RoboCasa, SimplerEnv, and the 11 ports here) accept the same `STEWARD_BENCH_RENDERER` selector:
 
 - `native` (default): the benchmark's own renderer (`egl`/`osmesa` for MuJoCo, Vulkan/Mesa lavapipe for SAPIEN, TinyRenderer/EGL for PyBullet). Comparable with official benchmark numbers.
-- `npu_tex` (T2): unlit textured clay + metric depth via `steward_npu.renderer_tex` (Ascend C `npu_ascriptor_t2`, vendored in `steward/npu/ascendsim/common/npu_ascriptor_t2`).
-- `tex_lit` (T3): lit Blinn-Phong + shadows + metric depth on NPU (or CUDA/CPU) via PyTorch rasterizers (`_sapien2_lit.py`, `sapien3_renderer.py`, `calvin_renderer.py` for non-MuJoCo ports; vendored `steward/npu/ascendsim/common/tex_lit` for MuJoCo ports via `render_sidecar.py`). No external `ASCENDSIM_COMMON_LIB` checkout is required, though setting `ASCENDSIM_COMMON_LIB` still overrides the vendored path if desired.
+- `npu_tex` (T2, NPU rendering acceleration operators): unlit textured clay + metric depth via `steward_npu.renderer_tex` (Ascend C `npu_ascriptor_t2`, vendored in `steward/npu/ascendsim/common/npu_ascriptor_t2`).
+- `tex_lit` (T3, NPU rendering acceleration operators): lit Blinn-Phong + shadows + metric depth on NPU (or CUDA/CPU) via PyTorch rasterizers (`_sapien2_lit.py`, `sapien3_renderer.py`, `calvin_renderer.py` for non-MuJoCo ports; vendored `steward/npu/ascendsim/common/tex_lit` for MuJoCo ports via `render_sidecar.py`). No external `ASCENDSIM_COMMON_LIB` checkout is required, though setting `ASCENDSIM_COMMON_LIB` still overrides the vendored path if desired.
 - `torch_render`: backward-compatible alias (`tex_lit` on SAPIEN/CALVIN, `torch_render.mujoco.Renderer` with `TexNpuRenderer` fallback on MuJoCo).
 - `module.path:factory_fn`: custom renderer plugin hook (for external lit or neural renderers without modifying any port).
 

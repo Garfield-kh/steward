@@ -20,7 +20,7 @@ All 11 ports pass the brain-free smoke check: `/identity` matches the declared b
 | ALOHA | `transfer_cube` seed 0 | `aloha-vx300s` (port only) | `top` (640x480) | 0 | `vx300s_right/waist` +0.15 rad: `0.0000 -> 0.1591` (16 steps) | HTTP 400 | yes | pass |
 | MolmoSpaces | `FrankaPickHardBench` ep 10 (`"pick up the bowl."`) | `molmospaces-franka` | 5 official cameras (624x352) | 0 | `robot_0/fr3_joint1`: `-0.0485 -> 0.0957` (5 steps); gripper `0.9958 -> 0.0` | HTTP 400 (`base`/`lift`/`bad_joint`) | yes (`eval.json` + `$STEWARD_EVAL_FD`) | pass |
 
-## Self-contained NPU T2 (`npu_tex`) and T3 (`tex_lit`) renderer verification (13/13)
+## NPU rendering acceleration operators T2 (`npu_tex`) and T3 (`tex_lit`): verification (13/13)
 
 All 13 adapters (RoboCasa, SimplerEnv, and all 11 ports here) render live frames on an Ascend NPU host across all three modes (`native`, `npu_tex`, `tex_lit`) plus the `module:factory` plugin hook without external `ASCENDSIM_COMMON_LIB` overrides:
 

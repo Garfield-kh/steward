@@ -23,7 +23,11 @@ Environment variables:
 
 Protocol on stdin/stdout: 8-byte little-endian length, then a pickled message.
   {"op": "init", "xml": str}                                                       -> {"nq", "nmocap", "mujoco", "mode"}
-  {"op": "render", "qpos", "mocap_pos", "mocap_quat", "cam", "width", "height"}   -> {"rgb", "depth"} as (bytes, dtype, shape)
+  {"op": "init", "mjb_path": str} or {"op": "init", "mjb_bytes": bytes}            -> {"nq", "nmocap", "mujoco", "mode"}
+  {"op": "init", "pack_dir": str, "nq": int, "nmocap": int, "near": float, "far": float}
+  {"op": "render", "qpos", "mocap_pos", "mocap_quat", "cam", "width", "height",
+   optional "cam_pose": {"pos", "mat", "fovy"}, optional "ent_xpos"/"ent_xmat"/"ent_xquat"}
+                                                                                   -> {"rgb", "depth"} as (bytes, dtype, shape)
 """
 from __future__ import annotations
 
@@ -73,17 +77,31 @@ def _ensure_steward_npu_path() -> None:
 
 
 def _ensure_ascendsim_lib_paths() -> None:
-    """Add ``common/lib`` subdirectories from ``ASCENDSIM_COMMON_LIB`` / ``ASCENDSIM_LIB`` if provided."""
+    """Add ``tex_lit`` rasterizer modules from ``ASCENDSIM_COMMON_LIB`` / ``ASCENDSIM_LIB`` or the vendored tree."""
     lib_root = (os.environ.get("ASCENDSIM_COMMON_LIB") or os.environ.get("ASCENDSIM_LIB") or "").strip()
-    if not lib_root:
-        return
-    if os.path.isdir(os.path.join(lib_root, "common", "lib")):
-        lib_root = os.path.join(lib_root, "common", "lib")
-    os.environ.setdefault("ASCENDSIM_LIB", lib_root)
-    for rel in ("torch_render/core", "bench_full", "bench_probe", "raster_cpu", "raster_torch"):
-        sub = os.path.join(lib_root, rel)
-        if os.path.isdir(sub) and sub not in sys.path:
-            sys.path.insert(0, sub)
+    if lib_root:
+        if os.path.isdir(os.path.join(lib_root, "common", "lib")):
+            lib_root = os.path.join(lib_root, "common", "lib")
+        os.environ.setdefault("ASCENDSIM_LIB", lib_root)
+        for rel in ("torch_render/core", "bench_full", "bench_probe", "raster_cpu", "raster_torch"):
+            sub = os.path.join(lib_root, rel)
+            if os.path.isdir(sub) and sub not in sys.path:
+                sys.path.insert(0, sub)
+    cur = os.path.dirname(os.path.abspath(__file__))
+    while True:
+        for rel in (
+            ("steward", "npu", "ascendsim", "common", "tex_lit"),
+            ("npu", "ascendsim", "common", "tex_lit"),
+        ):
+            cand = os.path.join(cur, *rel)
+            if os.path.isdir(cand):
+                if cand not in sys.path:
+                    sys.path.append(cand)
+                return
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return
+        cur = parent
 
 
 def _load_mj_renderer_cls(mode: str):
@@ -221,10 +239,12 @@ def _init_tex_lit_runtime():
 class _TexLitBackend:
     """Live MuJoCo scene renderer using the PyTorch lit rasterizer (RGB + metric depth)."""
 
-    def __init__(self, model, option):
+    def __init__(self, model, option, *, pack_dir: str | None = None, far: float | None = None):
         self.rt = _init_tex_lit_runtime()
         self.m = model
         self.option = option
+        self.pack_dir = pack_dir
+        self.far_override = float(far) if far is not None else None
         self._ready = False
         self.aux = None
         self.pk = None
@@ -240,41 +260,17 @@ class _TexLitBackend:
         shadow_env = os.environ.get("STEWARD_TEX_LIT_SHADOW_SIZE", "").strip()
         self.shadow_size = int(shadow_env) if shadow_env else None
 
-    def _build_scene(self, data) -> None:
-        import mujoco
+    def _finish_scene(self, pack, tp, L, env, gp, ent_bodies) -> None:
         import numpy as np
 
         rt = self.rt
         torch, dev, dev_type, gdt = rt["torch"], rt["dev"], rt["dev_type"], rt["gdt"]
-        MX, TE, TT, LT = rt["MX"], rt["TE"], rt["TT"], rt["LT"]
-        GLF, GLB, GPL = rt["GLF"], rt["GLB"], rt["GPL"]
-
-        mc = copy.deepcopy(self.m)
-        vopt = mujoco.MjvOption()
-        vopt.geomgroup[:] = self.option.geomgroup
-        vopt.sitegroup[:] = self.option.sitegroup
-        MX.hide_invisible(mc, vopt)
-        pack, _pinfo, aux = MX.build_pack(mc, vopt)
-        tex, _ = TE.build_texpack(mc, vopt, pack)
-        tex["lights"] = np.array(json.dumps(TE.export_lights(mc, data)))
-        gp_np = GLF.export_glprims(mc, pack)
-        pl_np = GPL.export_planes(mc, {"tri_geom": pack["tri_geom"]})
-
-        with tempfile.TemporaryDirectory(prefix="steward_texlit_") as td:
-            tpath = os.path.join(td, "texpack.npz")
-            gpath = os.path.join(td, "glprims.npz")
-            ppath = os.path.join(td, "glplane.npz")
-            TE.save_texpack(tpath, tex)
-            GLF.save_glprims(gpath, gp_np)
-            np.savez(ppath, **pl_np)
-            tp = TT.load_texpack(tpath, dev)
-            tp["lights_json"] = json.loads(str(tex["lights"]))
-            L, env = LT.parse_lights(tp, dev)
-            gp = GLF.load_glprims(gpath, dev, len(pack["F"]))
-            GPL.load_planes(ppath, gp, dev)
+        GLF, GLB = rt["GLF"], rt["GLB"]
 
         if self.shadow_size is not None:
             gp["quality"]["shadowsize"] = self.shadow_size
+        elif dev_type == "npu" and int(gp.get("quality", {}).get("shadowsize", 0)) > 4096:
+            gp["quality"]["shadowsize"] = 4096
         if dev_type == "npu":
             for k, v in list(gp.items()):
                 if torch.is_tensor(v) and v.dtype == torch.float64:
@@ -302,7 +298,7 @@ class _TexLitBackend:
             tp["n_gl"] = torch.nan_to_num(tp["n_gl"], nan=0.0, posinf=0.0, neginf=0.0)
         pk["ntrans"] = GLB.prep_alpha(tp, pk)
 
-        self.aux = aux
+        self.aux = {"ent_bodies": np.asarray(ent_bodies, dtype=np.int64)}
         self.pk = pk
         self.tp = tp
         self.L = L
@@ -310,37 +306,109 @@ class _TexLitBackend:
         self.exempt = tp["rgba"][:, 3] < 0.995
         self._ready = True
 
-    def _poses(self, data):
+    def _build_from_pack_dir(self) -> None:
         import numpy as np
 
         rt = self.rt
-        eb = self.aux["ent_bodies"]
-        p7 = rt["MX"].mat2pose7(
-            np.asarray(data.xmat[eb], dtype=np.float64).reshape(-1, 3, 3),
-            np.asarray(data.xpos[eb], dtype=np.float64),
-        )
-        mats = rt["MX"].pose7_to_mat(p7)
-        return rt["torch"].as_tensor(np.ascontiguousarray(mats), dtype=rt["gdt"], device=rt["dev"])
+        dev = rt["dev"]
+        TT, LT, GLF, GPL = rt["TT"], rt["LT"], rt["GLF"], rt["GPL"]
 
-    def _cam(self, data, cam, height: int, width: int):
+        td = self.pack_dir
+        pack = dict(np.load(os.path.join(td, "pack.npz"), allow_pickle=False))
+        tpath = os.path.join(td, "texpack.npz")
+        gpath = os.path.join(td, "glprims.npz")
+        ppath = os.path.join(td, "glplane.npz")
+        ent_bodies = np.load(os.path.join(td, "ent_bodies.npy"))
+        with np.load(tpath, allow_pickle=False) as tz:
+            lights_raw = str(tz["lights"])
+        tp = TT.load_texpack(tpath, dev)
+        tp["lights_json"] = json.loads(lights_raw)
+        L, env = LT.parse_lights(tp, dev)
+        gp = GLF.load_glprims(gpath, dev, len(pack["F"]))
+        GPL.load_planes(ppath, gp, dev)
+        self._finish_scene(pack, tp, L, env, gp, ent_bodies)
+
+    def _build_scene(self, data) -> None:
+        if self.pack_dir is not None:
+            self._build_from_pack_dir()
+            return
+
         import mujoco
         import numpy as np
 
-        if isinstance(cam, (int, np.integer)):
-            cid = int(cam)
+        rt = self.rt
+        dev = rt["dev"]
+        MX, TE, TT, LT = rt["MX"], rt["TE"], rt["TT"], rt["LT"]
+        GLF, GPL = rt["GLF"], rt["GPL"]
+
+        mc = copy.deepcopy(self.m)
+        vopt = mujoco.MjvOption()
+        vopt.geomgroup[:] = self.option.geomgroup
+        vopt.sitegroup[:] = self.option.sitegroup
+        MX.hide_invisible(mc, vopt)
+        pack, _pinfo, aux = MX.build_pack(mc, vopt)
+        tex, _ = TE.build_texpack(mc, vopt, pack)
+        tex["lights"] = np.array(json.dumps(TE.export_lights(mc, data)))
+        gp_np = GLF.export_glprims(mc, pack)
+        pl_np = GPL.export_planes(mc, {"tri_geom": pack["tri_geom"]})
+
+        with tempfile.TemporaryDirectory(prefix="steward_texlit_") as td:
+            tpath = os.path.join(td, "texpack.npz")
+            gpath = os.path.join(td, "glprims.npz")
+            ppath = os.path.join(td, "glplane.npz")
+            TE.save_texpack(tpath, tex)
+            GLF.save_glprims(gpath, gp_np)
+            np.savez(ppath, **pl_np)
+            tp = TT.load_texpack(tpath, dev)
+            tp["lights_json"] = json.loads(str(tex["lights"]))
+            L, env = LT.parse_lights(tp, dev)
+            gp = GLF.load_glprims(gpath, dev, len(pack["F"]))
+            GPL.load_planes(ppath, gp, dev)
+
+        self._finish_scene(pack, tp, L, env, gp, aux["ent_bodies"])
+
+    def _poses(self, data, ent_xpos=None, ent_xmat=None):
+        import numpy as np
+
+        rt = self.rt
+        if ent_xpos is not None and ent_xmat is not None:
+            xmat = np.asarray(ent_xmat, dtype=np.float64).reshape(-1, 3, 3)
+            xpos = np.asarray(ent_xpos, dtype=np.float64).reshape(-1, 3)
         else:
-            cid = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_CAMERA, str(cam))
-        if cid < 0 or cid >= self.m.ncam:
-            raise KeyError(f"unknown camera {cam!r}")
-        T = np.eye(4, dtype=np.float64)
-        T[:3, :3] = np.asarray(data.cam_xmat[cid], dtype=np.float64).reshape(3, 3)
-        T[:3, 3] = np.asarray(data.cam_xpos[cid], dtype=np.float64)
+            eb = self.aux["ent_bodies"]
+            xmat = np.asarray(data.xmat[eb], dtype=np.float64).reshape(-1, 3, 3)
+            xpos = np.asarray(data.xpos[eb], dtype=np.float64)
+        p7 = rt["MX"].mat2pose7(xmat, xpos)
+        mats = rt["MX"].pose7_to_mat(p7)
+        return rt["torch"].as_tensor(np.ascontiguousarray(mats), dtype=rt["gdt"], device=rt["dev"])
+
+    def _cam(self, data, cam, height: int, width: int, cam_pose: dict | None = None):
+        import mujoco
+        import numpy as np
+
+        if cam_pose is not None:
+            T = np.eye(4, dtype=np.float64)
+            T[:3, :3] = np.asarray(cam_pose["mat"], dtype=np.float64).reshape(3, 3)
+            T[:3, 3] = np.asarray(cam_pose["pos"], dtype=np.float64).reshape(3)
+            fovy = float(cam_pose["fovy"])
+        else:
+            if isinstance(cam, (int, np.integer)):
+                cid = int(cam)
+            else:
+                cid = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_CAMERA, str(cam))
+            if cid < 0 or cid >= self.m.ncam:
+                raise KeyError(f"unknown camera {cam!r}")
+            T = np.eye(4, dtype=np.float64)
+            T[:3, :3] = np.asarray(data.cam_xmat[cid], dtype=np.float64).reshape(3, 3)
+            T[:3, 3] = np.asarray(data.cam_xpos[cid], dtype=np.float64)
+            fovy = float(self.m.cam_fovy[cid])
         Twc = T @ np.diag([1.0, -1.0, -1.0, 1.0])
-        fy = 0.5 * height / np.tan(np.deg2rad(float(self.m.cam_fovy[cid])) / 2.0)
+        fy = 0.5 * height / np.tan(np.deg2rad(fovy) / 2.0)
         K = (float(fy), float(fy), width / 2.0, height / 2.0)
         return self.rt["torch"].as_tensor(Twc, dtype=self.rt["gdt"], device=self.rt["dev"]), K
 
-    def render(self, data, cam, width: int, height: int):
+    def render(self, data, cam, width: int, height: int, *, cam_pose: dict | None = None,
+               ent_xpos=None, ent_xmat=None):
         import numpy as np
 
         if not self._ready:
@@ -350,8 +418,8 @@ class _TexLitBackend:
         torch, dev_type, gdt = rt["torch"], rt["dev_type"], rt["gdt"]
         cap = rt["depth_capture"]
         rt["CE"].set_exempt(self.exempt)
-        poses = self._poses(data)
-        Twc, K = self._cam(data, cam, height, width)
+        poses = self._poses(data, ent_xpos=ent_xpos, ent_xmat=ent_xmat)
+        Twc, K = self._cam(data, cam, height, width, cam_pose=cam_pose)
 
         cap["zb"] = None
         cap["active"] = True
@@ -379,7 +447,11 @@ class _TexLitBackend:
                 )
                 rgb_t = torch.round(sh["lit"].clamp(0.0, 1.0) * 255.0).to(torch.uint8)
                 zb = cap["zb"]
-                far = float(self.m.vis.map.zfar) * float(self.m.stat.extent)
+                far = (
+                    self.far_override
+                    if self.far_override is not None
+                    else float(self.m.vis.map.zfar) * float(self.m.stat.extent)
+                )
                 if zb is not None:
                     z = zb[0].view(height, width) if zb.shape[0] == 1 else zb.amin(0).view(height, width)
                     depth_t = torch.where(torch.isfinite(z), z, torch.full_like(z, far)).to(torch.float32)
@@ -396,6 +468,69 @@ class _TexLitBackend:
             cap["zb"] = None
 
         return rgb, depth
+
+
+class _PackNpuTexBackend:
+    """NPU textured-clay backend initialized from a pre-exported scene pack directory."""
+
+    def __init__(self, pack_dir: str, near: float, far: float):
+        import numpy as np
+
+        _ensure_steward_npu_path()
+        from steward_npu.renderer_tex import tex_renderer as tr
+
+        self.tr = tr
+        self.pack_path = os.path.join(pack_dir, "pack.npz")
+        self.texpack_path = os.path.join(pack_dir, "texpack.npz")
+        ent_bodies = np.load(os.path.join(pack_dir, "ent_bodies.npy"))
+        self.entities = int(len(ent_bodies))
+        self.near = float(near)
+        self.far = float(far)
+        self.key = f"sidecar_pack_{os.getpid()}_{id(self)}"
+        self._loaded = False
+
+    def render(self, ent_xpos, ent_xquat, cam_pose: dict, width: int, height: int):
+        import numpy as np
+
+        tr = self.tr
+        with tr._lock:
+            worker = tr._get_worker()
+            if not self._loaded:
+                worker.request({
+                    "op": "load",
+                    "key": self.key,
+                    "pack": self.pack_path,
+                    "texpack": self.texpack_path,
+                    "entities": self.entities,
+                })
+                self._loaded = True
+            xpos = np.asarray(ent_xpos, dtype=np.float64).reshape(-1, 3)
+            xquat = np.asarray(ent_xquat, dtype=np.float64).reshape(-1, 4)
+            poses = np.concatenate([xpos, xquat], axis=1)
+            T = np.eye(4, dtype=np.float64)
+            T[:3, :3] = np.asarray(cam_pose["mat"], dtype=np.float64).reshape(3, 3)
+            T[:3, 3] = np.asarray(cam_pose["pos"], dtype=np.float64).reshape(3)
+            Twc = T @ np.diag([1.0, -1.0, -1.0, 1.0])
+            fy = 0.5 * height / np.tan(np.deg2rad(float(cam_pose["fovy"])) / 2.0)
+            intrinsics = (float(fy), float(fy), width / 2.0, height / 2.0)
+            pixels = int(width) * int(height)
+            block = tr._block(pixels)
+            worker.request({
+                "op": "render",
+                "key": self.key,
+                "poses": poses,
+                "intrinsics": intrinsics,
+                "world_from_camera": Twc,
+                "near": self.near,
+                "far": self.far,
+                "width": int(width),
+                "height": int(height),
+                "cull": tr._cull(),
+                "shm": block.name,
+            })
+            rgb = np.ndarray((height, width, 3), np.uint8, block.buf, 0).copy()
+            depth = np.ndarray((height, width), np.float32, block.buf, pixels * 3).copy()
+            return rgb, depth
 
 
 def main():
@@ -422,6 +557,7 @@ def main():
     m = d = None
     renderers = {}
     tex_lit_backend = None
+    pack_npu_backend = None
     option = mujoco.MjvOption()
     # geom groups the benchmark's own renderer hides: robosuite hides group 0 (collision geoms; the default);
     # dm_control (VLABench) and MetaWorld show groups 0-2, so their ports set LB_SIDE_HIDE_GROUPS to ""
@@ -436,16 +572,52 @@ def main():
             return
         try:
             if msg["op"] == "init":
-                with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as t:
-                    t.write(msg["xml"])
-                    tmp_path = t.name
-                try:
-                    m = mujoco.MjModel.from_xml_path(tmp_path)
-                finally:
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
-                d = mujoco.MjData(m)
                 renderers.clear()
+                tex_lit_backend = None
+                pack_npu_backend = None
+                m = d = None
+                if "pack_dir" in msg:
+                    if args.mode == "tex_lit":
+                        tex_lit_backend = _TexLitBackend(
+                            None, option, pack_dir=msg["pack_dir"], far=float(msg["far"])
+                        )
+                    else:
+                        pack_npu_backend = _PackNpuTexBackend(
+                            msg["pack_dir"], near=float(msg["near"]), far=float(msg["far"])
+                        )
+                    info = {
+                        "nq": int(msg["nq"]),
+                        "nmocap": int(msg["nmocap"]),
+                        "mujoco": mujoco.__version__,
+                        "mode": args.mode,
+                        "init_source": "pack_dir",
+                    }
+                    if tex_lit_backend is not None:
+                        info["device"] = tex_lit_backend.rt["dev"]
+                    _write(rout, info)
+                    continue
+
+                if "mjb_path" in msg:
+                    m = mujoco.MjModel.from_binary_path(msg["mjb_path"])
+                elif "mjb_bytes" in msg:
+                    with tempfile.NamedTemporaryFile("wb", suffix=".mjb", delete=False) as t:
+                        t.write(msg["mjb_bytes"])
+                        tmp_path = t.name
+                    try:
+                        m = mujoco.MjModel.from_binary_path(tmp_path)
+                    finally:
+                        if os.path.exists(tmp_path):
+                            os.unlink(tmp_path)
+                else:
+                    with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as t:
+                        t.write(msg["xml"])
+                        tmp_path = t.name
+                    try:
+                        m = mujoco.MjModel.from_xml_path(tmp_path)
+                    finally:
+                        if os.path.exists(tmp_path):
+                            os.unlink(tmp_path)
+                d = mujoco.MjData(m)
                 tex_lit_backend = _TexLitBackend(m, option) if args.mode == "tex_lit" else None
                 info = {
                     "nq": int(m.nq),
@@ -458,25 +630,75 @@ def main():
                 _write(rout, info)
                 continue
 
-            d.qpos[:] = msg["qpos"]
-            if m.nmocap:
-                d.mocap_pos[:] = msg["mocap_pos"]
-                d.mocap_quat[:] = msg["mocap_quat"]
-            mujoco.mj_forward(m, d)
             w, h = int(msg["width"]), int(msg["height"])
-            if tex_lit_backend is not None:
-                rgb, depth = tex_lit_backend.render(d, msg["cam"], w, h)
+            cam_pose = msg.get("cam_pose")
+            if pack_npu_backend is not None:
+                if cam_pose is None:
+                    raise ValueError("pack_dir render requires cam_pose")
+                rgb, depth = pack_npu_backend.render(
+                    msg["ent_xpos"], msg["ent_xquat"], cam_pose, w, h
+                )
+            elif tex_lit_backend is not None and m is None:
+                if cam_pose is None:
+                    raise ValueError("pack_dir render requires cam_pose")
+                rgb, depth = tex_lit_backend.render(
+                    None,
+                    msg["cam"],
+                    w,
+                    h,
+                    cam_pose=cam_pose,
+                    ent_xpos=msg["ent_xpos"],
+                    ent_xmat=msg["ent_xmat"],
+                )
             else:
-                key = (w, h)
-                r = renderers.get(key)
-                if r is None:
-                    r = renderers[key] = renderer_cls(m, height=h, width=w)
-                r.update_scene(d, camera=msg["cam"], scene_option=option)
-                r.disable_depth_rendering()
-                rgb = np.asarray(r.render())
-                r.enable_depth_rendering()
-                depth = np.asarray(r.render())
-                r.disable_depth_rendering()
+                d.qpos[:] = msg["qpos"]
+                if m.nmocap:
+                    d.mocap_pos[:] = msg["mocap_pos"]
+                    d.mocap_quat[:] = msg["mocap_quat"]
+                mujoco.mj_forward(m, d)
+                if tex_lit_backend is not None:
+                    rgb, depth = tex_lit_backend.render(d, msg["cam"], w, h, cam_pose=cam_pose)
+                else:
+                    key = (w, h)
+                    r = renderers.get(key)
+                    if r is None:
+                        r = renderers[key] = renderer_cls(m, height=h, width=w)
+                    if cam_pose is not None:
+                        if m.ncam > 0:
+                            prev_fovy = float(m.cam_fovy[0])
+                            prev_pos = d.cam_xpos[0].copy()
+                            prev_mat = d.cam_xmat[0].copy()
+                            try:
+                                m.cam_fovy[0] = float(cam_pose["fovy"])
+                                d.cam_xpos[0] = np.asarray(cam_pose["pos"], dtype=np.float64).reshape(3)
+                                d.cam_xmat[0] = np.asarray(cam_pose["mat"], dtype=np.float64).reshape(9)
+                                r.update_scene(d, camera=0, scene_option=option)
+                            finally:
+                                m.cam_fovy[0] = prev_fovy
+                                d.cam_xpos[0] = prev_pos
+                                d.cam_xmat[0] = prev_mat
+                        else:
+                            prev_gfov = float(m.vis.global_.fovy)
+                            m.vis.global_.fovy = float(cam_pose["fovy"])
+                            try:
+                                free_cam = mujoco.MjvCamera()
+                                free_cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+                                r.update_scene(d, camera=free_cam, scene_option=option)
+                                mat = np.asarray(cam_pose["mat"], dtype=np.float64).reshape(3, 3)
+                                pos = np.asarray(cam_pose["pos"], dtype=np.float64).reshape(3)
+                                for glcam in r.scene.camera:
+                                    glcam.pos = pos
+                                    glcam.forward = -mat[:, 2]
+                                    glcam.up = mat[:, 1]
+                            finally:
+                                m.vis.global_.fovy = prev_gfov
+                    else:
+                        r.update_scene(d, camera=msg["cam"], scene_option=option)
+                    r.disable_depth_rendering()
+                    rgb = np.asarray(r.render())
+                    r.enable_depth_rendering()
+                    depth = np.asarray(r.render())
+                    r.disable_depth_rendering()
             # arrays travel as (bytes, dtype, shape): a client under another numpy major cannot unpickle ndarrays
             _write(
                 rout,

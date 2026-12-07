@@ -16,16 +16,15 @@
 | MetaWorld v3 | `metaworld_port.py` | `metaworld-sawyer` | `--task <name>-v3 --variant` | `corner`、`gripperPOV` 480x480 | mocap xyz 增量 + 夹爪 |
 | RoboTwin 2.0 | `robotwin_port.py` | `robotwin-aloha-agilex` | `--task <name> --key <k>`（第 `k` 个官方通过种子） | `head_camera`、`left_camera`、`right_camera` 320x240 | 14 自由度双臂 `take_action(qpos)`（直接关节 + 夹爪，不经 `planar_bridge.py`） |
 | ALOHA（gym-aloha） | `aloha_port.py` | 仅 port（`aloha-vx300s`）* | `--task transfer_cube\|insertion --seed` | `top` 640x480 | 14 自由度双臂关节 + 夹爪目标（直接运行，不经 `planar_bridge.py`） |
-| MolmoSpaces | `molmospaces_port.py` | 仅 port（`molmospaces-franka`）† | `--bench-dir <dir> --episode <k>`（官方 JSON benchmark） | 官方回合相机（bench-v1 为 5 台相机，624x352） | 7 自由度 Franka `joint_position` + 夹爪控制 0..255（`joints`、`tcp`、`gripper`、`action`；直接运行，不经 `planar_bridge.py`） |
+| MolmoSpaces | `molmospaces_port.py` | `molmospaces-franka` | `--bench-dir <dir> --episode <k>`（官方 JSON benchmark） | 官方回合相机（bench-v1 为 5 台相机，624x352） | 7 自由度 Franka `joint_position` + 夹爪控制 0..255（可经 `planar_bridge.py` 平面桥接，或直接调用 `joints`/`tcp`/`gripper`/`action`） |
 
 \* ALOHA 直接通过 robot-port 接口提供双臂 ViperX 300s（`vx300s`）关节控制。当前未附带生成的 Steward 身体档案，因为 `steward/src/steward/assets/generated.py` 与 `steward/src/steward/ego/bodies.py` 目前只支持单臂 `grid` 与双臂 AgileX `piper` 身体。
-† MolmoSpaces 直接提供官方 Franka FR3 `joint_position` + 夹爪接口（并支持可选 `tcp` IK），当前暂仅提供 port，尚未附带生成的 Steward 身体档案。
 
 成功信号由 benchmark 自己在每步后判定，仅写入评测通道 `$STEWARD_EVAL_FD`（或 `<out>/eval.json`），绝不暴露给 robot port。
 
 ## 运行方式
 
-8 个固定底座单臂 port 通过 `planar_bridge.py` 启动，再让 Steward 连接：
+9 个固定底座单臂 port 通过 `planar_bridge.py` 启动，再让 Steward 连接：
 
 ```sh
 cd steward/benchmarks/robot_ports
@@ -52,7 +51,7 @@ MLSPACES_ASSETS_DIR=/path/to/assets NLTK_DATA=/path/to/nltk_data \
 
 ## 平面桥接（`planar_bridge.py`）
 
-`planar_bridge.py` 包装 8 个固定底座单臂 port，提供 Steward Ego Runtime 对固定底座生成身体所需的协议翻译：
+`planar_bridge.py` 包装 9 个固定底座单臂 port，提供 Steward Ego Runtime 对固定底座生成身体所需的协议翻译：
 
 - 将平面指令（`lift`、`reach`、`wrist_yaw`、`wrist_roll`、`wrist_pitch` 及仅绕枢轴旋转平面的 `base` 朝向）转换为 port 的 TCP 位姿指令；腕角为 0 表示末端竖直朝下。底盘平移请求一律以 HTTP 400 拒绝。
 - 每次平面指令基于实时虚拟关节合并，避免单个不可达轴污染后续指令；纯朝向旋转在插值步间锁定起转时的平面位姿，并在里程计中上报实际的 TCP/腕部朝向进度。

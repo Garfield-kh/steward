@@ -186,6 +186,8 @@ class ManiSkill3Port(lb.LiberoPort):
         cfg = arm_ctrl.config
         self.pos_bound = float(np.asarray(cfg.pos_upper, float).reshape(-1)[0])
         self.rot_bound = float(np.asarray(cfg.rot_upper, float).reshape(-1)[0])
+        # ManiSkill3 PDEEPoseController._clip_and_scale_action multiplies rot_action by cfg.rot_lower (negative).
+        self.rot_scale = float(np.asarray(cfg.rot_lower, float).reshape(-1)[0])
         self.ctrl_frame = str(cfg.frame)
         self.arm_goal = None
         self.closed = None
@@ -393,7 +395,7 @@ class ManiSkill3Port(lb.LiberoPort):
                 dr = np.zeros(3, dtype=float)
             else:
                 step_ang = min(ang, self.rot_bound)
-                dr = _euler_xyz(_rodrigues(rv / ang, step_ang)) / self.rot_bound
+                dr = _euler_xyz(_rodrigues(rv / ang, step_ang)) / self.rot_scale
             arm = np.concatenate([dp, dr])
         grip = 1.0 if self.closed is None else (-1.0 if self.closed else 1.0)
         return np.clip(np.concatenate([arm, [grip]]), -1.0, 1.0).astype(np.float32)

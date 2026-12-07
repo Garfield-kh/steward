@@ -323,11 +323,11 @@ class MolmoSpacesPort(lb.LiberoPort):
         self.dt = self.policy_dt_ms / 1000.0
         self.success_now, self.success_step = False, None
         self.n_frames, self.next_frame = 0, 0.0
-        self._eval_pipe = _open_eval_pipe()
+        self._eval_pipe = None if getattr(self.__class__, "_orig_wait_until", None) is not None else _open_eval_pipe()
         self._eval_last: str | None = None
 
         self.native = rf.is_native()
-        self.renderer = rf.load_mujoco_renderer(self, hide_groups=(), hide_sites=False)
+        self.renderer = rf.load_mujoco_renderer(self, hide_groups=(), hide_sites=True)
 
         np.save(os.path.join(out, "state0.npy"), np.asarray(self.d.qpos, dtype=np.float64).copy())
         if self.frame_dt > 0:
@@ -335,24 +335,19 @@ class MolmoSpacesPort(lb.LiberoPort):
             self._frame()
         self._dump()
 
-    # ---- optional render sidecar hook -------------------------------------------------------------------------
-    @property
-    def sim(self):
-        port = self
-
-        class _Model:
-            def get_xml(self):
-                import mujoco
-                import tempfile
-
-                with tempfile.NamedTemporaryFile("r", suffix=".xml") as f:
-                    mujoco.mj_saveLastXML(f.name, port.m)
-                    return open(f.name).read()
-
-        class _Sim:
-            model = _Model()
-
-        return _Sim()
+    # ---- dynamic camera pose hook for render sidecars ---------------------------------------------------------
+    def camera_pose(self, cam: str) -> dict:
+        self.env.camera_manager.registry.update_all_cameras(self.env)
+        c = self.env.camera_manager.registry[cam]
+        # Camera.get_pose() is cam-to-world in OpenCV axes (x right, y down, z forward).
+        # Convert to MuJoCo camera axes (x right, y up, z -forward).
+        T_cv = np.asarray(c.get_pose(), dtype=np.float64)
+        mat_mj = T_cv[:3, :3] @ np.diag([1.0, -1.0, -1.0])
+        return {
+            "pos": T_cv[:3, 3].tolist(),
+            "mat": mat_mj.tolist(),
+            "fovy": float(c.fov),
+        }
 
     # ---- robot-side state -------------------------------------------------------------------------------------
     def _sim_time(self) -> float:
@@ -387,11 +382,14 @@ class MolmoSpacesPort(lb.LiberoPort):
         return out
 
     def gripper(self) -> dict:
+        dist_m = self._inter_finger_dist()
+        settled = self._grip_steps >= 2 and self._grip_still >= 1
+        holding = bool(self.gripper_state_cmd == "closed" and settled and dist_m > 0.004)
         return {
             "state": self.gripper_state_cmd,
-            "holding": None,
+            "holding": holding,
             "opening": round(self._opening(), 6),
-            "interFingerDistM": round(self._inter_finger_dist(), 6),
+            "interFingerDistM": round(dist_m, 6),
             "fingerQpos": [float(self.d.qpos[adr]) for adr in self.grip_qadr],
         }
 
@@ -586,6 +584,14 @@ class MolmoSpacesPort(lb.LiberoPort):
     def _tcp_world(self):
         return self.d.site_xpos[self.site].copy(), self.d.site_xmat[self.site].reshape(3, 3).copy()
 
+    def tcp_root(self) -> np.ndarray:
+        p0, R0 = self._root()
+        p, R = self._tcp_world()
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = R0.T @ R
+        T[:3, 3] = R0.T @ (p - p0)
+        return T
+
     def _ik_step(self, pt: np.ndarray, Rt: np.ndarray, max_dp: float = 0.02, max_dr: float = 0.12) -> None:
         import mujoco
 
@@ -660,12 +666,13 @@ class MolmoSpacesPort(lb.LiberoPort):
             self._dump()
 
     def wait_until(self, until, seconds, wall_timeout) -> float:
-        now = self._sim_time()
+        bridged = getattr(self.__class__, "_orig_wait_until", None) is not None
+        now = float(self.d.time) if bridged else self._sim_time()
         target = (now if until is None else float(until)) + float(seconds)
         deadline = time.monotonic() + float(wall_timeout)
 
         while now < target - 1e-9:
-            if not self._moving():
+            if not bridged and not self._moving():
                 self._toff += target - now
                 self._dump()
                 return target
@@ -681,7 +688,7 @@ class MolmoSpacesPort(lb.LiberoPort):
             if time.monotonic() > deadline:
                 self._dump()
                 raise TimeoutError("clock wait timed out")
-            now = self._sim_time()
+            now = float(self.d.time) if bridged else self._sim_time()
 
         self._dump()
         return now

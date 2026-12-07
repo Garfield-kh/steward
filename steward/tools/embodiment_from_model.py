@@ -102,6 +102,8 @@ class RobotSpec:
     #                           the first arm joint's vertical axis, and the base never drives
     passive_joints: list[str] = field(default_factory=list)  # reported by the port, moved by the simulator only
     #                           (MetaWorld's arm follows its mocap-driven hand): the self mask uses them, no plan does
+    gripper_opening_m: float | None = None  # optional override for non-prismatic (e.g. 4-bar linkage) grippers
+    gripper_opening_source: str | None = None
 
 
 # ---------------------------------------------------------------- loaders
@@ -675,10 +677,126 @@ def load_maniskill2_panda() -> RobotSpec:
         package={"name": "mani_skill2", "version": "0.5", "root": os.path.realpath(root_dir)}, fixed_root=True)
 
 
+def load_molmospaces_franka() -> RobotSpec:
+    """MolmoSpaces Franka FR3 + Robotiq 2F-85 (``robots/franka_droid/model.xml`` under ``$MLSPACES_ASSETS_DIR``),
+    prefixed with ``robot_0/`` to match ``molmospaces_port.py``. Camera pose and reset qpos are read from
+    ``$MS_CAMERA_JSON`` (recorded from the live episode)."""
+    import xml.etree.ElementTree as ET
+
+    assets_root = Path(os.environ["MLSPACES_ASSETS_DIR"]).resolve()
+    robot_dir = assets_root / "robots" / "franka_droid"
+    model_xml = robot_dir / "model.xml"
+    grip_xml = robot_dir / "robotiq_2f85_v4" / "2f85.xml"
+    with open(os.environ["MS_CAMERA_JSON"]) as f:
+        rec = json.load(f)
+
+    # Compose franka_droid + attached robotiq_2f85_v4 under robot_0/ via MuJoCo MjSpec.
+    wrapper = mujoco.MjSpec()
+    child = mujoco.MjSpec.from_file(str(model_xml))
+    frame = wrapper.worldbody.add_frame()
+    frame.attach_body(child.body("fr3_link0"), "robot_0/", "")
+    raw_xml = wrapper.to_xml()
+    mj = ET.fromstring(raw_xml)
+
+    # Resolve mesh file paths so mujoco.MjModel.from_xml_string compiles without cwd dependency.
+    assets_dir = robot_dir / "assets"
+    grip_assets_dir = robot_dir / "robotiq_2f85_v4" / "assets"
+    comp = mj.find("compiler")
+    if comp is not None:
+        for key in ("assetdir", "meshdir", "texturedir"):
+            comp.attrib.pop(key, None)
+    for el in mj.iter("mesh"):
+        fn = el.get("file")
+        if fn and not os.path.isabs(fn):
+            name = el.get("name") or ""
+            if "gripper/" in name and (grip_assets_dir / fn).is_file():
+                el.set("file", str((grip_assets_dir / fn).resolve()))
+            elif (assets_dir / fn).is_file():
+                el.set("file", str((assets_dir / fn).resolve()))
+            elif (grip_assets_dir / fn).is_file():
+                el.set("file", str((grip_assets_dir / fn).resolve()))
+
+    link0 = next(e for e in mj.iter("body") if e.get("name") == "robot_0/fr3_link0")
+    cams = []
+    for name, c in rec["cameras_in_root"].items():
+        q = np.zeros(4)
+        mujoco.mju_mat2Quat(q, np.asarray(c["R_mj"], float).flatten())
+        ET.SubElement(
+            link0,
+            "camera",
+            name=name,
+            mode="fixed",
+            pos=" ".join(f"{v:.6f}" for v in c["p"]),
+            quat=" ".join(f"{v:.8f}" for v in q),
+            fovy=f"{float(c['fovy']):.4f}",
+        )
+        cams.append({
+            "id": name,
+            "model": name,
+            "width": int(c["width"]),
+            "height": int(c["height"]),
+            "sizeSource": "MolmoSpaces official benchmark renderer framebuffer",
+        })
+
+    exclude_near_ancestors(mj, "robot_0/fr3_link0", depth=3)
+    contact = mj.find("contact")
+    if contact is None:
+        contact = ET.SubElement(mj, "contact")
+    gripper_bodies = [
+        e.get("name") for e in mj.iter("body")
+        if (e.get("name") or "").startswith("robot_0/gripper/")
+    ]
+    for gb in gripper_bodies:
+        ET.SubElement(contact, "exclude", body1="robot_0/fr3_link7", body2=gb)
+    for a in gripper_bodies:
+        for b in gripper_bodies:
+            if a < b:
+                ET.SubElement(contact, "exclude", body1=a, body2=b)
+
+    xml = ET.tostring(mj, encoding="unicode")
+    arm_joints = [f"robot_0/fr3_joint{i}" for i in range(1, 8)]
+    finger_joints = ["robot_0/gripper/left_driver_joint", "robot_0/gripper/right_driver_joint"]
+    passive_joints = [
+        "robot_0/gripper/left_spring_link_joint",
+        "robot_0/gripper/left_follower",
+        "robot_0/gripper/right_spring_link_joint",
+        "robot_0/gripper/right_follower_joint",
+    ]
+    home = {n: float(rec["joints"][n]) for n in arm_joints}
+    sources = [
+        {"role": "robot model", "path": package_relative(model_xml, assets_root), "sha256": sha256(model_xml)},
+        {"role": "gripper model", "path": package_relative(grip_xml, assets_root), "sha256": sha256(grip_xml)},
+    ]
+    tool_down = [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]
+    opening_m = float(rec.get("gripper_opening_m", 0.087))
+    return RobotSpec(
+        id="molmospaces-franka",
+        display="MolmoSpaces Franka FR3 + Robotiq 2F-85 (generated from MolmoSpaces's franka_droid model)",
+        xml=xml,
+        cameras=cams,
+        base_body="robot_0/fr3_link0",
+        yaw_joint=None,
+        torso_joint=None,
+        arm_joints=arm_joints,
+        mount_body="robot_0/fr3_link0",
+        tcp_site="robot_0/gripper/grasp_site",
+        finger_joints=finger_joints,
+        passive_joints=passive_joints,
+        home=home,
+        tool_down=tool_down,
+        sources=sources,
+        package={"name": "molmo_spaces", "version": str(rec.get("package_version", "0.2.9"))},
+        fixed_root=True,
+        gripper_opening_m=opening_m,
+        gripper_opening_source="Robotiq 2F-85 inter-finger pad distance at open posture",
+    )
+
+
 LOADERS = {"robocasa-panda-omron": load_robocasa_panda_omron, "libero-mounted-panda": load_libero_mounted_panda,
            "libero-mounted-panda-floor": lambda: load_libero_mounted_panda("floor"),
            "metaworld-sawyer": load_metaworld_sawyer, "vlabench-franka": load_vlabench_franka,
-           "calvin-panda": load_calvin_panda, "maniskill2-panda": load_maniskill2_panda}
+           "calvin-panda": load_calvin_panda, "maniskill2-panda": load_maniskill2_panda,
+           "molmospaces-franka": load_molmospaces_franka}
 PROFILE_BUILDERS: dict = {}  # robots whose profile is not built from a composed MuJoCo model (``robotwin_aloha_agilex``)
 SAPIEN_ROBOTS = {"simplerenv-google-robot": "embodiment_google_robot"}  # robot id -> loader module beside this file
 
@@ -779,8 +897,10 @@ def hand_box(m, spec: RobotSpec) -> dict:
     behind the site along the arm's reach, to its left and right, and below and above it. A reach sweeps this box."""
     d = home_data(m, spec)
     for name in spec.finger_joints:
-        lo, hi = m.jnt_range[jid(m, name)]
-        d.qpos[m.jnt_qposadr[jid(m, name)]] = hi if abs(hi) >= abs(lo) else lo
+        j = jid(m, name)
+        if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_SLIDE:
+            lo, hi = m.jnt_range[j]
+            d.qpos[m.jnt_qposadr[j]] = hi if abs(hi) >= abs(lo) else lo
     mujoco.mj_forward(m, d)
     site = m.site(spec.tcp_site).id
     sp, sR = d.site_xpos[site].copy(), d.site_xmat[site].reshape(3, 3).copy()
@@ -818,7 +938,10 @@ def home_tcp(m, d, spec: RobotSpec, mount: dict, pivot: list[float]) -> dict:
 
 
 def gripper_opening(m, spec: RobotSpec) -> float:
-    """Full jaw opening: the sum of the prismatic finger joints' strokes."""
+    """Full jaw opening: the sum of the prismatic finger joints' strokes, or ``spec.gripper_opening_m`` for
+    non-prismatic linkage grippers."""
+    if spec.gripper_opening_m is not None:
+        return round(float(spec.gripper_opening_m), 4)
     total = 0.0
     for name in spec.finger_joints:
         j = jid(m, name)
@@ -1333,7 +1456,10 @@ def build_profile(spec: RobotSpec, workers: int, gripper_probe: dict | None = No
                                          reach_range, workers, step, shoulder)
     composed = hashlib.sha256(spec.xml.encode()).hexdigest()
     joints = ([spec.torso_joint] if spec.torso_joint else []) + spec.arm_joints
-    gripper = {"openingM": gripper_opening(m, spec), "openingSource": "finger joint ranges " + ", ".join(spec.finger_joints)}
+    gripper = {
+        "openingM": gripper_opening(m, spec),
+        "openingSource": spec.gripper_opening_source or ("finger joint ranges " + ", ".join(spec.finger_joints)),
+    }
     probe = None
     if gripper_probe:
         gripper.update(speedMps=gripper_probe["speedMps"], speedSource="probe")

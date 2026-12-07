@@ -18,7 +18,7 @@
 | MetaWorld v3 | Sawyer（mocap 驱动的手） | MuJoCo | [`robot_ports/`](robot_ports/) |
 | RoboTwin 2.0 | ALOHA AgileX（双臂 Piper） | SAPIEN 3 | [`robot_ports/`](robot_ports/) |
 | ALOHA（gym-aloha） | ViperX 300s（双臂，仅 port） | MuJoCo（dm_control） | [`robot_ports/`](robot_ports/) |
-| MolmoSpaces | Franka FR3（仅 port） | MuJoCo | [`robot_ports/`](robot_ports/) |
+| MolmoSpaces | Franka FR3 | MuJoCo | [`robot_ports/`](robot_ports/) |
 
 每个适配层启动 benchmark 自己的环境，在它上面提供 Steward 的 robot port HTTP 接口（`/identity`、`/sensors`、`/command` 等），并上报 benchmark 自己的成功判定。外部团队让 Steward 连上这个 port 运行，自行判断结果。
 
@@ -26,14 +26,18 @@
 
 - Steward 的技能、感知、规划规则和提示词都不改；Steward 里已有的场景相关规则保持原样。有一个提交让 `steward ego --body` 能加载由 benchmark 机器人自己的模型文件生成的身体（`steward/src/steward/ego`、`embodiments.py`）。本目录新增适配层（robot port）、它们的安装和运行脚本、一个可选的渲染器和数据文件。
 - 全部 13 个适配层均采用官方设定：官方场景、任务配置、初始状态与评测划分、相机分辨率、控制器、步数上限与成功判定。适配层不调场景、种子、控制频率和成功判定。
-- 具备 Steward 身体档案的 benchmark 机器人（13 个中的 11 个；ALOHA VX300s 目前仅提供 port，因为 Steward 生成身体加载器当前只支持单臂 `grid` 与双臂 AgileX `piper` 身体；MolmoSpaces FR3 当前同样暂仅提供 port）均按 Steward 原有的方式加为身体：由 benchmark 自己的模型文件生成档案，登记在已有身体旁边，用 `steward ego --body` 选择。没有手填的身体参数。每个适配层的 README 写明它的 port 呈现哪个身体 id。
+- 具备 Steward 身体档案的 benchmark 机器人（13 个中的 12 个；仅 ALOHA VX300s 暂为仅 port，因为 Steward 生成身体加载器当前只支持单臂 `grid` 与双臂 AgileX `piper` 身体）均按 Steward 原有的方式加为身体：由 benchmark 自己的模型文件生成档案，登记在已有身体旁边，用 `steward ego --body` 选择。没有手填的身体参数。每个适配层的 README 写明它的 port 呈现哪个身体 id。
 
 ## 后端支持
 
-以下 RoboCasa 与 SimplerEnv 独立适配层的物理均在 CPU 上计算，且各有原生渲染器与 `npu_tex` 两种渲染器可选（[`robot_ports/`](robot_ports/) 下的 11 个 port 同样支持 CPU 物理与原生渲染，详情及可选 `torch_render` NPU 侧车见 [`robot_ports/setup.md`](robot_ports/setup.md) 与 [`robot_ports/MEASURED.md`](robot_ports/MEASURED.md)）：
+全部 13 个适配层（RoboCasa、SimplerEnv 以及 [`robot_ports/`](robot_ports/) 下的 11 个 port）的物理均在 CPU 上计算，并统一通过 `STEWARD_BENCH_RENDERER` 切换四种渲染模式（13 个 benchmark 的完整实测矩阵与 8 卡昇腾 NPU 部署方式见 [`robot_ports/setup.md`](robot_ports/setup.md) 与 [`robot_ports/MEASURED.md`](robot_ports/MEASURED.md)）：
 
-- native：benchmark 自己的渲染器（RoboCasa 是 MuJoCo，SimplerEnv 是 SAPIEN 2），在 GPU 上运行，或用软件 OpenGL/Vulkan 在 CPU 上运行。这是默认设置，也是可与官方数字比较的设置。
-- `npu_tex`：本仓库已有的 NPU 渲染器（`steward/npu`，`steward_npu.renderer_tex`），用 `STEWARD_BENCH_RENDERER=npu_tex` 选择。RoboCasa 原样使用它；SimplerEnv 需要的实时 SAPIEN 2 场景源由本目录补上（`simplerenv/npu_renderer/`），底层是同一个渲染器。它的图像与原生渲染器不同，所以用它得到的结果不与官方原生渲染器的数字比较，单独报告。
+- `native`（默认）：benchmark 自己的原生渲染器（MuJoCo EGL/OSMesa、SAPIEN 2/3 Vulkan/lavapipe、PyBullet），是可与官方数字比较的设置。
+- `npu_tex`（T2）：仓库自带的昇腾 NPU 纹理白模渲染器（`steward/npu`，`steward_npu.renderer_tex`，底层为 Ascend C `npu_ascriptor_t2`）。
+- `tex_lit`（T3）：仓库自包含的 PyTorch NPU 光照+阴影渲染器（非 MuJoCo 走 `_sapien2_lit.py`、`sapien3_renderer.py`、`calvin_renderer.py`，MuJoCo 8 个 port 走内置 `steward/npu/ascendsim/common/tex_lit`）。
+- `module.path:factory_fn`：插件式渲染器入口，无需修改任何 port 即可接入外部光照或神经渲染后端。
+
+`npu_tex` 与 `tex_lit` 的成像均不同于原生渲染器，因此使用它们测得的分数均单独报告。
 
 “NPU 主机”指整套程序都跑在昇腾（aarch64）主机上；SAM 3 分割在那里跑在 NPU 上。
 

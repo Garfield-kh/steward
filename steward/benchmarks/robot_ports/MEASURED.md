@@ -18,7 +18,27 @@ All 11 ports pass the brain-free smoke check: `/identity` matches the declared b
 | MetaWorld v3 | `bin-picking-v3` variant 0 | `metaworld-sawyer` | `corner`, `gripperPOV` (480x480) | 0 | lift +0.05 m: `0.1501 -> 0.2012` (54 steps) | HTTP 400 | yes | pass |
 | RoboTwin 2.0 | `place_empty_cup` key 0 | `robotwin-aloha-agilex` | `head_camera`, `left_camera`, `right_camera` (320x240) | 0 | `L_joint1` +0.15 rad (1 `take_action`) | HTTP 400 | yes | pass |
 | ALOHA | `transfer_cube` seed 0 | `aloha-vx300s` (port only) | `top` (640x480) | 0 | `vx300s_right/waist` +0.15 rad: `0.0000 -> 0.1591` (16 steps) | HTTP 400 | yes | pass |
-| MolmoSpaces | `FrankaPickHardBench` ep 10 (`"pick up the bowl."`) | `molmospaces-franka` (port only) | 5 official cameras (624x352) | 0 | `robot_0/fr3_joint1`: `-0.0485 -> 0.0957` (5 steps); gripper `0.9958 -> 0.0` | HTTP 400 (`base`/`lift`/`bad_joint`) | yes (`eval.json` + `$STEWARD_EVAL_FD`) | pass |
+| MolmoSpaces | `FrankaPickHardBench` ep 10 (`"pick up the bowl."`) | `molmospaces-franka` | 5 official cameras (624x352) | 0 | `robot_0/fr3_joint1`: `-0.0485 -> 0.0957` (5 steps); gripper `0.9958 -> 0.0` | HTTP 400 (`base`/`lift`/`bad_joint`) | yes (`eval.json` + `$STEWARD_EVAL_FD`) | pass |
+
+## Self-contained NPU T2 (`npu_tex`) and T3 (`tex_lit`) renderer verification (13/13)
+
+All 13 adapters (RoboCasa, SimplerEnv, and all 11 ports here) render live frames on an Ascend NPU host across all three modes (`native`, `npu_tex`, `tex_lit`) plus the `module:factory` plugin hook without external `ASCENDSIM_COMMON_LIB` overrides:
+
+| Benchmark | Camera (official size) | `npu_tex` (T2) vs native PSNR | `tex_lit` (T3) vs native PSNR | T3 vs native depth MAE |
+|---|---|---:|---:|---:|
+| SimplerEnv | `overhead_camera` (640x512) | 28.56 dB | 57.96 dB | 2.286 mm |
+| ManiSkill2 0.5 | `base_camera` (128x128) | 25.98 dB | 50.97 dB | 0.013 mm |
+| RoboTwin 2.0 | `head_camera` (320x240) | 17.34 dB | 36.01 dB | 0.000 mm |
+| ALOHA | `top` (640x480) | 19.07 dB | 35.79 dB | 0.683 mm |
+| VLABench | `forward` (480x480) | 19.23 dB | 31.65 dB | 4.374 mm |
+| LIBERO-Plus | `agentview` (128x128) | 22.13 dB | 29.90 dB | 8.137 mm |
+| LIBERO | `agentview` (128x128) | 20.50 dB | 28.78 dB | 8.001 mm |
+| LIBERO-PRO | `agentview` (128x128) | 20.38 dB | 28.60 dB | 6.532 mm |
+| RoboCasa | `robot0_agentview_left` (256x256) | 12.80 dB | 26.03 dB | 11.357 mm |
+| CALVIN | `static` (200x200) | 19.90 dB | 19.33 dB | 11.464 mm |
+| MolmoSpaces | `droid_shoulder_light_randomization` (624x352) | 18.46 dB | 18.62 dB | 0.015 mm |
+| ManiSkill3 | `base_camera` (128x128) | 20.13 dB | 18.03 dB | 0.490 mm |
+| MetaWorld v3 | `corner` (480x480) | 9.72 dB | 10.23 dB (fg 32.44 dB; `gripperPOV` 34.70 dB) | 0.009 mm |
 
 ## Verification with unmodified Steward Ego after `planar_bridge.py` fixes
 

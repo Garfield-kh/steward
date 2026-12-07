@@ -16,16 +16,15 @@ Each port starts one official episode of its benchmark and serves Steward's robo
 | MetaWorld v3 | `metaworld_port.py` | `metaworld-sawyer` | `--task <name>-v3 --variant` | `corner`, `gripperPOV` 480x480 | mocap xyz delta + gripper |
 | RoboTwin 2.0 | `robotwin_port.py` | `robotwin-aloha-agilex` | `--task <name> --key <k>` (official accepted seed `k`) | `head_camera`, `left_camera`, `right_camera` 320x240 | 14-DoF dual-arm `take_action(qpos)` (direct joint + gripper, no `planar_bridge.py`) |
 | ALOHA (gym-aloha) | `aloha_port.py` | port only (`aloha-vx300s`)* | `--task transfer_cube\|insertion --seed` | `top` 640x480 | 14-DoF dual-arm joint + gripper targets (direct, no `planar_bridge.py`) |
-| MolmoSpaces | `molmospaces_port.py` | port only (`molmospaces-franka`)† | `--bench-dir <dir> --episode <k>` (official JSON benchmark) | official episode cameras (5 cameras, 624x352 in bench-v1) | 7-DoF Franka `joint_position` + gripper ctrl 0..255 (`joints`, `tcp`, `gripper`, `action`; direct, no `planar_bridge.py`) |
+| MolmoSpaces | `molmospaces_port.py` | `molmospaces-franka` | `--bench-dir <dir> --episode <k>` (official JSON benchmark) | official episode cameras (5 cameras, 624x352 in bench-v1) | 7-DoF Franka `joint_position` + gripper ctrl 0..255 (planar bridge via `planar_bridge.py`, or direct `joints`/`tcp`/`gripper`/`action`) |
 
 \* ALOHA serves dual-arm ViperX 300s (`vx300s`) joints directly over the robot-port API. No generated Steward body profile is shipped for it yet because `steward/src/steward/assets/generated.py` and `steward/src/steward/ego/bodies.py` currently support single-arm `grid` bodies and dual-arm AgileX `piper` bodies only.
-† MolmoSpaces serves its official Franka FR3 `joint_position` + gripper action directly (and supports optional `tcp` IK); no generated Steward body profile is shipped yet.
 
 Success is the benchmark's own check after every step, written to `$STEWARD_EVAL_FD` (or `<out>/eval.json`), never to the robot port.
 
 ## Running
 
-Start one of the eight single-arm ports through `planar_bridge.py`, then point Steward at it:
+Start one of the nine single-arm ports through `planar_bridge.py`, then point Steward at it:
 
 ```sh
 cd steward/benchmarks/robot_ports
@@ -52,7 +51,7 @@ MLSPACES_ASSETS_DIR=/path/to/assets NLTK_DATA=/path/to/nltk_data \
 
 ## Planar bridge
 
-`planar_bridge.py` wraps the eight fixed-root single-arm ports and adds what Steward's Ego Runtime expects from a fixed-root generated body:
+`planar_bridge.py` wraps the nine fixed-root single-arm ports and adds what Steward's Ego Runtime expects from a fixed-root generated body:
 
 - Commands in planar terms (`lift`, `reach`, `wrist_yaw`, `wrist_roll`, `wrist_pitch`, and a heading-only `base` that turns the arm's plane about the profile's pivot) become the port's TCP pose command; wrist angle 0 is the tool pointing straight down. A base translation is refused with HTTP 400.
 - Each planar command merges onto live virtual joints so an unreachable axis does not poison later commands; pure-base turns hold the turn-start planar pose across ramp ticks and report actual TCP/wrist heading progress in odometry.

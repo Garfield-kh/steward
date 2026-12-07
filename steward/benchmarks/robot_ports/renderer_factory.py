@@ -14,10 +14,12 @@ Controlled by ``STEWARD_BENCH_RENDERER`` (default ``"native"``):
 from __future__ import annotations
 
 import atexit
+import copy
 import importlib
 import json
 import os
 import pickle
+import shutil
 import struct
 import subprocess
 import sys
@@ -139,26 +141,118 @@ class _MjRendererInstanceAdapter:
                 pass
 
 
-def _extract_xml(port) -> str:
+def _extract_xml(port) -> str | None:
     sim = getattr(port, "sim", None)
     if sim is not None and hasattr(sim, "model") and hasattr(sim.model, "get_xml"):
-        return sim.model.get_xml()
+        try:
+            return sim.model.get_xml()
+        except Exception:  # noqa: BLE001
+            pass
     env = getattr(port, "env", None)
     env_sim = getattr(env, "sim", None) if env is not None else None
     if env_sim is not None and hasattr(env_sim, "model") and hasattr(env_sim.model, "get_xml"):
-        return env_sim.model.get_xml()
+        try:
+            return env_sim.model.get_xml()
+        except Exception:  # noqa: BLE001
+            pass
     import mujoco
 
     with tempfile.NamedTemporaryFile("r", suffix=".xml") as f:
-        mujoco.mj_saveLastXML(f.name, port.m)
+        try:
+            mujoco.mj_saveLastXML(f.name, port.m)
+        except Exception:  # noqa: BLE001
+            return None
         with open(f.name) as rf:
             return rf.read()
+
+
+def _ensure_exporter_paths() -> None:
+    lib_root = (os.environ.get("ASCENDSIM_COMMON_LIB") or os.environ.get("ASCENDSIM_LIB") or "").strip()
+    if lib_root:
+        if os.path.isdir(os.path.join(lib_root, "common", "lib")):
+            lib_root = os.path.join(lib_root, "common", "lib")
+        for rel in ("torch_render/core", "bench_full", "bench_probe", "raster_cpu", "raster_torch"):
+            sub = os.path.join(lib_root, rel)
+            if os.path.isdir(sub) and sub not in sys.path:
+                sys.path.insert(0, sub)
+    cur = os.path.dirname(os.path.abspath(__file__))
+    while True:
+        for rel in (
+            ("steward", "npu", "ascendsim", "common", "tex_lit"),
+            ("npu", "ascendsim", "common", "tex_lit"),
+        ):
+            cand = os.path.join(cur, *rel)
+            if os.path.isdir(cand):
+                if cand not in sys.path:
+                    sys.path.append(cand)
+                return
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return
+        cur = parent
+
+
+def _export_scene_pack(port, *, mode: str, hide_groups=(0,), hide_sites: bool = False):
+    """Export live ``port.m`` into a temporary scene-pack directory for MuJoCo-version-independent sidecar rendering."""
+    import mujoco
+
+    _ensure_exporter_paths()
+    import mjx_dump as MX
+    import mujoco_export as TE
+
+    vopt = _make_mj_option(hide_groups=hide_groups, hide_sites=hide_sites)
+    mc = copy.deepcopy(port.m)
+    MX.hide_invisible(mc, vopt)
+    pack, _pinfo, aux = MX.build_pack(mc, vopt)
+    tex, _ = TE.build_texpack(mc, vopt, pack)
+    ent_bodies = np.asarray(aux["ent_bodies"], dtype=np.int64)
+
+    td = tempfile.mkdtemp(prefix="steward_sidepack_")
+    try:
+        np.savez(os.path.join(td, "pack.npz"), **pack)
+        np.save(os.path.join(td, "ent_bodies.npy"), ent_bodies)
+        if mode == "tex_lit":
+            import mujoco_glfixed as GLF
+            import mujoco_glplane as GPL
+
+            tex["lights"] = np.array(json.dumps(TE.export_lights(mc, port.d)))
+            gp_np = GLF.export_glprims(mc, pack)
+            pl_np = GPL.export_planes(mc, {"tri_geom": pack["tri_geom"]})
+            TE.save_texpack(os.path.join(td, "texpack.npz"), tex)
+            GLF.save_glprims(os.path.join(td, "glprims.npz"), gp_np)
+            np.savez(os.path.join(td, "glplane.npz"), **pl_np)
+        else:
+            np.savez(os.path.join(td, "texpack.npz"), **tex)
+    except Exception:
+        shutil.rmtree(td, ignore_errors=True)
+        raise
+
+    near = float(pack["near"])
+    far = float(port.m.vis.map.zfar) * float(port.m.stat.extent)
+    return td, ent_bodies, near, far
+
+
+def _model_cam_pose(port, cam) -> dict:
+    import mujoco
+
+    if isinstance(cam, (int, np.integer)):
+        cid = int(cam)
+    else:
+        cid = mujoco.mj_name2id(port.m, mujoco.mjtObj.mjOBJ_CAMERA, str(cam))
+    if cid < 0 or cid >= port.m.ncam:
+        raise KeyError(f"unknown camera {cam!r}")
+    return {
+        "pos": np.asarray(port.d.cam_xpos[cid], dtype=np.float64).reshape(3).tolist(),
+        "mat": np.asarray(port.d.cam_xmat[cid], dtype=np.float64).reshape(3, 3).tolist(),
+        "fovy": float(port.m.cam_fovy[cid]),
+    }
 
 
 class SidecarCameras:
     """Run ``render_sidecar.py`` in a dedicated Python subprocess (``$LB_SIDE_PY`` or ``sys.executable``).
 
-    Sends the episode's compiled MJCF XML once and kinematic state (``qpos``, ``mocap_pos``, ``mocap_quat``) per frame.
+    Sends the episode's compiled MJCF XML (or binary MJB / exported scene pack for MjSpec-compiled models) once and
+    kinematic state per frame.
     """
 
     def __init__(self, port, *, mode: str = "torch_render", hide_groups=(0,), hide_sites: bool = False):
@@ -178,6 +272,8 @@ class SidecarCameras:
         py = os.environ.get("LB_SIDE_PY") or sys.executable
         self.mode = mode
         self.port = port
+        self._pack_tmpdir: str | None = None
+        self._ent_bodies: np.ndarray | None = None
         self.proc = subprocess.Popen(
             [py, "-u", side, "--mode", mode],
             stdin=subprocess.PIPE,
@@ -185,13 +281,49 @@ class SidecarCameras:
             env=env,
         )
         atexit.register(self.close)
-        info = self._call({"op": "init", "xml": _extract_xml(port)})
+        info = self._init_model(port, mode=mode, hide_groups=hide_groups, hide_sites=hide_sites)
         if info["nq"] != port.m.nq or info["nmocap"] != port.m.nmocap:
             self.close()
             raise SystemExit(
                 f"render sidecar model differs: {info} vs nq={port.m.nq} nmocap={port.m.nmocap}"
             )
         print("render sidecar:", json.dumps(info), flush=True)
+
+    def _init_model(self, port, *, mode: str, hide_groups, hide_sites: bool) -> dict:
+        xml = _extract_xml(port)
+        if xml is not None:
+            return self._call({"op": "init", "xml": xml})
+
+        import mujoco
+
+        mjb_path = None
+        try:
+            with tempfile.NamedTemporaryFile("wb", suffix=".mjb", delete=False) as tf:
+                mjb_path = tf.name
+            mujoco.mj_saveModel(port.m, mjb_path, None)
+            return self._call({"op": "init", "mjb_path": mjb_path})
+        except RuntimeError:
+            pass
+        finally:
+            if mjb_path and os.path.exists(mjb_path):
+                try:
+                    os.unlink(mjb_path)
+                except OSError:
+                    pass
+
+        td, ent_bodies, near, far = _export_scene_pack(
+            port, mode=mode, hide_groups=hide_groups, hide_sites=hide_sites
+        )
+        self._pack_tmpdir = td
+        self._ent_bodies = ent_bodies
+        return self._call({
+            "op": "init",
+            "pack_dir": td,
+            "nq": int(port.m.nq),
+            "nmocap": int(port.m.nmocap),
+            "near": near,
+            "far": far,
+        })
 
     def _call(self, msg: dict) -> dict:
         if self.proc.poll() is not None:
@@ -209,15 +341,34 @@ class SidecarCameras:
 
     def render(self, cam, width: int, height: int):
         d = self.port.d
-        rep = self._call({
-            "op": "render",
-            "qpos": np.asarray(d.qpos, dtype=np.float64).tolist(),
-            "mocap_pos": np.asarray(d.mocap_pos, dtype=np.float64).tolist() if self.port.m.nmocap else [],
-            "mocap_quat": np.asarray(d.mocap_quat, dtype=np.float64).tolist() if self.port.m.nmocap else [],
-            "cam": cam,
-            "width": int(width),
-            "height": int(height),
-        })
+        cam_pose = self.port.camera_pose(cam) if hasattr(self.port, "camera_pose") else None
+        if self._ent_bodies is not None:
+            eb = self._ent_bodies
+            if cam_pose is None:
+                cam_pose = _model_cam_pose(self.port, cam)
+            req = {
+                "op": "render",
+                "ent_xpos": np.asarray(d.xpos[eb], dtype=np.float64).tolist(),
+                "ent_xmat": np.asarray(d.xmat[eb], dtype=np.float64).tolist(),
+                "ent_xquat": np.asarray(d.xquat[eb], dtype=np.float64).tolist(),
+                "cam": cam,
+                "cam_pose": cam_pose,
+                "width": int(width),
+                "height": int(height),
+            }
+        else:
+            req = {
+                "op": "render",
+                "qpos": np.asarray(d.qpos, dtype=np.float64).tolist(),
+                "mocap_pos": np.asarray(d.mocap_pos, dtype=np.float64).tolist() if self.port.m.nmocap else [],
+                "mocap_quat": np.asarray(d.mocap_quat, dtype=np.float64).tolist() if self.port.m.nmocap else [],
+                "cam": cam,
+                "width": int(width),
+                "height": int(height),
+            }
+            if cam_pose is not None:
+                req["cam_pose"] = cam_pose
+        rep = self._call(req)
 
         def _arr(v):
             return np.frombuffer(v[0], dtype=np.dtype(v[1])).reshape(v[2]).copy() if isinstance(v, tuple) else v
@@ -229,29 +380,32 @@ class SidecarCameras:
 
     def close(self) -> None:
         proc = getattr(self, "proc", None)
-        if proc is None:
-            return
-        self.proc = None
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
-        if proc.poll() is None:
+        if proc is not None:
+            self.proc = None
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-        try:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        except OSError:
-            pass
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+        td = getattr(self, "_pack_tmpdir", None)
+        if td is not None:
+            self._pack_tmpdir = None
+            shutil.rmtree(td, ignore_errors=True)
 
 
 def load_plugin(spec: str, port, *, hide_groups=(0,), hide_sites: bool = False):

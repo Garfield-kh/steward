@@ -100,6 +100,10 @@ class LiberoPlusPort(lb.LiberoPort):
         self.env = OffScreenRenderEnv(**kw)
         self.instruction = getattr(self.env, "language_instruction", None) or task.language
         self.noise = int(getattr(self.env, "noise", 0) or 0)
+        if not native and self.noise != 0:
+            # OffScreenRenderEnv.step applies sensor noise to obs["agentview_image"], which is absent when
+            # use_camera_obs=False; defer the exact same LIBERO-Plus corruption to image("agentview") on NPU frames.
+            self.env.noise = 0
         self.env.seed(0)
         self.env.reset()
         states = _load_init_states(bm, task, task_id)
@@ -164,14 +168,36 @@ class LiberoPlusPort(lb.LiberoPort):
                 raise SystemExit(f"camera {cam['model']} is {gap * 1000:.1f} mm from profile {lb.BODY}'s mount; "
                                  f"this arena needs another profile")
 
+    def image(self, cam: str):
+        rgb, depth = super().image(cam)
+        if self.renderer is not None and self.noise != 0 and cam == "agentview":
+            from PIL import Image
+            from libero.libero.envs import env_wrapper as ew
+            pil_image = Image.fromarray(rgb)
+            n = self.noise
+            if n <= 10:
+                corrupted = ew.motion_blur(pil_image, severity=n)
+            elif n <= 20:
+                corrupted = ew.gaussian_blur(pil_image, severity=n - 10)
+            elif n <= 30:
+                corrupted = ew.zoom_blur(pil_image, severity=n - 20)
+            elif n <= 40:
+                corrupted = ew.fog(pil_image, severity=n - 30)
+            elif n <= 50:
+                corrupted = ew.glass_blur(pil_image, severity=n - 40)
+            else:
+                corrupted = rgb
+            rgb = np.ascontiguousarray(np.asarray(corrupted, dtype=np.uint8))
+        return rgb, depth
+
     def _dump(self) -> None:
         rec = {"benchmark": "libero_plus", "suite": self.suite, "problem_folder": self.problem_folder,
                "task_id": self.task_id, "task": self.task_name, "init": self.init, "lang": self.instruction,
                "horizon_steps": self.max_steps, "control_freq": self.env.env.control_freq, "steps": self.steps,
                "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
                "success": self.success_step is not None, "success_step": self.success_step, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "renderer": lb.renderer_choice(),
-               "official_comparable": lb.renderer_choice() == "native", "noise": self.noise,
+               "telemetry_frames": self.telemetry_frames, "body": lb.BODY, "renderer": rf.renderer_choice(),
+               "official_comparable": rf.is_native(), "noise": self.noise,
                "camera_perturbed": self.camera_perturbed, "camera_shift_mm": self.camera_shift_mm,
                "goal": self._goal_detail()}
         rec.update(self.plus_meta)

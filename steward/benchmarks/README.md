@@ -19,7 +19,7 @@ adapters that let Steward drive public manipulation benchmarks:
 | MetaWorld v3 | Sawyer (mocap hand) | MuJoCo | [`robot_ports/`](robot_ports/) |
 | RoboTwin 2.0 | ALOHA AgileX (dual-arm Piper) | SAPIEN 3 | [`robot_ports/`](robot_ports/) |
 | ALOHA (gym-aloha) | ViperX 300s (dual-arm, port only) | MuJoCo (dm_control) | [`robot_ports/`](robot_ports/) |
-| MolmoSpaces | Franka FR3 (port only) | MuJoCo | [`robot_ports/`](robot_ports/) |
+| MolmoSpaces | Franka FR3 | MuJoCo | [`robot_ports/`](robot_ports/) |
 
 Each adapter starts the benchmark's own environment and serves Steward's robot-port HTTP API (`/identity`,
 `/sensors`, `/command`, ...) on top of it, and reports the benchmark's own success signal. Outside teams run
@@ -34,26 +34,24 @@ Steward against that port and judge the results themselves.
 - Benchmark settings are the official ones across all 13 adapters: official scenes, task configs, initial states /
   evaluation splits, camera resolutions, controllers, horizons and success checks. The adapters do not tune scenes,
   seeds, control rates or success checks.
-- Benchmark robots with a Steward body (11 of the 13 benchmarks; ALOHA VX300s is port-only because Steward's
-  generated-body loader supports single-arm `grid` and dual-arm AgileX `piper` bodies, and MolmoSpaces FR3 ships
-  port-only for now) are added the way Steward adds a
+- Benchmark robots with a Steward body (12 of the 13 benchmarks; only ALOHA VX300s remains port-only because Steward's
+  generated-body loader supports single-arm `grid` and dual-arm AgileX `piper` bodies) are added the way Steward adds a
   body: a profile generated from the benchmark's own model files, registered beside the existing bodies and selected
   with `steward ego --body`. No body number is typed by hand. Each adapter README states which body id its port presents.
 
 ## Backend matrix
 
-For the standalone RoboCasa and SimplerEnv adapters below, physics runs on the CPU and two renderers are available per
-adapter (the 11 ports in [`robot_ports/`](robot_ports/) likewise run CPU physics with native rendering; see
-[`robot_ports/setup.md`](robot_ports/setup.md) and [`robot_ports/MEASURED.md`](robot_ports/MEASURED.md) for their matrix
-and optional `torch_render` NPU sidecar):
+For all 13 adapters (RoboCasa, SimplerEnv, and the 11 ports in [`robot_ports/`](robot_ports/)), physics runs on the CPU
+and a unified `STEWARD_BENCH_RENDERER` selector switches between four renderer modes (see
+[`robot_ports/setup.md`](robot_ports/setup.md) and [`robot_ports/MEASURED.md`](robot_ports/MEASURED.md) for the full
+13-benchmark matrix and 8-card NPU host layout):
 
-- native: the benchmark's own renderer (MuJoCo for RoboCasa, SAPIEN 2 for SimplerEnv), on a GPU or, with
-  software OpenGL/Vulkan, on the CPU. This is the default and the setting comparable with official numbers.
-- `npu_tex`: the NPU renderer already in this repository (`steward/npu`, `steward_npu.renderer_tex`), selected with
-  `STEWARD_BENCH_RENDERER=npu_tex`. RoboCasa uses it as it is; for SimplerEnv this directory adds the missing live SAPIEN 2
-  scene source (`simplerenv/npu_renderer/`) on top of the same renderer. Its images differ from the native
-  renderer's, so results with it are not comparable with official native-renderer numbers and are reported
-  separately.
+- `native` (default): the benchmark's own renderer (MuJoCo EGL/OSMesa, SAPIEN 2/3 Vulkan/lavapipe, PyBullet). This is the setting comparable with official numbers.
+- `npu_tex` (T2): unlit textured clay + metric depth via `steward_npu.renderer_tex` (Ascend C `npu_ascriptor_t2`, vendored in `steward/npu`).
+- `tex_lit` (T3): lit Blinn-Phong + shadows + metric depth via self-contained PyTorch NPU rasterizers (`_sapien2_lit.py`, `sapien3_renderer.py`, `calvin_renderer.py`, and vendored `steward/npu/ascendsim/common/tex_lit` for MuJoCo ports).
+- `module.path:factory_fn`: plugin hook for external lit or neural renderers without modifying any port.
+
+Both `npu_tex` and `tex_lit` images differ from native renderers, so results taken with them are reported separately.
 
 "NPU host" means the whole stack runs on an Ascend (aarch64) host; SAM 3 segmentation runs on the NPU there.
 

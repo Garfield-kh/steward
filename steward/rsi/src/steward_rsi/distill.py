@@ -12,21 +12,32 @@ import hashlib
 import json
 from pathlib import Path
 
+from .openai_bridge import replay_trace
+
 
 def _read_trace(trace_path: Path) -> list[dict]:
-    rows = []
+    """Replay an incremental ``trace.jsonl`` and return its successful calls, in order.
+
+    Each returned row carries the full ``request_messages`` and ``tools`` of that call. A trace
+    that cannot be replayed (reordered rows) yields no rows; a cut-off final row is dropped.
+    """
     if not trace_path.is_file():
-        return rows
+        return []
+    raw = []
     for line in trace_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
             obj = json.loads(line)
         except ValueError:
-            continue
-        if isinstance(obj, dict) and obj.get("status", 200) < 400 and obj.get("assistant_message"):
-            rows.append(obj)
-    return rows
+            break  # a row cut off when the episode was stopped; keep the rows before it
+        if isinstance(obj, dict):
+            raw.append(obj)
+    try:
+        rows = replay_trace(raw)
+    except ValueError:
+        return []
+    return [r for r in rows if int(r.get("status", 200)) < 400 and r.get("assistant_message")]
 
 
 def _episode_conversation(trace_rows: list[dict]) -> tuple[list[dict], list[dict] | None]:
@@ -66,7 +77,8 @@ def export_sft(round_dirs: list[Path], out_jsonl: Path, *,
             if seed in excluded:
                 skipped["holdout"] += 1
                 continue
-            if require_official_comparable and not ep.get("officialComparable", True):
+            comparable = ep.get("officialComparable", str(ep.get("renderer") or "native") == "native")
+            if require_official_comparable and not comparable:
                 skipped["non_official"] += 1
                 continue
             run_name = str(ep.get("run", ""))

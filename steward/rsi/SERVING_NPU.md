@@ -47,15 +47,17 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 python3 -m sglang.launch_server \
 
 ## 3. Connect Without Modifying `steward/dsh/`
 
-Setting `[controller].provider = "openai_compat"` automatically starts `steward_rsi.openai_bridge` (outside `steward/dsh/`) and sets `DEEPSEEK_BASE_URL` for each episode so Steward's Harness talks to any OpenAI-compatible server transparently while recording `trace.jsonl`.
+The Harness's `llm-pi-ai` provider speaks OpenAI Chat Completions directly. Setting `[controller].provider = "openai_compat"` starts one recording proxy (`steward_rsi.openai_bridge`) per episode in front of the served model and points the Harness at it through a `cordis.patch.yml` layer, recording `trace.jsonl` along the way.
 
 You can also run the proxy standalone for manual episodes:
 
 ```sh
 python -m steward_rsi proxy \
   --upstream http://127.0.0.1:8396/v1 --model local-4b \
-  --port 18742 --trace /tmp/trace.jsonl
+  --port 18742 --trace /tmp/trace.jsonl --print-patch
 ```
+
+`--print-patch` prints the `cordis.patch.yml` rows to pass to `dsh --patch` (or to save as the Harness home's `cordis.patch.yml`); export `STEWARD_RSI_CONTROLLER_KEY` with any non-empty value for the Harness.
 
 ## 4. Run RSI Round -> Gate -> Export SFT
 

@@ -32,8 +32,15 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
+def _official_success(ev: dict) -> bool:
+    """The port's own ``success`` is authoritative; ``success_ever`` is only a fallback."""
+    if "success" in ev:
+        return bool(ev["success"])
+    return bool(ev.get("success_ever"))
+
+
 def _infer_stage(ev: dict, ep: dict) -> str:
-    if ev.get("success") or ev.get("success_ever"):
+    if _official_success(ev):
         return "success"
     if not ev:
         return "infra_missing_eval"
@@ -55,7 +62,7 @@ def score_benchmark_episode(run_dir: Path) -> dict:
     ev = _read_json(run_dir / "eval.json")
     ep = _read_json(run_dir / "episode.json")
     valid = bool(ev) and ("success" in ev or "success_ever" in ev)
-    success = bool(ev.get("success") or ev.get("success_ever")) if valid else False
+    success = _official_success(ev) if valid else False
     steps = int(ev.get("steps", ev.get("take_action_cnt", 0)) or 0) if ev else 0
     horizon = ev.get("horizon_steps", ev.get("step_lim"))
     benchmark = str(ev.get("benchmark") or ep.get("benchmark") or "unknown")
@@ -66,14 +73,17 @@ def score_benchmark_episode(run_dir: Path) -> dict:
     except (TypeError, ValueError):
         seed = 0
     stage = _infer_stage(ev, ep)
+    renderer = str(ev.get("renderer") or ep.get("renderer") or "native")
     return {
         "run": run_dir.name,
         "valid": valid,
         "benchmark": benchmark,
         "task": task,
         "seed": seed,
-        "renderer": str(ev.get("renderer") or ep.get("renderer") or "native"),
-        "officialComparable": bool(ev.get("official_comparable", True)),
+        "renderer": renderer,
+        # A record without the field is comparable only when it used the native renderer.
+        "officialComparable": bool(ev.get("official_comparable", renderer == "native")),
+        "successEver": bool(ev.get("success_ever")) if "success_ever" in ev else None,
         "lang": str(ev.get("lang") or ev.get("instruction") or ""),
         "steps": steps,
         "horizonSteps": int(horizon) if horizon is not None else None,

@@ -18,7 +18,8 @@ from .bench_score import find_benchmark_runs, score_benchmark_runs
 from .config import Config, ConfigError, load, resolve_api_key, resolve_controller_key
 from .distill import export_sft
 from .gate import compare_rounds, git_diff_text, verify_diff
-from .openai_bridge import BridgeConfig, OpenAIBridgeServer, probe_openai_endpoint, serve_forever
+from .openai_bridge import (CONTROLLER_KEY_ENV, PROXY_PLACEHOLDER_KEY, BridgeConfig, OpenAIBridgeServer,
+                            harness_model_patch, probe_openai_endpoint, serve_forever)
 from .review import review
 from .runner import RoundExistsError, dry_run_text, execute, plan
 from .scene import load_goal, load_spec
@@ -207,25 +208,27 @@ def _run_round_episodes(cfg: Config, round_dir: Path, *, dry_run: bool) -> bool:
     if dry_run:
         sys.stdout.write(dry_run_text(cfg, plans))
         return True
-    bridge: OpenAIBridgeServer | None = None
+    bridges: list[OpenAIBridgeServer] = []
     try:
         if cfg.controller.provider == "openai_compat":
             key, _ = resolve_controller_key(cfg.controller)
-            trace = (round_dir / "controller_trace.jsonl") if cfg.controller.record_traces else None
-            bridge = OpenAIBridgeServer(BridgeConfig(
-                upstream_base_url=cfg.controller.base_url,
-                model=cfg.controller.model,
-                api_key=key.reveal(),
-                reasoning_effort=cfg.controller.reasoning_effort,
-                timeout_s=cfg.controller.timeout_s,
-                trace_path=trace,
-            )).start()
             for ep in plans:
-                ep.env_set["DEEPSEEK_BASE_URL"] = bridge.base_url
-                ep.env_set.setdefault("DEEPSEEK_API_KEY", "local-openai-compat")
+                trace = (ep.dir / "trace.jsonl") if cfg.controller.record_traces else None
+                bridge = OpenAIBridgeServer(BridgeConfig(
+                    upstream_base_url=cfg.controller.base_url,
+                    model=cfg.controller.model,
+                    api_key=key.reveal(),
+                    reasoning_effort=cfg.controller.reasoning_effort,
+                    timeout_s=cfg.controller.timeout_s,
+                    trace_path=trace,
+                )).start()
+                bridges.append(bridge)
+                ep.harness_patch = harness_model_patch(bridge.base_url, cfg.controller.model,
+                                                       api_key_env=CONTROLLER_KEY_ENV)
+                ep.env_set[CONTROLLER_KEY_ENV] = PROXY_PLACEHOLDER_KEY
         execute(cfg, plans, round_dir)
     finally:
-        if bridge is not None:
+        for bridge in bridges:
             bridge.stop()
     return False
 
@@ -381,6 +384,9 @@ def cmd_proxy(args) -> int:
         reasoning_effort=effort,
         trace_path=Path(args.trace) if args.trace else None,
     )
+    if args.print_patch:
+        print(harness_model_patch(f"http://{args.host}:{args.port}/v1", model, api_key_env=CONTROLLER_KEY_ENV),
+              end="", flush=True)
     serve_forever(bcfg, host=args.host, port=args.port)
     return 0
 
@@ -431,14 +437,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--exclude-seeds", help="comma-separated holdout seeds to exclude")
     p.add_argument("--official-only", action="store_true", help="keep only official_comparable=true episodes")
     p.set_defaults(fn=cmd_export_sft)
-    p = sub.add_parser("proxy", help="run standalone Anthropic-Messages -> OpenAI-Chat-Completions local bridge")
+    p = sub.add_parser("proxy", help="run the standalone recording proxy for an OpenAI-compatible endpoint")
     p.add_argument("--upstream", help="OpenAI-compatible base URL (default: [controller].base_url)")
     p.add_argument("--model", help="model name override (default: [controller].model)")
     p.add_argument("--api-key-env", default="", help="environment variable holding optional upstream API key")
     p.add_argument("--effort", default="", help="optional reasoning_effort override")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=18742)
-    p.add_argument("--trace", help="optional trace.jsonl output path")
+    p.add_argument("--trace", help="optional trace.jsonl output path (incremental rows)")
+    p.add_argument("--print-patch", action="store_true",
+                   help="print the Harness cordis.patch.yml rows that point at this proxy, then serve")
     p.set_defaults(fn=cmd_proxy)
     args = parser.parse_args(argv)
     try:

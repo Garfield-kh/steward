@@ -112,6 +112,7 @@ class GateConfig:
     holdout_seeds: list[int] = dataclasses.field(default_factory=list)
     protected_paths: list[str] = dataclasses.field(default_factory=lambda: [
         "steward/dsh/",
+        "steward/benchmarks/",
         "steward/src/steward/world/",
         "steward/src/steward/scene/",
         "steward/src/steward/authoring/",
@@ -355,6 +356,9 @@ def parse(data: dict, path: Path) -> Config:
                     else repo_root / "steward" / "var" / "dsh" / "robot-1",
                     pause_on_perception_fault=_get(r, "pause_on_perception_fault", bool, False, "[run]"))
 
+    if controller.provider == "openai_compat" and task.backend != "benchmark" and not run.isolate_harness:
+        raise ConfigError('[controller].provider = "openai_compat" writes the model into each episode\'s '
+                          'Harness copy and needs [run].isolate_harness = true')
     return Config(path=path, advisor=_provider(data, provider), machine=machine, task=task, run=run,
                   repo_root=repo_root, output_dir=output_dir, language=language,
                   controller=controller, gate=gate)

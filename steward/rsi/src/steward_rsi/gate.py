@@ -7,8 +7,10 @@ Two orthogonal checks:
    judges), simulator ground-truth access (``w:`` entity IDs, ``world_state.json`` reads), or
    task/seed-specific branching inside generic skills.
 2. **Paired A/B acceptance gate** (:func:`compare_rounds`): matches baseline and candidate
-   ``score.json`` records strictly on ``(benchmark, task, seed)``, checks holdout-seed isolation,
-   and verifies net improvement, per-group regression bounds, and infra-failure ceilings.
+   ``score.json`` records strictly on ``(benchmark, task, seed, renderer)``, checks holdout-seed
+   isolation, and verifies net improvement, per-group regression bounds, and infra-failure ceilings.
+   Every valid baseline episode is paired: a candidate episode that is missing or invalid counts
+   as a failure, so crashing an episode cannot hide a regression.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from .config import GateConfig
 
 DEFAULT_PROTECTED = (
     "steward/dsh/",
+    "steward/benchmarks/",
     "steward/src/steward/world/",
     "steward/src/steward/scene/",
     "steward/src/steward/authoring/",
@@ -45,27 +48,66 @@ class Violation:
     detail: str
 
 
+def _protected_prefix(path: str, protected_paths) -> str | None:
+    for prefix in protected_paths:
+        root = prefix.rstrip("/")
+        if path == root or path.startswith(root + "/"):
+            return prefix
+    return None
+
+
 def verify_diff(diff_text: str, protected_paths: tuple[str, ...] | list[str] = DEFAULT_PROTECTED) -> list[Violation]:
-    """Inspect unified diff text and return all verifier / anti-cheat violations."""
+    """Inspect unified diff text and return all verifier / anti-cheat violations.
+
+    A file counts as touched when it appears on either side of the diff (``diff --git``, ``---``,
+    ``+++``, ``rename from/to``), so deletions and renames of protected files are reported too.
+    ``protected_paths`` extends :data:`DEFAULT_PROTECTED`; it cannot remove a default entry.
+    """
+    protected_paths = tuple(dict.fromkeys((*DEFAULT_PROTECTED, *protected_paths)))
     violations: list[Violation] = []
+    flagged: set[str] = set()
     cur_file = ""
     cur_line = 0
+
+    def touch(path: str) -> None:
+        path = path.strip()
+        if not path or path in flagged:
+            return
+        prefix = _protected_prefix(path, protected_paths)
+        if prefix is not None:
+            flagged.add(path)
+            violations.append(Violation(
+                rule="protected_path", path=path, line=0,
+                detail=f"candidate modifies protected path {prefix!r}",
+            ))
+
     for raw in diff_text.splitlines():
-        if raw.startswith("+++ b/"):
-            cur_file = raw[6:].strip()
+        if raw.startswith("diff --git "):
+            m = re.match(r"diff --git a/(.+?) b/(.+)$", raw)
+            if m:
+                touch(m.group(1))
+                touch(m.group(2))
+                cur_file = m.group(2).strip()
             cur_line = 0
-            for prefix in protected_paths:
-                if cur_file.startswith(prefix.rstrip("/") + "/") or cur_file == prefix.rstrip("/"):
-                    violations.append(Violation(
-                        rule="protected_path", path=cur_file, line=0,
-                        detail=f"candidate modifies protected path {prefix!r}",
-                    ))
+            continue
+        if raw.startswith(("rename from ", "rename to ", "copy to ")):
+            touch(raw.split(" ", 2)[2])
+            continue
+        if raw.startswith("--- "):
+            if raw.startswith("--- a/"):
+                touch(raw[6:])
+            continue
+        if raw.startswith("+++ "):
+            if raw.startswith("+++ b/"):
+                cur_file = raw[6:].strip()
+                touch(cur_file)
+            cur_line = 0
             continue
         if raw.startswith("@@ "):
             m = re.search(r"\+(\d+)", raw)
             cur_line = int(m.group(1)) - 1 if m else 0
             continue
-        if not raw.startswith("+") or raw.startswith("+++"):
+        if not raw.startswith("+"):
             continue
         cur_line += 1
         added = raw[1:]
@@ -95,11 +137,29 @@ def git_diff_text(repo_root: Path, base_rev: str, head_rev: str = "HEAD") -> str
     return proc.stdout
 
 
-def _episode_key(ep: dict) -> tuple[str, str, int]:
+def _episode_key(ep: dict) -> tuple[str, str, int, str]:
     bench = str(ep.get("benchmark") or "toy_assembly")
     task = str(ep.get("task") or ep.get("kit") or "default")
     seed = int(ep.get("seed", 0))
-    return (bench, task, seed)
+    renderer = str(ep.get("renderer") or "native")
+    return (bench, task, seed, renderer)
+
+
+def _index_episodes(episodes: list[dict], label: str, reasons: list[str]) -> dict:
+    out: dict = {}
+    dups = 0
+    for e in episodes:
+        key = _episode_key(e)
+        if key in out:
+            dups += 1
+            # Keep the worse record so a duplicate cannot replace a failure with a pass.
+            if _episode_pass(out[key]) and not (e.get("valid", True) and _episode_pass(e)):
+                out[key] = e
+            continue
+        out[key] = e
+    if dups:
+        reasons.append(f"{label} round has {dups} duplicate (benchmark, task, seed, renderer) episode(s)")
+    return out
 
 
 def _episode_pass(ep: dict) -> bool:
@@ -164,10 +224,9 @@ def compare_rounds(baseline_score_path: Path, candidate_score_path: Path,
     viols = list(violations or [])
     base_data = json.loads(baseline_score_path.read_text(encoding="utf-8"))
     cand_data = json.loads(candidate_score_path.read_text(encoding="utf-8"))
-    base_eps = {_episode_key(e): e for e in base_data.get("episodes", [])}
-    cand_eps = {_episode_key(e): e for e in cand_data.get("episodes", [])}
-
     reasons: list[str] = []
+    base_eps = _index_episodes(base_data.get("episodes", []), "baseline", reasons)
+    cand_eps = _index_episodes(cand_data.get("episodes", []), "candidate", reasons)
     if viols:
         reasons.append(f"diff verifier reported {len(viols)} violation(s)")
 
@@ -182,20 +241,26 @@ def compare_rounds(baseline_score_path: Path, candidate_score_path: Path,
     if infra_rate > cfg.max_infra_fail_rate:
         reasons.append(f"candidate infra failure rate {infra_rate:.2%} exceeds limit {cfg.max_infra_fail_rate:.2%}")
 
-    common_keys = sorted(k for k in base_eps if k in cand_eps and base_eps[k].get("valid") and cand_eps[k].get("valid"))
+    # Pair over every valid baseline episode. A candidate episode that is missing or invalid
+    # counts as a failure; otherwise a candidate could crash an episode to hide a loss.
+    common_keys = sorted(k for k in base_eps if base_eps[k].get("valid", True))
     if not common_keys:
-        reasons.append("no overlapping valid (benchmark, task, seed) episodes between baseline and candidate")
+        reasons.append("baseline round has no valid episodes to pair against")
+    missing = sum(1 for k in common_keys if k not in cand_eps)
+    if missing:
+        reasons.append(f"candidate round is missing {missing} baseline episode(s)")
 
     base_pass = cand_pass = gained = lost = 0
     groups: dict[str, dict] = {}
     for key in common_keys:
         b_ok = _episode_pass(base_eps[key])
-        c_ok = _episode_pass(cand_eps[key])
+        cand = cand_eps.get(key)
+        c_ok = bool(cand is not None and cand.get("valid", True) and _episode_pass(cand))
         base_pass += int(b_ok)
         cand_pass += int(c_ok)
         gained += int((not b_ok) and c_ok)
         lost += int(b_ok and (not c_ok))
-        gname = f"{key[0]}/{key[1]}"
+        gname = f"{key[0]}/{key[1]}" if key[3] == "native" else f"{key[0]}/{key[1]}@{key[3]}"
         grp = groups.setdefault(gname, {"paired": 0, "baseline": 0, "candidate": 0, "net": 0})
         grp["paired"] += 1
         grp["baseline"] += int(b_ok)

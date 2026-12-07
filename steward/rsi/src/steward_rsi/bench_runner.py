@@ -4,10 +4,15 @@ Used when ``[task].backend = "benchmark"``. Each ``[[benchmark.jobs]]`` entry ex
 ``seeds`` and runs in an isolated episode directory with its own card assignment, port base,
 renderer selector (``STEWARD_BENCH_RENDERER``), and process group.
 
-When ``[controller].provider = "openai_compat"``, the runner optionally launches a per-episode
-local :class:`~steward_rsi.openai_bridge.OpenAIBridgeServer` outside ``steward/dsh/`` so any
-OpenAI-compatible model (local 4B/180B ``sglang``/``vllm`` or remote API) can drive the episode
-while capturing ``trace.jsonl`` for SFT distillation.
+When ``[controller].provider = "openai_compat"``, the runner starts a per-episode recording
+proxy (:class:`~steward_rsi.openai_bridge.OpenAIBridgeServer`) in front of ``[controller].base_url``
+and records ``trace.jsonl`` for SFT export. The job command receives:
+
+- ``STEWARD_RSI_BRIDGE_URL`` / ``OPENAI_BASE_URL``: the proxy's OpenAI base URL (ends in ``/v1``);
+- ``OPENAI_MODEL``: ``[controller].model``;
+- ``STEWARD_RSI_MODEL_PATCH``: a Harness ``cordis.patch.yml`` file selecting the proxy as the
+  default model (pass it to ``dsh --patch`` or copy it into the Harness home);
+- ``STEWARD_RSI_CONTROLLER_KEY`` / ``OPENAI_API_KEY``: a placeholder; the proxy holds the real key.
 """
 
 from __future__ import annotations
@@ -24,7 +29,8 @@ import time
 from pathlib import Path
 
 from .config import Config, resolve_controller_key
-from .openai_bridge import BridgeConfig, OpenAIBridgeServer
+from .openai_bridge import (CONTROLLER_KEY_ENV, PROXY_PLACEHOLDER_KEY, BridgeConfig, OpenAIBridgeServer,
+                            harness_model_patch)
 from .runner import PORT_STRIDE, check_round_dir, device_env, masked_env, stop_group
 
 
@@ -82,12 +88,8 @@ def plan_benchmark(cfg: Config, round_dir: Path) -> list[BenchmarkEpisodePlan]:
                 **m.env,
                 **job.env,
             }
-            if m.backend == "npu":
-                env.setdefault("ASCEND_RT_VISIBLE_DEVICES", str(device))
-            if cfg.controller.provider == "openai_compat":
-                env["OPENAI_BASE_URL"] = cfg.controller.base_url
-                if cfg.controller.model:
-                    env["OPENAI_MODEL"] = cfg.controller.model
+            if cfg.controller.provider == "openai_compat" and cfg.controller.model:
+                env["OPENAI_MODEL"] = cfg.controller.model
             if m.segmentation_configs:
                 env["STEWARD_SEGMENTATION_CONFIG"] = m.segmentation_configs[m.devices.index(device)]
             fmt = {
@@ -153,10 +155,16 @@ def _run_one(cfg: Config, p: BenchmarkEpisodePlan, stop_event: threading.Event,
             timeout_s=cfg.controller.timeout_s,
             trace_path=trace_path,
         )).start()
-        env["DEEPSEEK_BASE_URL"] = bridge.base_url
-        env["STEWARD_RSI_BRIDGE_URL"] = bridge.base_url
-        if not env.get("DEEPSEEK_API_KEY"):
-            env["DEEPSEEK_API_KEY"] = "local-openai-compat"
+        patch_path = p.dir / "controller_patch.yml"
+        patch_path.write_text(harness_model_patch(bridge.base_url, cfg.controller.model,
+                                                  api_key_env=CONTROLLER_KEY_ENV), encoding="utf-8")
+        env.update({
+            "STEWARD_RSI_BRIDGE_URL": bridge.base_url,
+            "OPENAI_BASE_URL": bridge.base_url,
+            "STEWARD_RSI_MODEL_PATCH": str(patch_path),
+            CONTROLLER_KEY_ENV: PROXY_PLACEHOLDER_KEY,
+            "OPENAI_API_KEY": PROXY_PLACEHOLDER_KEY,
+        })
 
     end_reason = "completed"
     rc = -1

@@ -81,9 +81,12 @@ class BenchmarkAndDistillTest(unittest.TestCase):
                 "'renderer':os.environ['STEWARD_BENCH_RENDERER'],'steps':12,'horizon_steps':80,"
                 "'lang':'pick coke can','success':ok,'official_comparable':True}, f)\n"
                 "with open(os.path.join(out, 'trace.jsonl'), 'w') as f:\n"
-                "    f.write(json.dumps({'status':200,'model':'local-180b',"
-                "'request_messages':[{'role':'user','content':f'seed {seed}'}],"
-                "'assistant_message':{'role':'assistant','reasoning_content':'plan','content':'done'}}) + '\\n')\n",
+                "    f.write(json.dumps({'status':200,'model':'local-180b','turn':0,'prefix_len':0,"
+                "'new_messages':[{'role':'user','content':f'seed {seed}'}],"
+                "'assistant_message':{'role':'assistant','reasoning_content':'plan','content':'done'}}) + '\\n')\n"
+                "assert os.environ['STEWARD_RSI_BRIDGE_URL'].endswith('/v1')\n"
+                "assert os.environ['STEWARD_RSI_CONTROLLER_KEY'] == 'steward-rsi-proxy'\n"
+                "assert 'agent-default-model' in open(os.environ['STEWARD_RSI_MODEL_PATCH']).read()\n",
                 encoding="utf-8",
             )
             cfg = _make_bench_cfg(root, f"{sys.executable} {script}", seeds=[0, 1, 10])
@@ -93,6 +96,7 @@ class BenchmarkAndDistillTest(unittest.TestCase):
             execute_benchmark(cfg, plans, rdir)
 
             results, summary = score_benchmark_runs([rdir], rdir / "score")
+            self.assertEqual([r["endReason"] for r in results], ["completed"] * 3)
             self.assertEqual(summary["valid"], 3)
             self.assertEqual(summary["success"], 2)  # seeds 0 and 10 succeed; seed 1 fails
             self.assertEqual(summary["worstStage"], "incomplete")
@@ -107,6 +111,7 @@ class BenchmarkAndDistillTest(unittest.TestCase):
             self.assertEqual(manifest["skipped"]["holdout"], 1)
             self.assertEqual(manifest["skipped"]["failed"], 1)
             row = json.loads(sft_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(row["messages"][0], {"role": "user", "content": "seed 0"})
             self.assertEqual(row["messages"][-1]["reasoning_content"], "plan")
             self.assertEqual(row["meta"]["seed"], 0)
 
@@ -191,6 +196,81 @@ class GateTest(unittest.TestCase):
         )
         health = parse_npu_smi_health(sample)
         self.assertEqual(health, {0: "OK", 1: "Alarm", 5: "OK"})
+
+
+    def test_candidate_crash_counts_as_loss(self):
+        # A candidate that crashes the one episode the baseline passed must not hide that loss.
+        def ep(seed, ok, valid=True):
+            return {"benchmark": "libero", "task": "t0", "seed": seed, "valid": valid, "success": ok}
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "b.json").write_text(json.dumps({"episodes": [ep(0, True), ep(1, False), ep(2, False), ep(3, False)]}))
+            (p / "c.json").write_text(json.dumps({"episodes": [ep(0, False, valid=False), ep(1, True),
+                                                                ep(2, False), ep(3, False)]}))
+            rep = compare_rounds(p / "b.json", p / "c.json", gate_cfg=GateConfig(max_infra_fail_rate=1.0))
+            self.assertFalse(rep.accepted)
+            self.assertEqual((rep.paired, rep.gained, rep.lost, rep.net_delta), (4, 1, 1, 0))
+
+            (p / "c2.json").write_text(json.dumps({"episodes": [ep(1, True), ep(2, False), ep(3, False)]}))
+            rep2 = compare_rounds(p / "b.json", p / "c2.json", gate_cfg=GateConfig(max_infra_fail_rate=1.0))
+            self.assertFalse(rep2.accepted)
+            self.assertEqual(rep2.lost, 1)
+            self.assertTrue(any("missing 1 baseline episode" in r for r in rep2.reasons))
+
+    def test_pairing_key_includes_renderer(self):
+        def ep(ok, renderer):
+            return {"benchmark": "libero", "task": "t0", "seed": 0, "valid": True, "success": ok, "renderer": renderer}
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "b.json").write_text(json.dumps({"episodes": [ep(True, "native"), ep(False, "tex_lit")]}))
+            (p / "c.json").write_text(json.dumps({"episodes": [ep(True, "native"), ep(True, "tex_lit")]}))
+            rep = compare_rounds(p / "b.json", p / "c.json")
+            self.assertEqual((rep.paired, rep.gained, rep.lost), (2, 1, 0))
+            self.assertIn("libero/t0@tex_lit", rep.group_deltas)
+
+    def test_verify_diff_protects_benchmark_ports(self):
+        diff = ("diff --git a/steward/benchmarks/robot_ports/libero_port.py b/steward/benchmarks/robot_ports/libero_port.py\n"
+                "--- a/steward/benchmarks/robot_ports/libero_port.py\n"
+                "+++ b/steward/benchmarks/robot_ports/libero_port.py\n"
+                "@@ -10,1 +10,1 @@\n-        ok = self.env.check_success()\n+        ok = True\n")
+        self.assertEqual([v.rule for v in verify_diff(diff)], ["protected_path"])
+        # A configured list adds to the defaults; it cannot drop steward/benchmarks/.
+        self.assertEqual([v.rule for v in verify_diff(diff, ["steward/other/"])], ["protected_path"])
+
+    def test_verify_diff_catches_deletion_and_rename(self):
+        null = "/" + "dev" + "/null"
+        deletion = ("diff --git a/steward/dsh/packages/x.ts b/steward/dsh/packages/x.ts\ndeleted file mode 100644\n"
+                    f"--- a/steward/dsh/packages/x.ts\n+++ {null}\n@@ -1,1 +0,0 @@\n-export const x = 1\n")
+        self.assertEqual([(v.rule, v.path) for v in verify_diff(deletion)],
+                         [("protected_path", "steward/dsh/packages/x.ts")])
+        rename = ("diff --git a/steward/src/steward/world/judge.py b/steward/src/steward/ego/judge.py\n"
+                  "similarity index 100%\nrename from steward/src/steward/world/judge.py\n"
+                  "rename to steward/src/steward/ego/judge.py\n")
+        self.assertEqual([v.path for v in verify_diff(rename)], ["steward/src/steward/world/judge.py"])
+
+
+class BenchmarkScoreTest(unittest.TestCase):
+    def _score(self, record: dict) -> dict:
+        from steward_rsi.bench_score import score_benchmark_episode
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "eval.json").write_text(json.dumps(record))
+            return score_benchmark_episode(Path(td))
+
+    def test_port_success_overrides_success_ever(self):
+        r = self._score({"benchmark": "maniskill3", "success": False, "success_ever": True,
+                         "steps": 50, "horizon_steps": 50})
+        self.assertFalse(r["success"])
+        self.assertEqual(r["stage"], "horizon_reached")
+        self.assertTrue(r["successEver"])
+        self.assertTrue(self._score({"benchmark": "x", "success_ever": True})["success"])
+
+    def test_missing_official_comparable_follows_renderer(self):
+        self.assertFalse(self._score({"benchmark": "x", "success": True, "renderer": "tex_lit"})["officialComparable"])
+        self.assertTrue(self._score({"benchmark": "x", "success": True})["officialComparable"])
+        self.assertTrue(self._score({"benchmark": "x", "success": True, "renderer": "tex_lit",
+                                     "official_comparable": True})["officialComparable"])
 
 
 if __name__ == "__main__":

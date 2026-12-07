@@ -31,6 +31,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import libero_port as lb  # noqa: E402
+import renderer_factory as rf  # noqa: E402
 
 BODY = os.environ.get("STEWARD_BODY", "vlabench-franka")
 CAMERA_MODELS = {"forward": "forward", "left": "left", "right": "right", "wrist": "franka/Franka_wrist_cam"}
@@ -76,10 +77,8 @@ class VLABenchPort(lb.LiberoPort):
         self.success_now, self.success_step = False, None
         self.ik_fail = 0
         self.n_frames, self.next_frame = 0, 0.0
-        self.renderer = None
-        self.native = lb.renderer_choice() == "native"
-        if not self.native:
-            self.renderer = lb.TorchRenderCameras(self)
+        self.native = rf.is_native()
+        self.renderer = rf.load_mujoco_renderer(self, hide_groups=(), hide_sites=False)
         if frame_dt > 0:
             os.makedirs(os.path.join(out, "frames"), exist_ok=True)
             self._frame()

@@ -10,21 +10,27 @@
 | SimplerEnv | Google 机器人（固定底座，7 自由度机械臂） | SAPIEN 2（ManiSkill2 real2sim） | [`simplerenv/`](simplerenv/) |
 | CALVIN（env D） | Franka Panda（装在桌上） | PyBullet | [`robot_ports/`](robot_ports/) |
 | LIBERO | MountedPanda | MuJoCo（robosuite） | [`robot_ports/`](robot_ports/) |
+| LIBERO-Plus | MountedPanda | MuJoCo（robosuite） | [`robot_ports/`](robot_ports/) |
+| LIBERO-PRO | MountedPanda | MuJoCo（robosuite） | [`robot_ports/`](robot_ports/) |
 | VLABench | Franka | MuJoCo（dm_control） | [`robot_ports/`](robot_ports/) |
-| ManiSkill2 | Franka Panda | SAPIEN 2 | [`robot_ports/`](robot_ports/) |
+| ManiSkill2 0.5 | Franka Panda | SAPIEN 2 | [`robot_ports/`](robot_ports/) |
+| ManiSkill3 | Franka Panda | SAPIEN 3 | [`robot_ports/`](robot_ports/) |
 | MetaWorld v3 | Sawyer（mocap 驱动的手） | MuJoCo | [`robot_ports/`](robot_ports/) |
+| RoboTwin 2.0 | ALOHA AgileX（双臂 Piper） | SAPIEN 3 | [`robot_ports/`](robot_ports/) |
+| ALOHA（gym-aloha） | ViperX 300s（双臂，仅 port） | MuJoCo（dm_control） | [`robot_ports/`](robot_ports/) |
+| MolmoSpaces | Franka FR3（仅 port） | MuJoCo | [`robot_ports/`](robot_ports/) |
 
 每个适配层启动 benchmark 自己的环境，在它上面提供 Steward 的 robot port HTTP 接口（`/identity`、`/sensors`、`/command` 等），并上报 benchmark 自己的成功判定。外部团队让 Steward 连上这个 port 运行，自行判断结果。
 
 ## 改了什么，没改什么
 
 - Steward 的技能、感知、规划规则和提示词都不改；Steward 里已有的场景相关规则保持原样。有一个提交让 `steward ego --body` 能加载由 benchmark 机器人自己的模型文件生成的身体（`steward/src/steward/ego`、`embodiments.py`）。本目录新增适配层（robot port）、它们的安装和运行脚本、一个可选的渲染器和数据文件。
-- benchmark 的设定取官方值：RoboCasa 用它自己的 `create_env` 和评测划分，SimplerEnv 用官方任务配置。适配层不调场景、种子、控制频率和成功判定。
-- 两个 benchmark 机器人按 Steward 原有的方式加为身体：由 benchmark 自己的模型文件生成档案，登记在已有身体旁边，用 `steward ego --body` 选择。没有手填的身体参数。每个适配层的 README 写明它的 port 呈现哪个身体 id。
+- 全部 13 个适配层均采用官方设定：官方场景、任务配置、初始状态与评测划分、相机分辨率、控制器、步数上限与成功判定。适配层不调场景、种子、控制频率和成功判定。
+- 具备 Steward 身体档案的 benchmark 机器人（13 个中的 11 个；ALOHA VX300s 目前仅提供 port，因为 Steward 生成身体加载器当前只支持单臂 `grid` 与双臂 AgileX `piper` 身体；MolmoSpaces FR3 当前同样暂仅提供 port）均按 Steward 原有的方式加为身体：由 benchmark 自己的模型文件生成档案，登记在已有身体旁边，用 `steward ego --body` 选择。没有手填的身体参数。每个适配层的 README 写明它的 port 呈现哪个身体 id。
 
 ## 后端支持
 
-两个仿真器的物理都在 CPU 上算。每个适配层有两种渲染器可选：
+以下 RoboCasa 与 SimplerEnv 独立适配层的物理均在 CPU 上计算，且各有原生渲染器与 `npu_tex` 两种渲染器可选（[`robot_ports/`](robot_ports/) 下的 11 个 port 同样支持 CPU 物理与原生渲染，详情及可选 `torch_render` NPU 侧车见 [`robot_ports/setup.md`](robot_ports/setup.md) 与 [`robot_ports/MEASURED.md`](robot_ports/MEASURED.md)）：
 
 - native：benchmark 自己的渲染器（RoboCasa 是 MuJoCo，SimplerEnv 是 SAPIEN 2），在 GPU 上运行，或用软件 OpenGL/Vulkan 在 CPU 上运行。这是默认设置，也是可与官方数字比较的设置。
 - `npu_tex`：本仓库已有的 NPU 渲染器（`steward/npu`，`steward_npu.renderer_tex`），用 `STEWARD_BENCH_RENDERER=npu_tex` 选择。RoboCasa 原样使用它；SimplerEnv 需要的实时 SAPIEN 2 场景源由本目录补上（`simplerenv/npu_renderer/`），底层是同一个渲染器。它的图像与原生渲染器不同，所以用它得到的结果不与官方原生渲染器的数字比较，单独报告。
@@ -43,7 +49,7 @@ CPU 上的软件渲染与 GPU 路径是同一份渲染器代码，但图像会�
 
 ## 现有 Steward 通过适配层的成绩
 
-Steward 的技能、感知和提示词保持原样，通过这两个适配层在 benchmark 的官方回合上运行。成功与否用 benchmark 自己的判定，由适配层原样上报。大脑是 `deepseek-flash`，低推理强度；没有任何一局被模型调用次数或墙钟上限截停。
+Steward 的技能、感知和提示词保持原样，下表为通过 RoboCasa 与 SimplerEnv 适配层在官方回合上运行的结果（`robot_ports/` 下 11 个 port 的连通与实测记录见 [`robot_ports/MEASURED.md`](robot_ports/MEASURED.md)）。成功与否用 benchmark 自己的判定，由适配层原样上报。大脑是 `deepseek-flash`，低推理强度；没有任何一局被模型调用次数或墙钟上限截停。
 
 Steward 的运行时在模型思考和观察期间不暂停仿真：在 SimplerEnv 上，它发出第一条手臂命令之前，中位数已经原地站了 96 个控制步，超过官方一局的 80 步。因此适配层提供两种计步方式（`SX_STEP_COUNT`、`RC_STEP_COUNT`）：`all` 是官方计法；`motion` 只计机器人被命令运动的步。`motion` 下的结果标记为 `official_comparable: false`，不与已发表的数字比较。
 

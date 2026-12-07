@@ -11,15 +11,24 @@ the position and axis-angle step from the achieved TCP pose in the TCP frame, di
 (``pos_upper`` 0.1 m, ``rot_bound`` 0.1 rad) and clipped to [-1, 1], and the gripper's normalized target (+1 open,
 -1 closed; 0 holds the reset opening before any command).
 
-Cameras (``MS_CAMERAS``, default ``base_camera``): the env's own sensor cameras at ``MS_IMG`` square (default 512; 0 keeps
+Cameras (``MS_CAMERAS``, default ``base_camera``): the env's own sensor cameras at ``MS_IMG`` square (default 128; 0 keeps
 the task size, 128),
 RGB plus depth (``obs["image"][cam]``), poses from ``obs["camera_param"]`` (``extrinsic_cv``).
+
+Rendering (``STEWARD_BENCH_RENDERER``, default ``native``):
+  native          ManiSkill2's own SAPIEN 2 renderer (Vulkan GPU or Mesa lavapipe on CPU/NPU hosts)
+  npu_tex         Ascend NPU T2 textured clay via ``simplerenv/npu_renderer`` (``benchmark="maniskill2"``)
+  tex_lit         Ascend NPU T3 lit PBR deferred shader (aliases: ``t3``, ``torch_render``)
+  module:factory  custom renderer plugin ``factory(env, cameras)`` returning ``.render(cam) -> (rgb, depth[, seg])``
 
 Usage: python maniskill2_port.py --env StackCube-v0 --seed 0 --port 21301 --out RUN
 """
 from __future__ import annotations
 
 import argparse
+import atexit
+import importlib
+import inspect
 import json
 import os
 import sys
@@ -38,6 +47,98 @@ TASK_TEXT = {
     "StackCube-v0": "pick up the red cube and place it on the green cube",
     "LiftCube-v0": "lift the red cube at least 0.2 m",  # LiftCube-v0: the cube 0.2 m up (goal_height) or more
 }
+
+
+def _parse_renderer_spec(raw: str | None = None) -> tuple[str, str]:
+    """Return ``(canonical_mode, raw_spec)``. Lazily uses ``renderer_factory`` if present."""
+    spec = (raw if raw is not None else os.environ.get("STEWARD_BENCH_RENDERER", "native")).strip() or "native"
+    try:
+        from renderer_factory import parse_renderer  # type: ignore[import-not-found]
+        parsed = parse_renderer(spec)
+        if isinstance(parsed, tuple) and len(parsed) == 2:
+            kind, canon = parsed
+            return ("tex_lit" if kind == "torch_render" else kind), canon
+    except Exception:
+        pass
+    low = spec.lower()
+    if low == "native":
+        return "native", "native"
+    if low in ("npu_tex", "t2", "npu"):
+        return "npu_tex", spec
+    if low in ("tex_lit", "t3", "lit", "torch_render"):
+        return "tex_lit", spec
+    if ":" in spec:
+        return "plugin", spec
+    raise SystemExit(
+        f"STEWARD_BENCH_RENDERER={spec!r}: expected native, npu_tex, tex_lit, torch_render, or module:factory"
+    )
+
+
+def _load_plugin(spec: str, env, cameras: dict):
+    mod_name, fn_name = spec.split(":", 1)
+    fn = getattr(importlib.import_module(mod_name), fn_name)
+    sig = inspect.signature(fn)
+    params = [p for p in sig.parameters.values()
+              if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    return fn(env, cameras) if len(params) >= 2 else fn(env)
+
+
+class _Ms2StandInCamera:
+    """Replaces a SAPIEN 2 camera handle so ``env.step()`` skips slow software rasterization."""
+
+    def __init__(self, official, ext_renderer, *, serve: bool):
+        self._official = official
+        self._ext = ext_renderer
+        self._serve = serve
+        self.uid = official.uid
+        self.camera = official.camera
+        self.texture_names = official.texture_names
+
+    def take_picture(self):
+        pass
+
+    def get_images(self, take_picture=False):
+        h, w = int(self.camera.height), int(self.camera.width)
+        if not self._serve:
+            images = {}
+            if "Color" in self.texture_names:
+                images["Color"] = np.zeros((h, w, 4), np.float32)
+            if "Position" in self.texture_names:
+                images["Position"] = np.zeros((h, w, 4), np.float32)
+            if "Segmentation" in self.texture_names:
+                images["Segmentation"] = np.zeros((h, w, 4), np.uint32)
+            return images
+        out = self._ext.render(self.uid) if hasattr(self._ext, "render") else self._ext(self.uid)
+        rgb = np.asarray(out[0], dtype=np.uint8)
+        depth = np.asarray(out[1], dtype=np.float32)
+        actor = np.asarray(out[2], dtype=np.uint32) if len(out) >= 3 else np.zeros((h, w), np.uint32)
+        hit = depth > 0
+        images = {}
+        if "Color" in self.texture_names:
+            color = np.ones((h, w, 4), np.float32)
+            color[..., :3] = rgb.astype(np.float32) / 255.0
+            images["Color"] = color
+        if "Position" in self.texture_names:
+            K = np.asarray(self.camera.get_intrinsic_matrix(), np.float32)
+            fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+            u, v = np.meshgrid(np.arange(w, dtype=np.float32) + 0.5, np.arange(h, dtype=np.float32) + 0.5)
+            pos = np.zeros((h, w, 4), np.float32)
+            pos[..., 0] = (u - cx) / fx * depth
+            pos[..., 1] = -(v - cy) / fy * depth
+            pos[..., 2] = -depth
+            pos[..., 3] = np.where(hit, 0.0, 1.0)
+            images["Position"] = pos
+        if "Segmentation" in self.texture_names:
+            seg = np.zeros((h, w, 4), np.uint32)
+            seg[..., 0] = seg[..., 1] = actor
+            images["Segmentation"] = seg
+        return images
+
+    def get_params(self):
+        return self._official.get_params()
+
+    def __getattr__(self, name):
+        return getattr(self._official, name)
 
 
 class ManiSkill2Port(lb.LiberoPort):
@@ -80,10 +181,46 @@ class ManiSkill2Port(lb.LiberoPort):
         self.last_info = {}
         self.n_frames, self.next_frame = 0, 0.0
         self.renderer = None
+        self.renderer_mode, self.renderer_spec = _parse_renderer_spec()
+        self.renderer_label = (
+            "native_sapien_lavapipe" if self.renderer_mode == "native"
+            else (self.renderer_spec if self.renderer_mode == "plugin" else self.renderer_mode)
+        )
+        self._ext_renderer = None
+        if self.renderer_mode in ("npu_tex", "tex_lit"):
+            sx_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "simplerenv")
+            if sx_dir not in sys.path:
+                sys.path.insert(0, sx_dir)
+            from npu_renderer import Renderer as Sapien2Renderer
+
+            cam_handles = {c: self.u._cameras[c] for c in CAMERAS}
+            self._ext_renderer = Sapien2Renderer(
+                self.u, mode=self.renderer_mode, benchmark="maniskill2", cameras=cam_handles,
+            )
+            self.u._cameras = {
+                uid: _Ms2StandInCamera(cam, self._ext_renderer, serve=(uid in cam_handles))
+                for uid, cam in self.u._cameras.items()
+            }
+            atexit.register(self._close_renderer)
+        elif self.renderer_mode == "plugin":
+            self._ext_renderer = _load_plugin(self.renderer_spec, self.env, dict(self.cameras))
+            self.u._cameras = {
+                uid: _Ms2StandInCamera(cam, self._ext_renderer, serve=(uid in self.cameras))
+                for uid, cam in self.u._cameras.items()
+            }
+            atexit.register(self._close_renderer)
         if frame_dt > 0:
             os.makedirs(os.path.join(out, "frames"), exist_ok=True)
             self._frame()
         self._dump()
+
+    def _close_renderer(self) -> None:
+        if self._ext_renderer is not None and hasattr(self._ext_renderer, "close"):
+            try:
+                self._ext_renderer.close()
+            except Exception:
+                pass
+            self._ext_renderer = None
 
     # ---- state ---------------------------------------------------------------------------------------------------
     @staticmethod
@@ -129,6 +266,13 @@ class ManiSkill2Port(lb.LiberoPort):
     def image(self, cam: str):
         if cam not in self.cameras:
             raise KeyError(f"no camera {cam!r}; port cameras: {list(self.cameras)}")
+        if self._ext_renderer is not None:
+            out = self._ext_renderer.render(cam) if hasattr(self._ext_renderer, "render") else self._ext_renderer(cam)
+            rgb = np.ascontiguousarray(out[0][..., :3], dtype=np.uint8)
+            depth = np.asarray(out[1], dtype=np.float64)
+            if depth.ndim == 3:
+                depth = depth[..., 0]
+            return rgb, depth
         img = self.obs["image"][cam]
         rgb = np.asarray(img["rgb"])
         depth = np.asarray(img["depth"], dtype=np.float64)
@@ -201,7 +345,8 @@ class ManiSkill2Port(lb.LiberoPort):
                "steps": self.steps, "sim_t": round(self.t, 3), "success_now": self.success_now,
                "success": self.success_step is not None, "success_step": self.success_step, "info": self.last_info,
                "n_frames": self.n_frames, "telemetry_frames": self.telemetry_frames, "body": BODY,
-               "renderer": "native_sapien_lavapipe", "cameras": list(self.cameras)}
+               "renderer": self.renderer_label, "official_comparable": self.renderer_mode == "native",
+               "cameras": list(self.cameras)}
         tmp = os.path.join(self.out, "eval.json.tmp")
         with open(tmp, "w") as f:
             json.dump(rec, f, indent=1)

@@ -17,11 +17,20 @@ Camera (``CV_CAMERAS``, default ``static``): CALVIN's static camera (pose, fov 1
 ``CV_IMG`` (default 200, the config's static camera size), RGB plus metric depth
 (``Camera.z_buffer_to_real_distance``), PyBullet TinyRenderer (``use_egl`` off: no GL on the CPU hosts).
 
+Rendering (``STEWARD_BENCH_RENDERER``, default ``native``):
+  native          PyBullet TinyRenderer (CPU)
+  npu_tex         Ascend NPU T2 textured clay via ``calvin_renderer.py`` (arbitrary H, W including 200x200 & 400x400)
+  tex_lit         Ascend NPU T3 lit + shadow map via ``calvin_renderer.py`` (aliases: ``t3``, ``torch_render``)
+  module:factory  custom renderer plugin ``factory(env, cameras)`` returning ``.render(cam) -> (rgb, depth)``
+
 Usage: python calvin_port.py --jobs jobs.json --job rotate_red_block_right__r00 --port 21201 --out RUN
 """
 from __future__ import annotations
 
 import argparse
+import atexit
+import importlib
+import inspect
 import json
 import math
 import os
@@ -38,6 +47,40 @@ CAMERAS = tuple(c for c in os.environ.get("CV_CAMERAS", "static").split(",") if 
 IMG = int(os.environ.get("CV_IMG", "200"))
 EP_LEN = 360
 MAX_REL_POS, MAX_REL_ORN = 0.02, 0.05
+
+
+def _parse_renderer_spec(raw: str | None = None) -> tuple[str, str]:
+    """Return ``(canonical_mode, raw_spec)``. Lazily uses ``renderer_factory`` if present."""
+    spec = (raw if raw is not None else os.environ.get("STEWARD_BENCH_RENDERER", "native")).strip() or "native"
+    try:
+        from renderer_factory import parse_renderer  # type: ignore[import-not-found]
+        parsed = parse_renderer(spec)
+        if isinstance(parsed, tuple) and len(parsed) == 2:
+            kind, canon = parsed
+            return ("tex_lit" if kind == "torch_render" else kind), canon
+    except Exception:
+        pass
+    low = spec.lower()
+    if low == "native":
+        return "native", "native"
+    if low in ("npu_tex", "t2", "npu"):
+        return "npu_tex", spec
+    if low in ("tex_lit", "t3", "lit", "torch_render"):
+        return "tex_lit", spec
+    if ":" in spec:
+        return "plugin", spec
+    raise SystemExit(
+        f"STEWARD_BENCH_RENDERER={spec!r}: expected native, npu_tex, tex_lit, torch_render, or module:factory"
+    )
+
+
+def _load_plugin(spec: str, env, cameras: dict):
+    mod_name, fn_name = spec.split(":", 1)
+    fn = getattr(importlib.import_module(mod_name), fn_name)
+    sig = inspect.signature(fn)
+    params = [p for p in sig.parameters.values()
+              if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    return fn(env, cameras) if len(params) >= 2 else fn(env)
 
 
 class CalvinPort(lb.LiberoPort):
@@ -86,10 +129,34 @@ class CalvinPort(lb.LiberoPort):
         self.success_now, self.success_step = False, None
         self.n_frames, self.next_frame = 0, 0.0
         self.renderer = None
+        self.renderer_mode, self.renderer_spec = _parse_renderer_spec()
+        self.renderer_label = (
+            "native_tinyrenderer" if self.renderer_mode == "native"
+            else (self.renderer_spec if self.renderer_mode == "plugin" else self.renderer_mode)
+        )
+        self._ext_renderer = None
+        if self.renderer_mode in ("npu_tex", "tex_lit"):
+            from calvin_renderer import CalvinRenderer
+
+            self._ext_renderer = CalvinRenderer(
+                self.env, self.p, self.cid, self.cams, mode=self.renderer_mode,
+            )
+            atexit.register(self._close_renderer)
+        elif self.renderer_mode == "plugin":
+            self._ext_renderer = _load_plugin(self.renderer_spec, self.env, dict(self.cameras))
+            atexit.register(self._close_renderer)
         if frame_dt > 0:
             os.makedirs(os.path.join(out, "frames"), exist_ok=True)
             self._frame()
         self._dump()
+
+    def _close_renderer(self) -> None:
+        if self._ext_renderer is not None and hasattr(self._ext_renderer, "close"):
+            try:
+                self._ext_renderer.close()
+            except Exception:
+                pass
+            self._ext_renderer = None
 
     # ---- state ---------------------------------------------------------------------------------------------------
     def _root(self):
@@ -141,6 +208,13 @@ class CalvinPort(lb.LiberoPort):
     def image(self, cam: str):
         if cam not in self.cameras:
             raise KeyError(f"no camera {cam!r}; port cameras: {list(self.cameras)}")
+        if self._ext_renderer is not None:
+            out = self._ext_renderer.render(cam) if hasattr(self._ext_renderer, "render") else self._ext_renderer(cam)
+            rgb = np.ascontiguousarray(out[0][..., :3], dtype=np.uint8)
+            depth = np.asarray(out[1], dtype=np.float64)
+            if depth.ndim == 3:
+                depth = depth[..., 0]
+            return rgb, depth
         rgb, depth = self.cams[cam].render()
         return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(depth, dtype=np.float64)
 
@@ -222,7 +296,8 @@ class CalvinPort(lb.LiberoPort):
         rec = {"job": self.job, "task": self.task_key, "lang": self.instruction, "horizon_steps": self.max_steps,
                "steps": self.steps, "sim_t": round(self.t, 3), "success_now": self.success_now,
                "success": self.success_step is not None, "success_step": self.success_step, "n_frames": self.n_frames,
-               "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": "native_tinyrenderer",
+               "telemetry_frames": self.telemetry_frames, "body": BODY, "renderer": self.renderer_label,
+               "official_comparable": self.renderer_mode == "native",
                "cameras": list(self.cameras), "image": IMG}
         tmp = os.path.join(self.out, "eval.json.tmp")
         with open(tmp, "w") as f:

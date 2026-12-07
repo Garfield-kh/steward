@@ -32,6 +32,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import libero_port as lb  # noqa: E402  (HTTP serve loop, sidecar client, camera helpers)
+import renderer_factory as rf  # noqa: E402
 
 BODY = os.environ.get("STEWARD_BODY", "metaworld-sawyer")
 CAMERAS = tuple(c for c in os.environ.get("MW_CAMERAS", "corner,gripperPOV").split(",") if c)
@@ -86,11 +87,12 @@ class MetaWorldPort(lb.LiberoPort):
         self.last_info = {}
         self.rot_ignored = 0.0
         self.n_frames, self.next_frame = 0, 0.0
-        self.native = lb.renderer_choice() == "native"
+        self.native = rf.is_native()
         if self.native:
             self._gl = {}
+            self.renderer = None
         else:
-            self.renderer = lb.TorchRenderCameras(self)
+            self.renderer = rf.load_mujoco_renderer(self, hide_groups=(), hide_sites=True)
         np.save(os.path.join(out, "state0.npy"), np.concatenate([self.d.qpos, self.d.qvel]))
         if frame_dt > 0:
             os.makedirs(os.path.join(out, "frames"), exist_ok=True)
@@ -104,11 +106,31 @@ class MetaWorldPort(lb.LiberoPort):
 
         class _Model:
             def get_xml(self):
-                import mujoco
                 import tempfile
+                import xml.etree.ElementTree as ET
+                from pathlib import Path
+                import mujoco
+
                 with tempfile.NamedTemporaryFile("r", suffix=".xml") as f:
                     mujoco.mj_saveLastXML(f.name, port.m)
-                    return open(f.name).read()
+                    with open(f.name) as xf:
+                        root = ET.fromstring(xf.read())
+                base_dir = Path(port.env.model_name).resolve().parent
+                comp = root.find("compiler")
+                dirs = {}
+                for key in ("assetdir", "meshdir", "texturedir"):
+                    value = comp.get(key) if comp is not None else None
+                    dirs[key] = (base_dir / value) if value else None
+                    if comp is not None and value:
+                        del comp.attrib[key]
+                for el in root.iter():
+                    rel = el.get("file")
+                    if rel is None or os.path.isabs(rel):
+                        continue
+                    folder = (dirs["meshdir"] if el.tag in ("mesh", "skin", "hfield")
+                              else dirs["texturedir"] if el.tag == "texture" else None)
+                    el.set("file", os.path.realpath((folder or dirs["assetdir"] or base_dir) / rel))
+                return ET.tostring(root, encoding="unicode")
 
         class _Sim:
             model = _Model()

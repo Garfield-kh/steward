@@ -15,8 +15,8 @@ Robot routes (same as the RoboCasa / SimplerEnv ports):
   /clock/wait  whole official env.step calls (20 Hz); HTTP 409 after max_steps or the first success
 
 Rendering (``STEWARD_BENCH_RENDERER``): native (the env's own MuJoCo renderer; ``MUJOCO_GL=egl`` on GPU hosts,
-``osmesa`` on CPU/NPU hosts) | torch_render (``torch_render.mujoco.Renderer``, NPU, in ``render_sidecar.py`` because
-the renderer needs MuJoCo 3 and LIBERO pins 2.3.7; not official-comparable).
+``osmesa`` on CPU/NPU hosts) | npu_tex (T2) | tex_lit (T3 PyTorch lit) | torch_render | module.path:factory_fn
+(non-native modes are not official-comparable).
 
 Usage: python libero_port.py --suite libero_spatial --task-id 0 --init 0 --port 20991 --out RUN
 """
@@ -27,11 +27,17 @@ import io
 import json
 import math
 import os
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import renderer_factory as rf  # noqa: E402
 
 BODY = os.environ.get("STEWARD_BODY", "libero-mounted-panda")
 CAMERAS = ("agentview", "robot0_eye_in_hand")
@@ -62,49 +68,14 @@ def _rotvec(R):
 
 
 def renderer_choice() -> str:
-    return os.environ.get("STEWARD_BENCH_RENDERER", "native") or "native"
+    return rf.renderer_choice()
 
 
-class TorchRenderCameras:
-    """``torch_render.mujoco.Renderer`` in ``render_sidecar.py`` under ``$LB_SIDE_PY`` (its own MuJoCo), fed the
-    episode's compiled XML once and the kinematic state (qpos, mocap poses) per frame."""
+class TorchRenderCameras(rf.SidecarCameras):
+    """Backward-compatible alias for sidecar rendering via ``render_sidecar.py``."""
 
-    def __init__(self, port):
-        import subprocess
-        import sys
-
-        side = os.path.join(os.path.dirname(os.path.abspath(__file__)), "render_sidecar.py")
-        env = dict(os.environ)
-        if os.environ.get("LB_SIDE_PYTHONPATH"):
-            env["PYTHONPATH"] = os.environ["LB_SIDE_PYTHONPATH"]
-        self.proc = subprocess.Popen([os.environ.get("LB_SIDE_PY", sys.executable), "-u", side],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
-        self.port = port
-        info = self._call({"op": "init", "xml": port.sim.model.get_xml()})
-        if info["nq"] != port.m.nq or info["nmocap"] != port.m.nmocap:
-            raise SystemExit(f"render sidecar model differs: {info} vs nq={port.m.nq} nmocap={port.m.nmocap}")
-        print("render sidecar:", json.dumps(info), flush=True)
-
-    def _call(self, msg):
-        import pickle
-        import struct
-
-        raw = pickle.dumps(msg, protocol=4)
-        self.proc.stdin.write(struct.pack("<Q", len(raw)) + raw)
-        self.proc.stdin.flush()
-        head = self.proc.stdout.read(8)
-        if len(head) < 8:
-            raise RuntimeError(f"render sidecar exited (rc={self.proc.poll()})")
-        return pickle.loads(self.proc.stdout.read(struct.unpack("<Q", head)[0]))
-
-    def render(self, cam, width, height):
-        d = self.port.d
-        rep = self._call({"op": "render", "qpos": np.array(d.qpos), "mocap_pos": np.array(d.mocap_pos),
-                          "mocap_quat": np.array(d.mocap_quat), "cam": cam, "width": int(width), "height": int(height)})
-        def arr(v):
-            return np.frombuffer(v[0], dtype=np.dtype(v[1])).reshape(v[2]) if isinstance(v, tuple) else v
-
-        return arr(rep["rgb"]), arr(rep["depth"])
+    def __init__(self, port, mode: str = "torch_render", hide_groups=(0,), hide_sites: bool = False):
+        super().__init__(port, mode=mode, hide_groups=hide_groups, hide_sites=hide_sites)
 
 
 class LiberoPort:
@@ -120,7 +91,7 @@ class LiberoPort:
         task = bm.get_task(task_id)
         self.suite, self.task_id, self.init = suite, task_id, init
         self.task_name, self.instruction = task.name, task.language
-        native = renderer_choice() == "native"
+        native = rf.is_native()
         kw = {"bddl_file_name": os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file),
               "camera_heights": IMG, "camera_widths": IMG}
         if native:
@@ -140,7 +111,7 @@ class LiberoPort:
         m = self.m
         self.episode = f"libero-{suite}-t{task_id}-i{init}"
         self.cameras = {c: (IMG, IMG) for c in CAMERAS}
-        self.renderer = None if native else TorchRenderCameras(self)
+        self.renderer = rf.load_mujoco_renderer(self, hide_groups=(0,), hide_sites=False)
         robot = self.env.env.robots[0]
         self.arm_ctrl = robot.controller
         self.arm_scale = np.asarray(self.arm_ctrl.input_max, float) / np.asarray(self.arm_ctrl.output_max, float)

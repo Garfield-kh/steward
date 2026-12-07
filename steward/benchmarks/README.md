@@ -127,6 +127,12 @@ Depth is valid on 100 % of pixels for every camera on both renderers, and the pe
 between the two to within 1-5 mm. The RoboCasa panels are one realized episode, recorded once and rebuilt for
 the second renderer with the port's `--replay`.
 
+All 13 benchmarks on one NPU host, first official camera of the first frame of the connection check (`run_smoke.sh`),
+with the native renderer and the two NPU rendering acceleration operators, T2 (`npu_tex`) and T3 (`tex_lit`). The
+MetaWorld T2/T3 panels have no sky behind the scene, which the native renderer draws grey.
+
+![13 benchmarks, native, T2 and T3](figures/benchmarks_native_t2_t3.jpg)
+
 ## Setup per backend
 
 Common to every host:

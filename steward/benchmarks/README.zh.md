@@ -92,6 +92,10 @@ RoboCasa 各局停在哪里（来自日志）：Steward 的 `open` 技能只接�
 
 两种渲染器下每台相机的深度有效像素都是 100 %，逐相机的深度范围相差 1-5 mm。RoboCasa 的两行是同一个回合，录一次后用 port 的 `--replay` 在另一个渲染器上重建。
 
+13 个 benchmark 在同一台 NPU 主机上的画面：取连通检查（`run_smoke.sh`）第一帧的第一个官方相机，依次为官方渲染、T2（`npu_tex`，NPU 渲染加速算子）与 T3（`tex_lit`，NPU 渲染加速算子）。MetaWorld 的 T2/T3 画面里场景后面没有天空，官方渲染画的是灰色。
+
+![13 个 benchmark，官方渲染、T2 与 T3](figures/benchmarks_native_t2_t3.jpg)
+
 ## 各后端的安装
 
 所有主机共同的步骤：

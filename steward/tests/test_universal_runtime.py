@@ -10,6 +10,7 @@ import math
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -2992,3 +2993,767 @@ def test_sparse_bg_depth_tail_trim_preserves_compact_marker():
     # Continuous tilted surface (>6cm over median..p85 without air cliff) is untouched
     dv_tilt = np.linspace(1.00, 1.25, 140)
     assert UniversalEgoRuntime._trim_sparse_bg_depth_tail(dv_tilt, min_points=6) is None
+
+
+def test_drawer_own_planar_normal_linear_stroke_and_hinged_arc_overflow(tmp_path):
+    """Verify wide drawer keeps own planar normal over skewed counter, extended linear stroke, 96-deg arc, and R2-R12 kitchen guards."""
+    from steward.ego.universal_runtime import _TrackedObject, _is_pure_pressable_obj
+
+    class _DoorDrawerLink:
+        def __init__(self):
+            self.cmds = []
+            self.odom = {"x": 3.20, "y": -1.35, "yaw": math.pi / 2.0}
+            self.joints = {"lift": 1.52, "reach": 0.45, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+            self.t = 0.0
+            self.closed = False
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "closed" if self.closed else "open", "holding": True if self.closed else None},
+            }
+
+        def command(self, cmd):
+            self.cmds.append(dict(cmd))
+            if "base" in cmd:
+                b = cmd["base"]
+                self.odom = {"x": float(b[0]), "y": float(b[1]), "yaw": float(b[2])}
+            for k in ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch"):
+                if k in cmd:
+                    self.joints[k] = float(cmd[k])
+            if "gripper" in cmd:
+                self.closed = cmd["gripper"] == "close"
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    link = _DoorDrawerLink()
+    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "drw_arc")
+    rt.odometry = {"x": 3.44, "y": -1.15, "yaw": math.pi / 2.0}
+
+    xs_c, ys_c = np.meshgrid(np.linspace(2.60, 4.20, 14), np.linspace(-0.70, -0.25, 8))
+    ang_c = math.radians(21.2)
+    rot_xy = np.stack([
+        3.45 + (xs_c.ravel() - 3.45) * math.cos(ang_c) - (ys_c.ravel() + 0.49) * math.sin(ang_c),
+        -0.49 + (xs_c.ravel() - 3.45) * math.sin(ang_c) + (ys_c.ravel() + 0.49) * math.cos(ang_c),
+        np.full(xs_c.size, 0.78),
+    ], axis=1)
+    rt.objects["e:ctr"] = _TrackedObject(
+        id="e:ctr", category="counter", categories={"counter": 0.9}, prompts=["counter"],
+        prompt_scores={"counter": 0.9}, center=np.array([3.45, -0.49, 0.54]),
+        size=np.array([1.70, 0.46, 0.75]), yaw=ang_c, top_z=0.92, bottom_z=0.17,
+        interior_z=None, rim_z=None, color="purple", affordances=["support-surface"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.5, points=rot_xy,
+    )
+    dx_g, dz_g = np.meshgrid(np.linspace(2.74, 3.14, 14), np.linspace(0.71, 0.85, 6))
+    drw_pts = np.stack([dx_g.ravel(), np.full(dx_g.size, -0.618), dz_g.ravel()], axis=1)
+    drw = _TrackedObject(
+        id="e:drw", category="drawer", categories={"drawer": 0.95}, prompts=["drawer"],
+        prompt_scores={"drawer": 0.95}, center=np.array([2.94, -0.618, 0.78]),
+        size=np.array([0.40, 0.04, 0.14]), yaw=0.0, top_z=0.85, bottom_z=0.71,
+        interior_z=None, rim_z=None, color="blue", affordances=["pullable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.5, points=drw_pts,
+    )
+    rt.objects["e:drw"] = drw
+    _, _, _, dnx, dny = rt._select_front_point(drw, prefer_protrusion=True)
+    assert abs(dnx) < 0.08 and dny < -0.99
+
+    link.odom = {"x": 2.94, "y": -1.25, "yaw": math.pi / 2.0}
+    rt.odometry = dict(link.odom)
+    rcpt_d = rt.predict("open", {"target": "e:drw"})
+    jd = rt.run(rcpt_d["id"])
+    res_d = rt.wait(jd["id"], timeout=20.0)
+    assert res_d["state"] == "succeeded"
+    base_y_cmds = [c["base"][1] for c in link.cmds if "base" in c and "reach" in c]
+    assert len(base_y_cmds) >= 9 and (max(base_y_cmds) - min(base_y_cmds)) >= 0.30
+
+    link.cmds.clear()
+    cx_g, cz_g = np.meshgrid(np.linspace(2.68, 3.12, 14), np.linspace(1.40, 1.70, 8))
+    cab_pts = np.stack([cx_g.ravel(), np.full(cx_g.size, -0.40), cz_g.ravel()], axis=1)
+    cab = _TrackedObject(
+        id="e:cab", category="cabinet_door", categories={"cabinet_door": 0.95}, prompts=["cabinet door"],
+        prompt_scores={"cabinet door": 0.95}, center=np.array([2.90, -0.40, 1.55]),
+        size=np.array([0.44, 0.03, 0.30]), yaw=0.0, top_z=1.70, bottom_z=1.40,
+        interior_z=None, rim_z=None, color="blue", affordances=["pullable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.5, points=cab_pts,
+    )
+    rt.objects["e:cab"] = cab
+    link.odom = {"x": 2.70, "y": -1.07, "yaw": math.pi / 2.0}
+    rt.odometry = dict(link.odom)
+    rcpt_c = rt.predict("open", {"target": "e:cab"})
+    jc = rt.run(rcpt_c["id"])
+    res_c = rt.wait(jc["id"], timeout=20.0)
+    assert res_c["state"] == "succeeded"
+    arc_cmds = [c for c in link.cmds if "base" in c and "wrist_yaw" in c and "reach" in c]
+    tot_ee_dyaw = max(abs((c["base"][2] - math.pi / 2.0) + c["wrist_yaw"]) for c in arc_cmds)
+    assert tot_ee_dyaw >= math.radians(94.0)
+    assert max(abs(c["wrist_yaw"]) for c in arc_cmds) <= float(rt.spec.wrist_yaw_max) - 0.05
+    assert max(abs(wrap_angle(c["base"][2] - math.pi / 2.0)) for c in arc_cmds) >= 0.12
+
+    # Geometric guards & hollow L-counter
+    sub_carc = _TrackedObject(
+        id="e:subc", category="refrigerator", categories={"refrigerator": 0.9}, prompts=["refrigerator"],
+        prompt_scores={"refrigerator": 0.9}, center=np.array([5.41, -1.56, 0.61]),
+        size=np.array([1.04, 0.67, 0.92]), yaw=0.0, top_z=1.07, bottom_z=0.15,
+        interior_z=None, rim_z=None, color="gray", affordances=["pullable"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.5,
+    )
+    assert _is_valid_vlm_annotation("fridge_door", "fridge_door", sub_carc) is False
+    big_drw = _TrackedObject(
+        id="e:bdrw", category="drawer", categories={"drawer": 0.9}, prompts=["drawer"],
+        prompt_scores={"drawer": 0.9}, center=np.array([5.29, -3.02, 0.49]),
+        size=np.array([0.37, 0.06, 0.24]), yaw=0.0, top_z=0.61, bottom_z=0.37,
+        interior_z=None, rim_z=None, color="white", affordances=["pullable"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.5,
+    )
+    assert _is_valid_vlm_annotation("start_button", "start button", big_drw) is False
+    upper_cab = _TrackedObject(
+        id="e:ucab", category="cabinet", categories={"cabinet": 0.9}, prompts=["cabinet"],
+        prompt_scores={"cabinet": 0.9}, center=np.array([3.11, -0.27, 1.55]),
+        size=np.array([0.45, 0.21, 0.28]), yaw=0.0, top_z=1.69, bottom_z=1.41,
+        interior_z=None, rim_z=None, color="blue", affordances=["pullable"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.5,
+    )
+    assert _is_valid_vlm_annotation("left_drawer", "left drawer", upper_cab) is False
+
+    rt.objects.clear()
+    back_xs = np.linspace(1.85, 4.80, 16)
+    back_leg = np.stack([back_xs, np.full_like(back_xs, -0.55), np.full_like(back_xs, 0.90)], axis=1)
+    side_ys = np.linspace(-2.25, -0.55, 14)
+    side_leg = np.stack([np.full_like(side_ys, 4.65), side_ys, np.full_like(side_ys, 0.90)], axis=1)
+    rt.objects["e:lctr"] = _TrackedObject(
+        id="e:lctr", category="counter", categories={"counter": 0.9}, prompts=["counter"],
+        prompt_scores={"counter": 0.9}, center=np.array([3.34, -1.40, 0.46]),
+        size=np.array([3.00, 1.79, 0.92]), yaw=0.0, top_z=0.92, bottom_z=0.0,
+        interior_z=None, rim_z=None, color="beige", affordances=["support-surface"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.5, points=np.vstack([back_leg, side_leg]),
+    )
+    supp_l = rt._support_footprints_xy()
+    assert len(supp_l) >= 4
+    assert rt._base_clears_supports(1.78, -1.19, math.pi / 2.0, supp_l, clearance=0.05, rotation_safe=True) is True
+
+    # Tall vertical door -> cabinet_door; overhanging counter drawer handle; spatial side ranking; open microwave vs button; bleed core clip
+    tall_drw_pts, tall_drw_cols = _box_points_grid((3.10, -0.60, 0.46), (0.21, 0.02, 0.74), step=0.05)
+    rec_td = rt._compute_instance_record(
+        {"left drawer": 0.85, "drawer": 0.90}, {"left drawer": "left_drawer", "drawer": "drawer"},
+        tall_drw_pts, tall_drw_cols, 1.0, 0.0, "head_camera",
+    )
+    assert rec_td is not None and rec_td["category"] == "cabinet_door"
+
+    rt.objects.clear()
+    rt.odometry = {"x": 3.44, "y": -1.16, "yaw": math.pi / 2.0}
+    ctr_pts, _ = _box_points_grid((3.35, -0.42, 0.89), (1.40, 0.46, 0.04), step=0.05)
+    rt.objects["e:ctr_ov"] = _TrackedObject(
+        id="e:ctr_ov", category="counter", categories={"counter": 0.95}, prompts=["counter"],
+        prompt_scores={"counter": 0.95}, center=np.array([3.35, -0.42, 0.89]),
+        size=np.array([1.40, 0.46, 0.04]), yaw=0.0, top_z=0.91, bottom_z=0.87,
+        interior_z=None, rim_z=None, color="gray", affordances=["support-surface"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.5, points=ctr_pts,
+    )
+    px_d, pz_d = np.meshgrid(np.linspace(3.26, 3.66, 12), np.linspace(0.695, 0.890, 10))
+    face_pts = np.stack([px_d.ravel(), np.full(px_d.size, -0.610), pz_d.ravel()], axis=1)
+    hx_d = np.linspace(3.40, 3.52, 8)
+    hdl_pts = np.stack([hx_d, np.full(hx_d.size, -0.642), np.full(hx_d.size, 0.782)], axis=1)
+    lx_d = np.linspace(3.26, 3.66, 12)
+    lip_pts = np.stack([lx_d, np.full(lx_d.size, -0.655), np.full(lx_d.size, 0.885)], axis=1)
+    drw_lip = _TrackedObject(
+        id="e:drw_right", category="drawer", categories={"drawer": 1.0}, prompts=["drawer", "left drawer"],
+        prompt_scores={"drawer": 1.0, "left drawer": 0.30},
+        center=np.array([3.46, -0.625, 0.793]), size=np.array([0.41, 0.06, 0.20]),
+        yaw=0.0, top_z=0.893, bottom_z=0.694, interior_z=None, rim_z=None,
+        color="beige", affordances=["pullable"], confidence=1.0, uncertainty_m=0.01, last_seen=0.5,
+        points=np.vstack([face_pts, hdl_pts, lip_pts]),
+    )
+    drw_left = _TrackedObject(
+        id="e:drw_left", category="drawer", categories={"drawer": 1.0}, prompts=["drawer"],
+        prompt_scores={"drawer": 1.0}, center=np.array([2.92, -0.620, 0.780]), size=np.array([0.40, 0.05, 0.14]),
+        yaw=0.0, top_z=0.850, bottom_z=0.710, interior_z=None, rim_z=None,
+        color="beige", affordances=["pullable"], confidence=1.0, uncertainty_m=0.01, last_seen=0.5,
+    )
+    d_far = _TrackedObject(
+        id="e:far_l", category="drawer", categories={"drawer": 0.9}, prompts=["drawer"],
+        prompt_scores={"drawer": 0.9}, center=np.array([1.26, -0.60, 0.58]),
+        size=np.array([0.50, 0.05, 0.16]), yaw=0.0, top_z=0.66, bottom_z=0.50,
+        interior_z=None, rim_z=None, color="purple", affordances=["pullable"], confidence=0.9, uncertainty_m=0.01, last_seen=0.5,
+    )
+    rt.objects["e:drw_right"] = drw_lip
+    rt.objects["e:drw_left"] = drw_left
+    rt.objects["e:far_l"] = d_far
+    _, _, h_lip_z, _, _ = rt._select_front_point(drw_lip, prefer_protrusion=True)
+    assert 0.75 <= h_lip_z <= 0.82
+    cands_ld = rt.candidates({"name": "left drawer", "limit": 5})["candidates"]
+    assert cands_ld and cands_ld[0]["id"] == "e:drw_left"
+    qry_ld = rt.query(category="left drawer")
+    assert qry_ld and qry_ld[0]["id"] == "e:drw_left"
+    _, s_ranks = rt._spatial_side_ranks([d_far, drw_left, drw_lip], "left drawer")
+    assert "e:drw_left" in s_ranks and "e:far_l" not in s_ranks
+
+    mw_obj = _TrackedObject(
+        id="e:mw", category="microwave", categories={"microwave": 0.9}, prompts=["microwave"],
+        prompt_scores={"microwave": 0.9}, center=np.array([4.6, -2.1, 1.4]),
+        size=np.array([0.68, 0.05, 0.27]), yaw=0.0, top_z=1.54, bottom_z=1.27,
+        interior_z=None, rim_z=None, color="black", affordances=["pullable", "pressable"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.5,
+    )
+    btn_obj = _TrackedObject(
+        id="e:btn", category="button", categories={"button": 0.9}, prompts=["button"],
+        prompt_scores={"button": 0.9}, center=np.array([4.85, -2.1, 1.35]),
+        size=np.array([0.04, 0.02, 0.04]), yaw=0.0, top_z=1.37, bottom_z=1.33,
+        interior_z=None, rim_z=None, color="gray", affordances=["pressable"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.5,
+    )
+    assert _is_pure_pressable_obj(mw_obj) is False
+    assert _is_pure_pressable_obj(btn_obj) is True
+
+    bleed_door_pts, _ = _box_points_grid((2.724, -0.391, 1.554), (0.793, 0.035, 0.298), step=0.04)
+    bleed_pts = np.vstack([bleed_door_pts, np.array([[2.10, -0.446, 1.58], [2.10, -0.45, 1.58], [2.10, -0.442, 1.58]])])
+    bleed_door = _TrackedObject(
+        id="e:bleed", category="cabinet_door", categories={"cabinet_door": 0.95}, prompts=["cabinet door"],
+        prompt_scores={"cabinet door": 0.95}, center=np.array([2.724, -0.391, 1.554]),
+        size=np.array([0.793, 0.035, 0.298]), yaw=0.0, top_z=1.703, bottom_z=1.405,
+        interior_z=None, rim_z=None, color="blue", affordances=["pullable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.5, points=bleed_pts,
+    )
+    rt.objects.clear()
+    rt.odometry = {"x": 2.95, "y": -1.01, "yaw": math.pi / 2.0}
+    bhx, _, _, _, _ = rt._select_front_point(bleed_door, prefer_protrusion=True)
+    assert bhx >= 2.28
+
+
+def test_explore_zero_turn_early_exit_progressive_sweep_and_body_stop(monkeypatch, tmp_path):
+    """Verify ego_explore uses 0 turns when wrist/head sees objects, sweeps (+35,-35,+90,-90) stopping early, and aborts cleanly on body_stop."""
+    class _ExploreLink:
+        def __init__(self, *, visible_yaws_deg: set[float] | None = None, block_ev: threading.Event | None = None):
+            self.t = 0.0
+            self.odom = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 0.85, "reach": 0.45, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+            self.base_cmds: list[list[float]] = []
+            self.visible_yaws_deg = visible_yaws_deg if visible_yaws_deg is not None else {0.0}
+            self.block_ev = block_ev
+            self.entered_rgbd = threading.Event()
+            self.rgbd_cams_called: list[str] = []
+
+        def sensors(self):
+            return {
+                "stamp": self.t,
+                "imaging": "rgbd",
+                "cameras": [{"id": "fetch_head"}, {"id": "fetch_hand"}],
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def rgbd(self, cam_id):
+            self.rgbd_cams_called.append(cam_id)
+            if self.block_ev is not None:
+                self.entered_rgbd.set()
+                self.block_ev.wait(timeout=5.0)
+            deg_now = round(math.degrees(wrap_angle(self.odom["yaw"])), 1)
+            see_mug = cam_id == "fetch_hand" and any(
+                abs(wrap_angle(math.radians(deg_now - target_d))) <= math.radians(6.0)
+                for target_d in self.visible_yaws_deg
+            )
+            rgb = np.full((128, 128, 3), 211 if see_mug else 120, dtype=np.uint8)
+            depth_mm = np.full((128, 128), 700, dtype=np.uint16)
+            buf = io.BytesIO()
+            np.savez_compressed(
+                buf,
+                camera=np.array(cam_id),
+                rgb=rgb,
+                depth=depth_mm,
+                fovy=np.float32(60.0),
+                header=np.array(json.dumps(self.proprioception())),
+            )
+            return buf.getvalue()
+
+        def command(self, cmd):
+            if "base" in cmd:
+                b = [float(x) for x in cmd["base"]]
+                self.base_cmds.append(b)
+                self.odom = {"x": b[0], "y": b[1], "yaw": wrap_angle(b[2])}
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    def _wire_mug_seg(rt_inst: UniversalEgoRuntime) -> None:
+        mug_mask = np.zeros((128, 128), dtype=bool)
+        mug_mask[44:84, 44:84] = True
+        monkeypatch.setattr(rt_inst, "_sam_client", lambda: object())
+        monkeypatch.setattr(
+            rt_inst,
+            "_run_sam3_chunked",
+            lambda rgb_in, prompts, th, **kw: (
+                (rt_inst._check_stop(bool(kw.get("abort_on_stop", False))))
+                or ([("mug", 0.95, mug_mask)] if int(rgb_in[0, 0, 0]) == 211 else [])
+            ),
+        )
+
+    # Case 1: Wrist camera ('fetch_hand') already sees mug at pose 0 -> 0 base turns!
+    link0 = _ExploreLink(visible_yaws_deg={0.0})
+    rt0 = UniversalEgoRuntime(link0, body="maniskill3-fetch", out_dir=tmp_path / "exp0")
+    _wire_mug_seg(rt0)
+    j0 = rt0.explore("agent-1")
+    res0 = rt0.wait(j0["id"], timeout=10.0)
+    assert res0["state"] == "succeeded"
+    assert len(link0.base_cmds) == 0
+    assert "fetch_head" in link0.rgbd_cams_called and "fetch_hand" in link0.rgbd_cams_called
+    assert any(o.category == "mug" for o in rt0.objects.values())
+
+    # Case 2: Nothing at 0 deg or +35 deg, mug appears at -35 deg -> progressive sweep stops at -35 deg (never turns +90 or 360)!
+    link_sw = _ExploreLink(visible_yaws_deg={-35.0})
+    rt_sw = UniversalEgoRuntime(link_sw, body="maniskill3-fetch", out_dir=tmp_path / "expsw")
+    _wire_mug_seg(rt_sw)
+    jsw = rt_sw.explore("agent-1")
+    res_sw = rt_sw.wait(jsw["id"], timeout=10.0)
+    assert res_sw["state"] == "succeeded"
+    yaws_visited = [round(math.degrees(wrap_angle(b[2])), 0) for b in link_sw.base_cmds]
+    assert yaws_visited == [35.0, -35.0]
+
+    # Case 3: body_stop (stop_motion) cancels explore cleanly inside _refresh_perception in <1s without breaking observe()
+    gate = threading.Event()
+    link_stop = _ExploreLink(visible_yaws_deg={-90.0}, block_ev=gate)
+    rt_stop = UniversalEgoRuntime(link_stop, body="maniskill3-fetch", out_dir=tmp_path / "expstop")
+    _wire_mug_seg(rt_stop)
+    jstop = rt_stop.explore("agent-1")
+    assert link_stop.entered_rgbd.wait(timeout=2.0)
+    t_s0 = time.monotonic()
+    threading.Timer(0.05, gate.set).start()
+    stop_res = rt_stop.stop_motion()
+    dt_stop = time.monotonic() - t_s0
+    res_stop = rt_stop.wait(jstop["id"], timeout=2.0)
+    assert dt_stop < 1.0
+    assert stop_res["stopped"] == jstop["id"]
+    assert res_stop["state"] == "stopped"
+    # Post-stop acquire_control/observe continues working without _SkillAborted leak
+    link_stop.block_ev = None
+    link_stop.visible_yaws_deg = {0.0}
+    obs_after = rt_stop.observe()
+    assert any(v["category"] == "mug" for v in obs_after["visible"])
+
+
+def test_mobile_base_stall_guard_pick_and_open_close(tmp_path):
+    """Verify stalled mobile base aborts pick and open/close cleanly with diagnostics when target is out of reach."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _StallBaseLink:
+        def __init__(self, *, allow_move: bool = False):
+            self.t = 0.0
+            self.odom = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 0.85, "reach": 0.25, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+            self.arm_cmds: list[dict] = []
+            self.gripper_cmds: list[str] = []
+            self.allow_move = allow_move
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            if "base" in cmd and self.allow_move:
+                b = cmd["base"]
+                self.odom = {"x": float(b[0]), "y": float(b[1]), "yaw": float(b[2])}
+            if any(k in cmd for k in ("reach", "lift", "wrist_yaw", "wrist_pitch", "wrist_roll")):
+                self.arm_cmds.append(dict(cmd))
+            if "gripper" in cmd:
+                self.gripper_cmds.append(str(cmd["gripper"]))
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    # Out-of-reach pick when mobile base stalls 1.35m from mug (eff_max ~ 0.81m -> threshold 0.93m)
+    link_pk = _StallBaseLink(allow_move=False)
+    rt_pk = UniversalEgoRuntime(link_pk, body="maniskill3-fetch", out_dir=tmp_path / "stall_pick")
+    rt_pk.objects["e:mug_far"] = _TrackedObject(
+        id="e:mug_far", category="mug", categories={"mug": 0.95}, prompts=["mug"],
+        prompt_scores={"mug": 0.95}, center=np.array([1.35, 0.0, 0.85]),
+        size=np.array([0.08, 0.08, 0.10]), yaw=0.0, top_z=0.90, bottom_z=0.80,
+        interior_z=None, rim_z=None, color="red", affordances=["graspable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rcpt_pk = rt_pk.predict("pick", {"target": "e:mug_far"})
+    jp = rt_pk.run(rcpt_pk["id"])
+    res_pk = rt_pk.wait(jp["id"], timeout=10.0)
+    assert res_pk["state"] == "failed"
+    assert res_pk["postcondition"]["base_stalled"] is True
+    assert res_pk["postcondition"]["base_to_target_m"] > res_pk["postcondition"]["arm_reach_max_m"] + 0.12
+    assert "base_stalled=True" in res_pk["message"]
+    assert len(link_pk.arm_cmds) == 0 and len(link_pk.gripper_cmds) == 0
+
+    # Out-of-reach open when mobile base stalls 1.40m from cabinet door
+    link_op = _StallBaseLink(allow_move=False)
+    rt_op = UniversalEgoRuntime(link_op, body="maniskill3-fetch", out_dir=tmp_path / "stall_open")
+    rt_op.objects["e:door_far"] = _TrackedObject(
+        id="e:door_far", category="cabinet_door", categories={"cabinet_door": 0.95}, prompts=["cabinet door"],
+        prompt_scores={"cabinet door": 0.95}, center=np.array([1.40, 0.0, 0.90]),
+        size=np.array([0.04, 0.42, 0.50]), yaw=0.0, top_z=1.15, bottom_z=0.65,
+        interior_z=None, rim_z=None, color="blue", affordances=["pullable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rcpt_op = rt_op.predict("open", {"target": "e:door_far"})
+    jo = rt_op.run(rcpt_op["id"])
+    res_op = rt_op.wait(jo["id"], timeout=10.0)
+    assert res_op["state"] == "failed"
+    assert res_op["postcondition"]["base_stalled"] is True
+    assert res_op["postcondition"]["base_to_target_m"] > res_op["postcondition"]["arm_reach_max_m"] + 0.12
+    assert len(link_op.arm_cmds) == 0
+
+    # Near-reach control: stalled drive within eff_max + 0.12m still proceeds into arm execution
+    link_near = _StallBaseLink(allow_move=False)
+    rt_near = UniversalEgoRuntime(link_near, body="maniskill3-fetch", out_dir=tmp_path / "stall_near")
+    rt_near.objects["e:mug_near"] = _TrackedObject(
+        id="e:mug_near", category="mug", categories={"mug": 0.95}, prompts=["mug"],
+        prompt_scores={"mug": 0.95}, center=np.array([0.85, 0.0, 0.85]),
+        size=np.array([0.08, 0.08, 0.10]), yaw=0.0, top_z=0.90, bottom_z=0.80,
+        interior_z=None, rim_z=None, color="red", affordances=["graspable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rcpt_nr = rt_near.predict("pick", {"target": "e:mug_near"})
+    jn = rt_near.run(rcpt_nr["id"])
+    res_nr = rt_near.wait(jn["id"], timeout=10.0)
+    assert not res_nr["postcondition"].get("base_stalled")
+    assert len(link_near.arm_cmds) > 0 and len(link_near.gripper_cmds) > 0
+
+
+def test_ego_pixel_to_3d_and_move_tcp_delta_routes(tmp_path):
+    """Verify POST /ego/pixel-to-3d unprojection accuracy/guards and POST /ego/move-tcp-delta bounded TCP recovery."""
+    from steward.ego.server import ego_api
+    from steward.net import HttpError
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0), ("fetch_hand", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        runtime = UniversalEgoRuntime(link, out_dir=tmp_path / "atomic_routes", body="maniskill3-fetch")
+        api = ego_api(runtime, port=0)
+        api.start()
+        try:
+            # 1. Exact depth unprojection on center pixel & non-center pixel + 'head_camera' alias
+            depth_d = 1.25
+            h, w, fovy = 128, 128, 60.0
+            f = (h / 2.0) / math.tan(math.radians(fovy) / 2.0)
+            u_off, v_off = 80, 50
+            depth_arr = np.full((h, w), depth_d, dtype=np.float32)
+            depth_arr[0, 0] = float("nan")
+            runtime._last_rgbd["fetch_head"] = {
+                "rgb": np.zeros((h, w, 3), dtype=np.uint8),
+                "depth": depth_arr,
+                "fovy": fovy,
+                "header": {"stamp": 0.0, "odometry": dict(port.odometry), "joints": dict(port.joints)},
+            }
+            cam_pose = runtime._camera_pose("fetch_head", joints=port.joints, odometry=port.odometry)
+            local_exp = np.array([
+                depth_d,
+                -(u_off - (w - 1) / 2.0) * depth_d / f,
+                -(v_off - (h - 1) / 2.0) * depth_d / f,
+            ], dtype=np.float64)
+            world_exp = matrix_from_quat(cam_pose["q"]) @ local_exp + np.asarray(cam_pose["p"], dtype=np.float64)
+
+            p3d = call("POST", f"{api.url}/ego/pixel-to-3d", {"camera": "head_camera", "u": u_off, "v": v_off, "refresh": False})
+            assert p3d["ok"] is True
+            assert p3d["camera"] == "fetch_head"
+            assert abs(p3d["depth_m"] - depth_d) < 1e-3
+            assert np.allclose(p3d["point_map"], world_exp, atol=2e-3)
+
+            # Invalid NaN depth & out-of-bounds return ok=False cleanly
+            bad_nan = call("POST", f"{api.url}/ego/pixel-to-3d", {"camera": "fetch_head", "u": 0, "v": 0, "refresh": False})
+            assert bad_nan["ok"] is False and bad_nan["point_map"] is None
+            bad_oob = call("POST", f"{api.url}/ego/pixel-to-3d", {"camera": "fetch_head", "u": 200, "v": 10, "refresh": False})
+            assert bad_oob["ok"] is False and bad_oob["point_map"] is None
+
+            # 2. Bounded /ego/move-tcp-delta executes small delta without driving base
+            port.joints["lift"] = 0.85
+            port.joints["reach"] = 0.50
+            port.target_joints = dict(port.joints)
+            base_before = dict(port.odometry)
+            mv_res = call("POST", f"{api.url}/ego/move-tcp-delta", {"dx": 0.04, "dy": 0.0, "dz": 0.05})
+            assert mv_res["ok"] is True
+            assert abs(mv_res["delta_achieved"][0] - 0.04) <= 0.015
+            assert abs(mv_res["delta_achieved"][2] - 0.05) <= 0.015
+            assert math.hypot(port.odometry["x"] - base_before["x"], port.odometry["y"] - base_before["y"]) < 1e-4
+
+            # Oversized delta (|d| > 0.15m) rejected with HTTP 409 and sends no commands
+            cmds_before = len(port.commands)
+            with pytest.raises(HttpError) as exc_info:
+                call("POST", f"{api.url}/ego/move-tcp-delta", {"dx": 0.12, "dy": 0.12, "dz": 0.0})
+            assert exc_info.value.status == 409
+            assert len(port.commands) == cmds_before
+        finally:
+            api.stop()
+            runtime.stop()
+    finally:
+        port.stop()
+
+
+def test_dual_camera_distinct_wrist_fallback_never_collides_entity_ids(monkeypatch, tmp_path):
+    """Dual-camera fusion and wrist fallback preserve primary e:1 and assign a fresh ID to spatially distinct (>0.04m) objects."""
+    from steward.ego.vlm_grounder import VlmBoxAnnotation, VlmConfig, VlmGroundResult
+
+    scene_objs = [
+        {
+            "mask_key": "red cube",
+            "center": (1.05, -0.03, 1.02),
+            "size": (0.07, 0.07, 0.07),
+            "rgb": (220, 40, 40),
+            "sam_scores": {"cube": 0.91},
+        },
+        {
+            "mask_key": "green cube",
+            "center": (1.05, 0.03, 1.02),
+            "size": (0.07, 0.07, 0.07),
+            "rgb": (40, 200, 40),
+            "sam_scores": {"cube": 0.90},
+        },
+    ]
+    port = _MockRobotPort(
+        "maniskill3-fetch",
+        [("fetch_head", 160, 160, 75.0), ("fetch_hand", 160, 160, 75.0)],
+        scene_objs,
+    )
+    port.joints["lift"] = 0.85
+    port.joints["reach"] = 0.35
+    port.target_joints = dict(port.joints)
+
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "dual_cam_vlm", body="maniskill3-fetch")
+        try:
+            head_pose = port._cam_pose("fetch_head")
+            hand_pose = port._cam_pose("fetch_hand")
+            rgb_head, _, masks_head = _render_objects_rgbd(head_pose, 160, 160, 75.0, scene_objs)
+            rgb_hand, _, masks_hand = _render_objects_rgbd(hand_pose, 160, 160, 75.0, scene_objs)
+            assert int(masks_head["red cube"].sum()) >= 8 and int(masks_hand["green cube"].sum()) >= 8
+
+            monkeypatch.setattr(VlmConfig, "from_env", classmethod(lambda cls: VlmConfig(base_url="http://127.0.0.1:1", model="mock-vlm")))
+            monkeypatch.setattr(rt, "_sam_client", lambda: object())
+
+            def _fake_sam3(rgb_in, prompts, threshold, **kw):
+                if np.array_equal(rgb_in, rgb_head):
+                    # Primary head view sees only the red cube; green cube is missed here.
+                    return [("cube", 0.92, masks_head["red cube"])] if "cube" in prompts else []
+                if np.array_equal(rgb_in, rgb_hand):
+                    # Wrist camera sees green cube only on targeted rescan (threshold <= 0.18).
+                    if float(threshold) <= 0.18:
+                        return [("cube", 0.91, masks_hand["green cube"])]
+                return []
+
+            monkeypatch.setattr(rt, "_run_sam3_chunked", _fake_sam3)
+
+            vlm_calls: list[tuple[list[str], list[str]]] = []
+
+            def _fake_vlm_ground(rgb_in, som_boxes, req_prompts, **kw):
+                eids = [b.entity_id for b in som_boxes]
+                vlm_calls.append((eids, [b.category for b in som_boxes]))
+                if np.array_equal(rgb_in, rgb_head):
+                    return VlmGroundResult(
+                        annotations={
+                            som_boxes[0].entity_id: VlmBoxAnnotation(label="red cube", color="red", note="red cube")
+                        },
+                        missing_prompts=("green cube",),
+                    )
+                if np.array_equal(rgb_in, rgb_hand):
+                    # Even if wrist call ever saw an already-verified head cube, it must not overwrite it;
+                    # for any newly spawned wrist detection it grounds green cube cleanly.
+                    anns = {}
+                    for b in som_boxes:
+                        anns[b.entity_id] = VlmBoxAnnotation(label="green cube", color="green", note="green cube")
+                    return VlmGroundResult(annotations=anns, missing_prompts=())
+                return VlmGroundResult(annotations={}, missing_prompts=())
+
+            monkeypatch.setattr(rt._vlm_grounder, "ground", _fake_vlm_ground)
+
+            obs = rt.observe({"prompts": ["red cube", "green cube"]})
+            assert obs["visible"]
+            objs_by_id = {o["id"]: o for o in rt.summary()["objects"]}
+            assert len(objs_by_id) == 2
+            assert objs_by_id["e:1"]["category"] == "red_cube"
+            green_objs = [o for o in objs_by_id.values() if o["category"] == "green_cube"]
+            assert len(green_objs) == 1
+            assert green_objs[0]["id"] != "e:1"
+            assert float(np.linalg.norm(
+                np.asarray(objs_by_id["e:1"]["position"]) - np.asarray(green_objs[0]["position"])
+            )) > 0.04
+            # Verify primary e:1 was never overwritten by a wrist fallback call
+            assert not any("e:1" in eids for eids in [c[0] for c in vlm_calls[1:]])
+
+            # Explicit adversarial check: even if _apply_vlm_grounding is forced onto secondary wrist cam (fetch_hand)
+            # and returns "green cube" for e:1, e:1 stays "red_cube" (never overwritten).
+            rt._apply_vlm_grounding(
+                {"fetch_hand": (rgb_hand, hand_pose, 75.0)},
+                [rt.objects["e:1"]],
+                ["red cube", "green cube"],
+                {"red cube": "red_cube", "green cube": "green_cube"},
+                threshold=0.20,
+                allow_rescan=True,
+            )
+            assert rt.objects["e:1"].category == "red_cube"
+            assert rt.objects["e:1"].color == "red"
+
+            # Negative control: re-observing the SAME red cube on fetch_hand within <= 0.04m merges cleanly into e:1
+            e1_obj = rt.objects["e:1"]
+            same_c = e1_obj.center + np.array([0.0, 0.012, 0.0], dtype=float)
+            same_sz = e1_obj.size.copy()
+            same_rec = {
+                "category": "cube",
+                "categories": {"cube": 0.90},
+                "confidence": 0.90,
+                "prompts": ["cube"],
+                "prompt_scores": {"cube": 0.90},
+                "center": same_c,
+                "size": same_sz,
+                "yaw": 0.0,
+                "top_z": float(same_c[2] + 0.5 * same_sz[2]),
+                "bottom_z": float(same_c[2] - 0.5 * same_sz[2]),
+                "interior_z": None,
+                "rim_z": None,
+                "color": "red",
+                "affordances": ["graspable"],
+                "range": 0.35,
+                "camera": "fetch_hand",
+                "uncertainty_m": 0.01,
+                "points": np.array([same_c], dtype=float),
+            }
+            merged = rt._fuse_frame_instances([same_rec], 1.0)
+            assert [m.id for m in merged] == ["e:1"]
+            assert len(rt.objects) == 2
+        finally:
+            rt.stop()
+    finally:
+        port.stop()
+
+
+def test_mobile_pick_post_grasp_lift_clearance_with_headroom(tmp_path):
+    """Verify RBY1M extended counter reach (~0.80m) and clean mobile post-grasp lift clearance (>=0.14-0.16m)."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    # 1. Verify RBY1M regenerated envelope reaches counter objects at 0.76m with bumper stalled at counter front
+    port_rby = _MockRobotPort(
+        "molmospaces-rby1m",
+        [("head_camera", 128, 128, 60.0)],
+        [],
+        odom_max_x=0.0,
+    )
+    url_rby = port_rby.start()
+    try:
+        link_rby = DirectRobotLink(url_rby)
+        rt_rby = UniversalEgoRuntime(link_rby, out_dir=tmp_path / "rby_reach", body="molmospaces-rby1m")
+        try:
+            assert rt_rby.spec.reach_max == pytest.approx(0.82, abs=1e-4)
+            assert rt_rby._effective_reach_max(0.90) >= 0.78
+
+            # Bowl 0.76m forward (+0.0 lateral offset = -0.22) on a 0.90m counter; Round 1 capped at 0.565m!
+            bowl_ctr = (0.76, float(rt_rby.spec.lateral), 0.90)
+            bowl_pts, _ = _box_points_grid(bowl_ctr, (0.18, 0.18, 0.08), hollow_interior_z=0.87, step=0.02)
+            rt_rby.objects["e:bowl"] = _TrackedObject(
+                id="e:bowl", category="bowl", categories={"bowl": 0.96}, prompts=["bowl"],
+                prompt_scores={"bowl": 0.96}, center=np.array(bowl_ctr, dtype=float),
+                size=np.array([0.18, 0.18, 0.08], dtype=float), yaw=0.0,
+                top_z=0.94, bottom_z=0.86, interior_z=0.87, rim_z=0.94,
+                color="white", affordances=["graspable", "support-surface", "container"],
+                confidence=0.96, uncertainty_m=0.01, last_seen=0.0, points=bowl_pts,
+            )
+            rcpt = rt_rby.predict("pick", {"target": "e:bowl"})
+            job = rt_rby.run(rcpt["id"])
+            res = rt_rby.wait(job["id"], timeout=15.0)
+            assert res["state"] == "succeeded"
+            assert res["postcondition"]["holding"] is True
+            assert res["postcondition"]["lifted_dz_m"] >= 0.16
+        finally:
+            rt_rby.stop()
+    finally:
+        port_rby.stop()
+
+    # 2. If the first upward lift stalls short at +0.105m (mimicking PickTask collision sag),
+    #    post-grasp clearance lift drives it cleanly above >=0.14-0.16m when lift headroom permits.
+    port_clr = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0)], [])
+    short_lift_once = {"armed": True}
+    orig_step = port_clr._step_physics
+
+    def _step_with_short_first_lift(dt: float) -> None:
+        prev_l = float(port_clr.joints["lift"])
+        orig_step(dt)
+        if short_lift_once["armed"] and port_clr.holding and port_clr.joints["lift"] > prev_l:
+            # Cap the very first post-close lift burst at ~0.105m above grasp (~0.90 -> 1.005)
+            port_clr.joints["lift"] = min(float(port_clr.joints["lift"]), 1.005)
+            if abs(float(port_clr.target_joints["lift"]) - float(port_clr.joints["lift"])) <= 0.08 and port_clr.joints["lift"] >= 1.005 - 1e-6:
+                short_lift_once["armed"] = False
+
+    port_clr._step_physics = _step_with_short_first_lift
+    url_clr = port_clr.start()
+    try:
+        link_clr = DirectRobotLink(url_clr)
+        rt_clr = UniversalEgoRuntime(link_clr, out_dir=tmp_path / "clr_lift", body="maniskill3-fetch")
+        try:
+            rt_clr.objects["e:bowl_clr"] = _TrackedObject(
+                id="e:bowl_clr", category="bowl", categories={"bowl": 0.96}, prompts=["bowl"],
+                prompt_scores={"bowl": 0.96}, center=np.array([0.65, 0.0, 0.90], dtype=float),
+                size=np.array([0.18, 0.18, 0.08], dtype=float), yaw=0.0,
+                top_z=0.94, bottom_z=0.86, interior_z=None, rim_z=None,
+                color="white", affordances=["graspable"],
+                confidence=0.96, uncertainty_m=0.01, last_seen=0.0,
+            )
+            rcpt_c = rt_clr.predict("pick", {"target": "e:bowl_clr"})
+            job_c = rt_clr.run(rcpt_c["id"])
+            res_c = rt_clr.wait(job_c["id"], timeout=15.0)
+            assert res_c["state"] == "succeeded"
+            assert res_c["postcondition"]["holding"] is True
+            assert res_c["postcondition"]["lifted_dz_m"] >= 0.15
+        finally:
+            rt_clr.stop()
+    finally:
+        port_clr.stop()
+
+    # 3. Tight lift ceiling (<0.16m headroom) clamps lift cleanly to lift_max
+    port_cap = _MockRobotPort(
+        "molmospaces-rby1m",
+        [("head_camera", 128, 128, 60.0)],
+        [],
+        identity_extra={"arm": {"lift": [0.22, 1.00]}},
+    )
+    url_cap = port_cap.start()
+    try:
+        link_cap = DirectRobotLink(url_cap)
+        rt_cap = UniversalEgoRuntime(
+            link_cap,
+            identity={"robotId": "robot-1", "embodiment": "molmospaces-rby1m", "arm": {"lift": [0.22, 1.00]}},
+            out_dir=tmp_path / "clr_cap",
+            body="molmospaces-rby1m",
+        )
+        try:
+            rt_cap.objects["e:bowl_cap"] = _TrackedObject(
+                id="e:bowl_cap", category="bowl", categories={"bowl": 0.96}, prompts=["bowl"],
+                prompt_scores={"bowl": 0.96}, center=np.array([0.65, float(rt_cap.spec.lateral), 0.90], dtype=float),
+                size=np.array([0.16, 0.16, 0.08], dtype=float), yaw=0.0,
+                top_z=0.94, bottom_z=0.86, interior_z=None, rim_z=None,
+                color="white", affordances=["graspable"],
+                confidence=0.96, uncertainty_m=0.01, last_seen=0.0,
+            )
+            rcpt_cap = rt_cap.predict("pick", {"target": "e:bowl_cap"})
+            job_cap = rt_cap.run(rcpt_cap["id"])
+            res_cap = rt_cap.wait(job_cap["id"], timeout=15.0)
+            assert res_cap["state"] == "succeeded"
+            assert res_cap["postcondition"]["target_pos_after"][2] <= 1.00 + 0.015
+        finally:
+            rt_cap.stop()
+    finally:
+        port_cap.stop()

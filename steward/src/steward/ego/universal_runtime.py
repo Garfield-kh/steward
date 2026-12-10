@@ -530,6 +530,332 @@ def declared_arm(identity: dict | None) -> dict | None:
     return out
 
 
+_LEFT_ARM_KEYS = frozenset({
+    "left", "l", "l_link6", "fl_link6", "gripper_left", "left_gripper",
+    "vx300s_left/gripper_link", "left_arm_gripper", "left_arm",
+})
+_RIGHT_ARM_KEYS = frozenset({
+    "right", "r", "r_link6", "fr_link6", "gripper_right", "right_gripper",
+    "vx300s_right/gripper_link", "right_arm_gripper", "right_arm",
+})
+
+
+def _normalize_arm_name(arm: Any) -> str | None:
+    """Normalize arm selector aliases (``'L'``/``'left'``, ``'R'``/``'right'``, ``'auto'``)."""
+    if arm is None:
+        return "auto"
+    if not isinstance(arm, str):
+        return None
+    low = arm.strip().lower()
+    if not low or low == "auto":
+        return "auto"
+    if low in ("left", "l"):
+        return "left"
+    if low in ("right", "r"):
+        return "right"
+    return None
+
+
+def _side_from_arm_key(key: Any) -> str | None:
+    """Return ``'left'`` or ``'right'`` when ``key`` names a left/right arm or gripper slot."""
+    if not isinstance(key, str):
+        return None
+    low = key.strip().lower()
+    if not low or "wheel" in low or "castor" in low or "camera" in low:
+        return None
+    if low in _LEFT_ARM_KEYS:
+        return "left"
+    if low in _RIGHT_ARM_KEYS:
+        return "right"
+    if low.startswith(("fl_", "l_arm", "left_arm", "vx300s_left/", "gripper_left", "l_link", "l_joint")):
+        return "left"
+    if low.startswith(("fr_", "r_arm", "right_arm", "vx300s_right/", "gripper_right", "r_link", "r_joint")):
+        return "right"
+    if "left" in low and "right" not in low:
+        return "left"
+    if "right" in low and "left" not in low:
+        return "right"
+    return None
+
+
+def _detect_joint_arm_groups(joints_obj: Any) -> dict[str, tuple[str, ...]]:
+    """Detect paired left/right arm joint chains from a joint mapping or sequence."""
+    if isinstance(joints_obj, dict):
+        names = [str(k) for k in joints_obj.keys()]
+    elif isinstance(joints_obj, (list, tuple, set)):
+        names = [str(k) for k in joints_obj]
+    else:
+        return {}
+    left_list: list[str] = []
+    right_list: list[str] = []
+    seen_l: set[str] = set()
+    seen_r: set[str] = set()
+    for name in names:
+        low = name.lower()
+        if any(tok in low for tok in ("wheel", "castor", "camera", "finger")) or re.search(r"(?:^|_)(?:fl|fr|l|r)_joint[78]$", low):
+            continue
+        side: str | None = None
+        if low.startswith(("fl_joint", "vx300s_left/", "left_arm_", "l_joint")) or "/left_arm_" in low:
+            side = "left"
+        elif low.startswith(("fr_joint", "vx300s_right/", "right_arm_", "r_joint")) or "/right_arm_" in low:
+            side = "right"
+        if side == "left" and name not in seen_l:
+            seen_l.add(name)
+            left_list.append(name)
+        elif side == "right" and name not in seen_r:
+            seen_r.add(name)
+            right_list.append(name)
+    # Prefer canonical physical names (e.g. fl_joint1..6 over L_joint1..6 aliases) when both are present
+    for pref_l, pref_r in (("fl_joint", "fr_joint"), ("vx300s_left/", "vx300s_right/"), ("left_arm_", "right_arm_")):
+        sub_l = [n for n in left_list if n.lower().startswith(pref_l)]
+        sub_r = [n for n in right_list if n.lower().startswith(pref_r)]
+        if sub_l and sub_r:
+            return {"left": tuple(sub_l), "right": tuple(sub_r)}
+    if left_list and right_list:
+        return {"left": tuple(left_list), "right": tuple(right_list)}
+    return {}
+
+
+def _classify_dual_gripper_dict(grippers: Any) -> dict[str, str]:
+    """Return ``{'left': key_l, 'right': key_r}`` when ``grippers`` advertises both left and right grippers."""
+    if not isinstance(grippers, dict) or len(grippers) < 2:
+        return {}
+    out: dict[str, str] = {}
+    for k in grippers:
+        side = _side_from_arm_key(k)
+        if side in ("left", "right") and side not in out:
+            out[side] = str(k)
+    return out if ("left" in out and "right" in out) else {}
+
+
+def _parse_mount_xyz(entry: Any, default_x: float, default_y: float, default_z: float) -> tuple[float, float, float]:
+    """Extract base-frame ``(x, y, z)`` mount/shoulder coordinates from a mount spec."""
+    if isinstance(entry, dict):
+        p = entry.get("p") or entry.get("pos") or entry.get("position")
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            return (
+                float(p[0]),
+                float(p[1]),
+                float(p[2]) if len(p) >= 3 else float(default_z),
+            )
+        if "tool_offset" in entry or "lateral" in entry:
+            return (
+                float(entry.get("tool_offset", default_x)),
+                float(entry.get("lateral", default_y)),
+                float(entry.get("z", default_z)),
+            )
+    elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+        return (
+            float(entry[0]),
+            float(entry[1]),
+            float(entry[2]) if len(entry) >= 3 else float(default_z),
+        )
+    return (float(default_x), float(default_y), float(default_z))
+
+
+def _extract_dual_arm_metadata(
+    profile: dict | None,
+    identity: dict | None,
+    robot_model: dict | None,
+    tool_offset: float,
+    lateral: float,
+    home_lift: float,
+) -> tuple[bool, dict[str, tuple[float, float, float]], dict[str, str], dict[str, tuple[str, ...]]]:
+    """Detect whether the embodiment has two arms and resolve base-frame mounts, grippers, and joint chains."""
+    is_dual = False
+    mounts: dict[str, tuple[float, float, float]] = {}
+    grippers: dict[str, str] = {}
+    chains: dict[str, tuple[str, ...]] = {}
+
+    if profile is not None:
+        arms_cfg = profile.get("arms") or []
+        if len(arms_cfg) >= 2:
+            is_dual = True
+            for idx, a_cfg in enumerate(arms_cfg):
+                if not isinstance(a_cfg, dict):
+                    continue
+                side = _side_from_arm_key(a_cfg.get("side") or a_cfg.get("id"))
+                if side is None:
+                    lat_a = float(a_cfg.get("lateral", 0.0))
+                    if abs(lat_a) > 1e-4:
+                        side = "left" if lat_a > 0.0 else "right"
+                    else:
+                        side = "left" if idx == 0 else "right"
+                m_src = a_cfg.get("mounts")
+                if isinstance(m_src, dict):
+                    for mk, mv in m_src.items():
+                        ms = _side_from_arm_key(mk) or side
+                        mounts[ms] = _parse_mount_xyz(mv, a_cfg.get("tool_offset", tool_offset), a_cfg.get("lateral", 0.25 if ms == "left" else -0.25), home_lift)
+                if side not in mounts:
+                    mounts[side] = (
+                        float(a_cfg.get("tool_offset") if a_cfg.get("tool_offset") is not None else tool_offset),
+                        float(a_cfg.get("lateral") if a_cfg.get("lateral") is not None else (0.25 if side == "left" else -0.25)),
+                        home_lift,
+                    )
+                if isinstance(a_cfg.get("chains"), dict):
+                    for ck, cv in a_cfg["chains"].items():
+                        cs = _side_from_arm_key(ck) or side
+                        if isinstance(cv, (list, tuple)) and cv:
+                            chains[cs] = tuple(str(j) for j in cv)
+                elif isinstance(a_cfg.get("joints"), (list, tuple)) and a_cfg["joints"]:
+                    chains[side] = tuple(str(j) for j in a_cfg["joints"])
+        elif arms_cfg and isinstance(arms_cfg[0], dict):
+            arm0 = arms_cfg[0]
+            raw_mounts = arm0.get("mounts")
+            if isinstance(raw_mounts, dict):
+                mount_sides = {_side_from_arm_key(k): v for k, v in raw_mounts.items()}
+                mount_sides.pop(None, None)
+                if "left" in mount_sides and "right" in mount_sides:
+                    is_dual = True
+                    for s_key in ("left", "right"):
+                        mounts[s_key] = _parse_mount_xyz(
+                            mount_sides[s_key],
+                            tool_offset,
+                            abs(lateral) if s_key == "left" else -abs(lateral),
+                            home_lift,
+                        )
+            raw_chains = arm0.get("chains")
+            if isinstance(raw_chains, dict):
+                for ck, cv in raw_chains.items():
+                    cs = _side_from_arm_key(ck)
+                    if cs in ("left", "right") and isinstance(cv, (list, tuple)) and cv:
+                        chains[cs] = tuple(str(j) for j in cv)
+                if "left" in chains and "right" in chains:
+                    is_dual = True
+        g_arms = ((profile.get("gripper") or {}).get("arms")) if isinstance(profile.get("gripper"), dict) else None
+        if isinstance(g_arms, dict):
+            g_sides = {_side_from_arm_key(k): v for k, v in g_arms.items()}
+            g_sides.pop(None, None)
+            if "left" in g_sides and "right" in g_sides:
+                is_dual = True
+                for s_key in ("left", "right"):
+                    flange = g_sides[s_key].get("flange") if isinstance(g_sides[s_key], dict) else None
+                    if isinstance(flange, str) and flange:
+                        grippers[s_key] = flange
+        kin_groups = ((profile.get("kinematics") or {}).get("groups")) if isinstance(profile.get("kinematics"), dict) else None
+        if isinstance(kin_groups, dict):
+            has_lr = ({"L", "R"}.issubset(kin_groups) or {"left", "right"}.issubset(kin_groups)
+                      or {"left_arm", "right_arm"}.issubset(kin_groups))
+            if has_lr:
+                is_dual = True
+                for gk, gv in kin_groups.items():
+                    gs = _side_from_arm_key(gk)
+                    if gs in ("left", "right") and gs not in chains and isinstance(gv, dict) and gv.get("joints"):
+                        chains[gs] = tuple(str(j) for j in gv["joints"])
+
+    if isinstance(identity, dict):
+        id_grippers = _classify_dual_gripper_dict(identity.get("grippers"))
+        if id_grippers:
+            is_dual = True
+            for s_key, g_val in id_grippers.items():
+                raw_target = identity["grippers"][g_val]
+                if isinstance(raw_target, str) and raw_target:
+                    grippers.setdefault(s_key, raw_target)
+                else:
+                    grippers.setdefault(s_key, g_val)
+        id_mounts = identity.get("mounts")
+        if isinstance(id_mounts, dict):
+            m_sides = {_side_from_arm_key(k): v for k, v in id_mounts.items()}
+            m_sides.pop(None, None)
+            if "left" in m_sides and "right" in m_sides:
+                is_dual = True
+                for s_key in ("left", "right"):
+                    mounts[s_key] = _parse_mount_xyz(
+                        m_sides[s_key], tool_offset, 0.25 if s_key == "left" else -0.25, home_lift
+                    )
+        id_arms = identity.get("arms")
+        if isinstance(id_arms, dict):
+            a_sides = {_side_from_arm_key(k): v for k, v in id_arms.items()}
+            a_sides.pop(None, None)
+            if "left" in a_sides and "right" in a_sides:
+                is_dual = True
+                for s_key in ("left", "right"):
+                    mounts.setdefault(s_key, _parse_mount_xyz(a_sides[s_key], tool_offset, 0.25 if s_key == "left" else -0.25, home_lift))
+        elif isinstance(id_arms, (list, tuple)) and len(id_arms) >= 2:
+            s_found = {_side_from_arm_key(v if isinstance(v, str) else (v.get("side") or v.get("id") if isinstance(v, dict) else "")) for v in id_arms}
+            if {"left", "right"}.issubset(s_found) or len(id_arms) >= 2:
+                is_dual = True
+                for idx, item in enumerate(id_arms):
+                    if isinstance(item, dict):
+                        s_key = _side_from_arm_key(item.get("side") or item.get("id")) or ("left" if idx == 0 else "right")
+                        mounts.setdefault(s_key, _parse_mount_xyz(item, tool_offset, 0.25 if s_key == "left" else -0.25, home_lift))
+        id_joints = _detect_joint_arm_groups(identity.get("joints"))
+        if id_joints:
+            is_dual = True
+            for s_key, ch in id_joints.items():
+                chains.setdefault(s_key, ch)
+
+    if isinstance(robot_model, dict):
+        body_tree = robot_model.get("body") or {}
+        jts = body_tree.get("joints") or []
+        jt_by_id = {j.get("id"): j for j in jts if isinstance(j, dict) and j.get("id")}
+        state_vars = robot_model.get("state_vars") or {}
+        if "gripper_left" in state_vars and "gripper_right" in state_vars:
+            is_dual = True
+        if "L_mount" in jt_by_id and "R_mount" in jt_by_id:
+            is_dual = True
+            for s_key, jname in (("left", "L_mount"), ("right", "R_mount")):
+                if s_key not in mounts:
+                    orig = ((jt_by_id[jname].get("origin") or {}).get("value") or {}).get("p")
+                    if isinstance(orig, (list, tuple)) and len(orig) >= 2:
+                        mounts[s_key] = _parse_mount_xyz(orig, tool_offset, 0.25 if s_key == "left" else -0.25, home_lift)
+        # Only infer from raw URDF joint tree if there isn't a single-arm grid profile wrapping unused limbs
+        if not (profile is not None and len(profile.get("arms") or []) == 1 and not (profile["arms"][0].get("mounts")) and profile["arms"][0].get("model") == "grid"):
+            model_j = _detect_joint_arm_groups(list(jt_by_id.keys()))
+            if model_j:
+                is_dual = True
+                for s_key, ch in model_j.items():
+                    chains.setdefault(s_key, ch)
+
+    if is_dual:
+        lat_mag = abs(float(lateral)) if abs(float(lateral)) > 1e-4 else 0.25
+        mounts.setdefault("left", (float(tool_offset), lat_mag, float(home_lift)))
+        mounts.setdefault("right", (float(tool_offset), -lat_mag, float(home_lift)))
+        grippers.setdefault("left", "gripper_left")
+        grippers.setdefault("right", "gripper_right")
+    return is_dual, mounts, grippers, chains
+
+
+def _detect_dual_arm_from_header(header: dict) -> tuple[bool, dict[str, str], dict[str, tuple[str, ...]]]:
+    """Detect dual-arm capability dynamically from live Robot Port proprioception or sensor headers."""
+    if not isinstance(header, dict):
+        return False, {}, {}
+    grippers = header.get("grippers")
+    dual_g = _classify_dual_gripper_dict(grippers)
+    has_side_grip_keys = isinstance(header.get("gripper_left"), dict) and isinstance(header.get("gripper_right"), dict)
+    has_side_tcp_keys = ("tcp_left" in header and "tcp_right" in header) or (
+        isinstance(header.get("endpose"), dict) and "left" in header["endpose"] and "right" in header["endpose"]
+    )
+    has_side_hold_keys = ("holding_left" in header or "holding_right" in header)
+
+    # Single-gripper port guard (e.g. single-arm RBY1M exports unused left/right encoders alongside one gripper)
+    if (
+        isinstance(grippers, dict)
+        and len(grippers) == 1
+        and next(iter(grippers.keys())) == "gripper"
+        and not dual_g
+        and not has_side_grip_keys
+        and not has_side_tcp_keys
+        and not has_side_hold_keys
+    ):
+        return False, {}, {}
+
+    joint_groups = _detect_joint_arm_groups(header.get("joints"))
+    if dual_g or has_side_grip_keys or has_side_tcp_keys or has_side_hold_keys or joint_groups:
+        g_map = dict(dual_g)
+        if has_side_grip_keys:
+            g_map.setdefault("left", "gripper_left")
+            g_map.setdefault("right", "gripper_right")
+        elif "gripper_left" in header or "gripper_right" in header:
+            g_map.setdefault("left", "gripper_left")
+            g_map.setdefault("right", "gripper_right")
+        if joint_groups:
+            g_map.setdefault("left", "gripper_left")
+            g_map.setdefault("right", "gripper_right")
+        return True, g_map, joint_groups
+    return False, {}, {}
+
+
 def _steward_bot_template() -> dict:
     """Pure-Python ``steward-bot`` kinematic model dict (avoids importing ``mujoco``)."""
     ex = lambda v: {"exact": True, "value": v}
@@ -744,6 +1070,10 @@ class _BodySpec:
     selectable_arms: tuple[str, ...]
     grid_arm: GridArm | None = None
     profile: dict | None = None
+    is_dual_arm: bool = False
+    arm_mounts: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    arm_grippers: dict[str, str] = field(default_factory=dict)
+    arm_joints: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _build_body_spec(body: str, identity: dict | None, robot_model: dict | None = None) -> tuple[_BodySpec, dict]:
@@ -852,8 +1182,19 @@ def _build_body_spec(body: str, identity: dict | None, robot_model: dict | None 
             reach_min = max(reach_min, float(arm_decl["reach"][0]))
             reach_max = min(reach_max, float(arm_decl["reach"][1]))
 
-    fixed_base = bool(profile["base"].get("fixedRoot") or not profile["base"].get("mobile", True)) if profile else False
-    fixed_heading = bool(profile["base"].get("fixedHeading")) if profile else False
+    id_base = (identity or {}).get("base") or {}
+    if profile is not None:
+        fixed_base = bool(profile["base"].get("fixedRoot") or not profile["base"].get("mobile", True))
+        fixed_heading = bool(profile["base"].get("fixedHeading"))
+    elif isinstance(id_base, dict) and ("fixedRoot" in id_base or "mobile" in id_base or "fixedHeading" in id_base):
+        fixed_base = bool(id_base.get("fixedRoot") or not id_base.get("mobile", True))
+        fixed_heading = bool(id_base.get("fixedHeading", fixed_base))
+    elif str(body or "").lower().startswith("aloha-"):
+        fixed_base = True
+        fixed_heading = True
+    else:
+        fixed_base = False
+        fixed_heading = False
 
     gripper_link = next(
         (lk["id"] for lk in robot_model["body"]["links"]
@@ -867,7 +1208,10 @@ def _build_body_spec(body: str, identity: dict | None, robot_model: dict | None 
     home_lift = float(home_tcp.get("lift", travel_cfg.get("lift", min(lift_max - 0.02, max(lift_min, 0.35)))))
     home_lift = min(max(home_lift, lift_min), lift_max)
 
-    arms_sel: tuple[str, ...] = ("L", "R") if (profile and profile["arms"][0].get("mounts")) else ()
+    is_dual_arm, arm_mounts, arm_grippers, arm_joints = _extract_dual_arm_metadata(
+        profile, identity, robot_model, tool_offset, lateral, home_lift
+    )
+    arms_sel: tuple[str, ...] = ("L", "R") if is_dual_arm else ()
     spec = _BodySpec(
         embodiment=body,
         pivot=pivot,
@@ -889,6 +1233,10 @@ def _build_body_spec(body: str, identity: dict | None, robot_model: dict | None 
         selectable_arms=arms_sel,
         grid_arm=grid_arm,
         profile=profile,
+        is_dual_arm=is_dual_arm,
+        arm_mounts=arm_mounts,
+        arm_grippers=arm_grippers,
+        arm_joints=arm_joints,
     )
     return spec, robot_model
 
@@ -1290,7 +1638,8 @@ class UniversalEgoRuntime:
                 identity = link.identity()
             except Exception:
                 identity = None
-        self.spec, model = _build_body_spec(body, identity, robot_model=robot_model)
+        self._identity = dict(identity) if isinstance(identity, dict) else None
+        self.spec, model = _build_body_spec(body, self._identity, robot_model=robot_model)
         # Keep `.estimator.robot_model` for server.py EGoIdentity route builder
         self.estimator = type("_Est", (), {"robot_model": model})()
         self._joint_tree = self._index_joint_tree(model)
@@ -1306,6 +1655,23 @@ class UniversalEgoRuntime:
             "wrist_pitch": 0.0,
         }
         self.gripper_state: dict[str, Any] = {"state": None, "holding": False}
+        self.is_dual_arm: bool = bool(self.spec.is_dual_arm)
+        self.arm_mounts: dict[str, tuple[float, float, float]] = dict(self.spec.arm_mounts)
+        self.arm_grippers: dict[str, str] = dict(self.spec.arm_grippers)
+        self.arm_joints: dict[str, tuple[str, ...]] = {k: tuple(v) for k, v in self.spec.arm_joints.items()}
+        self.active_arm: str = "left"
+        self.holding_left: str | None = None
+        self.holding_right: str | None = None
+        self.gripper_states: dict[str, dict[str, Any]] = {
+            "left": {"state": None, "holding": False},
+            "right": {"state": None, "holding": False},
+        }
+        self._held_grasp_local_by_arm: dict[str, tuple[float, float] | None] = {"left": None, "right": None}
+        self._last_cmd_tcp_map: dict[str, np.ndarray] = {}
+        self._last_cmd_joints: dict[str, dict[str, float]] = {}
+        is_rt_port = isinstance(self._identity, dict) and str(self._identity.get("action") or "").startswith("RoboTwin")
+        self._dual_arm_cmd_mode: str = "joints_map" if is_rt_port else "tcp"
+        self._dual_grip_mode: str = "gripper_link" if is_rt_port else "auto"
         self.stamp: float = 0.0
         self.version: int = 0
 
@@ -1358,6 +1724,16 @@ class UniversalEgoRuntime:
         self.boot = uuid.uuid4().hex
         self.view = ViewLoop("direct-macro-view", self._render_stub_view)
 
+        # Best-effort proprioception probe so port-only dual-arm robots (e.g. aloha-viperx, RBY1M bimanual)
+        # advertise selectable_arms before server.py constructs EgoIdentity.
+        if not self.is_dual_arm and callable(getattr(self.link, "proprioception", None)):
+            try:
+                prop0 = self.link.proprioception()
+                if isinstance(prop0, dict):
+                    self._ingest_header(prop0)
+            except Exception:
+                pass
+
     # ------------------------------------------------------------------ setup helpers
     @staticmethod
     def _index_joint_tree(model: dict) -> tuple[dict[str, list[tuple[dict, str]]], str]:
@@ -1394,6 +1770,8 @@ class UniversalEgoRuntime:
     # ------------------------------------------------------------------ properties for server.py
     @property
     def selectable_arms(self) -> tuple[str, ...]:
+        if self.is_dual_arm:
+            return ("L", "R")
         return self.spec.selectable_arms
 
     @property
@@ -1537,6 +1915,151 @@ class UniversalEgoRuntime:
         self._ingest_header(prop)
         return prop
 
+    def _canon_arm(self, arm: Any = None) -> str:
+        norm = _normalize_arm_name(arm)
+        if norm in ("left", "right"):
+            return norm
+        return self.active_arm
+
+    def _arm_held(self, arm: str) -> str | None:
+        side = self._canon_arm(arm)
+        return self.holding_left if side == "left" else self.holding_right
+
+    def _set_arm_held(
+        self, arm: str | None, tid: str | None, grasp_local: tuple[float, float] | None = None
+    ) -> None:
+        if not self.is_dual_arm or arm is None:
+            self.held_id = tid
+            self._held_grasp_local = grasp_local
+            return
+        side = self._canon_arm(arm)
+        if side == "left":
+            self.holding_left = tid
+        else:
+            self.holding_right = tid
+        self._held_grasp_local_by_arm[side] = grasp_local
+        if tid is not None:
+            self.held_id = tid
+            self._held_grasp_local = grasp_local
+        else:
+            other = "right" if side == "left" else "left"
+            other_tid = self.holding_right if side == "left" else self.holding_left
+            self.held_id = other_tid
+            self._held_grasp_local = self._held_grasp_local_by_arm.get(other) if other_tid else None
+
+    def _arm_mount(self, arm: str | None = None) -> tuple[float, float, float]:
+        if self.is_dual_arm:
+            side = self._canon_arm(arm)
+            if side in self.arm_mounts:
+                return self.arm_mounts[side]
+        return (float(self.spec.tool_offset), float(self.spec.lateral), float(self.spec.home_lift))
+
+    def _arm_tool_offset(self, arm: str | None = None) -> float:
+        return float(self._arm_mount(arm)[0])
+
+    def _arm_lateral(self, arm: str | None = None) -> float:
+        return float(self._arm_mount(arm)[1])
+
+    def _extract_side_gripper(self, header: dict, arm: str) -> dict:
+        side = self._canon_arm(arm)
+        direct = header.get(f"gripper_{side}")
+        if isinstance(direct, dict):
+            return direct
+        grippers = header.get("grippers")
+        if isinstance(grippers, dict) and grippers:
+            cfg_key = self.arm_grippers.get(side)
+            if cfg_key and isinstance(grippers.get(cfg_key), dict):
+                return grippers[cfg_key]
+            preferred = (
+                ("left", "L", "L_link6", "fl_link6", "gripper_left", "left_gripper", "vx300s_left/gripper_link", "left_arm_gripper")
+                if side == "left"
+                else ("right", "R", "R_link6", "fr_link6", "gripper_right", "right_gripper", "vx300s_right/gripper_link", "right_arm_gripper")
+            )
+            for k in preferred:
+                if isinstance(grippers.get(k), dict):
+                    return grippers[k]
+            for k, v in grippers.items():
+                if _side_from_arm_key(k) == side and isinstance(v, dict):
+                    return v
+        return {}
+
+    def _is_arm_gripper_holding(self, arm: str) -> bool:
+        side = self._canon_arm(arm)
+        g = self.gripper_states.get(side) or {}
+        return self._is_holding_now(g)
+
+    def _select_arm_for_target(
+        self,
+        target_xyz: Any = None,
+        requested_arm: str | None = "auto",
+        *,
+        action: str | None = None,
+        base_odom: dict | None = None,
+    ) -> str:
+        """Choose ``'left'`` or ``'right'`` by explicit request, holding state, and mount proximity."""
+        norm = _normalize_arm_name(requested_arm)
+        if norm in ("left", "right"):
+            return norm
+        if norm is None:
+            raise ValueError(f"unknown arm {requested_arm!r}; expected 'left', 'right', 'L', 'R', or 'auto'")
+        if not self.is_dual_arm:
+            return self.active_arm
+
+        left_held = (self.holding_left is not None) or self._is_arm_gripper_holding("left")
+        right_held = (self.holding_right is not None) or self._is_arm_gripper_holding("right")
+        if action in ("pick", "open", "close", "press", "wipe"):
+            if left_held and not right_held:
+                return "right"
+            if right_held and not left_held:
+                return "left"
+        elif action in ("place", "pour"):
+            if left_held and not right_held:
+                return "left"
+            if right_held and not left_held:
+                return "right"
+
+        if target_xyz is not None and len(target_xyz) >= 2:
+            odom = self.odometry if base_odom is None else base_odom
+            bx = float(odom.get("x", 0.0))
+            by = float(odom.get("y", 0.0))
+            byaw = float(odom.get("yaw", 0.0))
+            dx, dy = float(target_xyz[0]) - bx, float(target_xyz[1]) - by
+            c, s = math.cos(byaw), math.sin(byaw)
+            lx = c * dx + s * dy
+            ly = -s * dx + c * dy
+            ml = self._arm_mount("left")
+            mr = self._arm_mount("right")
+            if len(target_xyz) >= 3:
+                tz = float(target_xyz[2])
+                dl = math.sqrt((lx - ml[0]) ** 2 + (ly - ml[1]) ** 2 + (tz - ml[2]) ** 2)
+                dr = math.sqrt((lx - mr[0]) ** 2 + (ly - mr[1]) ** 2 + (tz - mr[2]) ** 2)
+            else:
+                dl = math.hypot(lx - ml[0], ly - ml[1])
+                dr = math.hypot(lx - mr[0], ly - mr[1])
+            return "left" if dl <= dr + 1e-9 else "right"
+        return self.active_arm
+
+    def _activate_dual_arm(self, grip_map: dict[str, str], joint_map: dict[str, tuple[str, ...]]) -> None:
+        """Promote runtime to dual-arm dynamically when live proprioception reveals two arms."""
+        if not self.is_dual_arm:
+            self.is_dual_arm = True
+            lat_mag = abs(float(self.spec.lateral)) if abs(float(self.spec.lateral)) > 1e-4 else 0.25
+            self.arm_mounts.setdefault("left", (float(self.spec.tool_offset), lat_mag, float(self.spec.home_lift)))
+            self.arm_mounts.setdefault("right", (float(self.spec.tool_offset), -lat_mag, float(self.spec.home_lift)))
+            if self.held_id is not None and self.holding_left is None and self.holding_right is None:
+                if self.active_arm == "right":
+                    self.holding_right = self.held_id
+                else:
+                    self.holding_left = self.held_id
+        for side, g_key in grip_map.items():
+            if side in ("left", "right") and g_key:
+                self.arm_grippers.setdefault(side, g_key)
+        for side, ch in joint_map.items():
+            if side in ("left", "right") and ch:
+                self.arm_joints.setdefault(side, ch)
+        self.arm_grippers.setdefault("left", "gripper_left")
+        self.arm_grippers.setdefault("right", "gripper_right")
+
     def _ingest_header(self, header: dict) -> None:
         with self._lock:
             if "stamp" in header and math.isfinite(float(header["stamp"])):
@@ -1551,6 +2074,40 @@ class UniversalEgoRuntime:
             if isinstance(header.get("joints"), dict):
                 self.joints = {k: float(v) for k, v in header["joints"].items()
                                if isinstance(v, (int, float)) and math.isfinite(float(v))}
+            detected_dual, grip_map, joint_map = _detect_dual_arm_from_header(header)
+            if detected_dual:
+                self._activate_dual_arm(grip_map, joint_map)
+            elif self.is_dual_arm and joint_map:
+                for side, ch in joint_map.items():
+                    self.arm_joints.setdefault(side, ch)
+
+            if self.is_dual_arm:
+                for side in ("left", "right"):
+                    g_side = self._extract_side_gripper(header, side)
+                    if g_side:
+                        self.gripper_states[side] = dict(g_side)
+                        if g_side.get("holding") is False and g_side.get("state") == "open":
+                            if side == "left" and self.holding_left is not None:
+                                self.holding_left = None
+                                self._held_grasp_local_by_arm["left"] = None
+                            elif side == "right" and self.holding_right is not None:
+                                self.holding_right = None
+                                self._held_grasp_local_by_arm["right"] = None
+                act = self.gripper_states.get(self.active_arm) or {}
+                any_h = any(self._is_holding_now(self.gripper_states[s]) for s in ("left", "right"))
+                any_c = any(self.gripper_states[s].get("state") == "closed" for s in ("left", "right"))
+                self.gripper_state = {
+                    **act,
+                    "state": act.get("state") or ("closed" if any_c else "open"),
+                    "holding": any_h,
+                }
+                if self.holding_left is None and self.holding_right is None:
+                    self.held_id = None
+                    self._held_grasp_local = None
+                else:
+                    self.held_id = self.holding_left if (self.active_arm == "left" and self.holding_left) else (self.holding_right or self.holding_left)
+                return
+
             grippers = header.get("grippers") or {}
             grip = grippers.get(self.spec.gripper_link) or grippers.get("gripper") or header.get("gripper") or {}
             if isinstance(grip, dict):
@@ -1571,42 +2128,123 @@ class UniversalEgoRuntime:
         }
         return out
 
-    def _tcp_map_pos(self, header: dict | None = None) -> np.ndarray:
-        """Current TCP [x, y, z] in Steward map frame from planar virtual joints + odometry."""
+    def _arm_flange_link_and_bias(self, arm: str) -> tuple[str | None, list[float]]:
+        """Locate the URDF flange link id and local TCP bias for FK/IK when available."""
+        side = self._canon_arm(arm)
+        short = "L" if side == "left" else "R"
+        link_ids = {lk["id"] for lk in (self.estimator.robot_model.get("body", {}).get("links") or [])}
+        cands = (
+            f"model/{'fl' if side == 'left' else 'fr'}_link6",
+            f"{'fl' if side == 'left' else 'fr'}_link6",
+            f"model/{short}_link6",
+            f"{short}_link6",
+            self.arm_grippers.get(side, ""),
+            f"model/{self.arm_grippers.get(side, '')}",
+        )
+        link_id = next((c for c in cands if c and c in link_ids), None)
+        bias = [0.0, 0.0, 0.0]
+        if link_id is not None and self.spec.profile:
+            arm0 = (self.spec.profile.get("arms") or [{}])[0]
+            fl = arm0.get("flange") or {}
+            gb = float(fl.get("grasp_bias_m") or 0.0)
+            ap = fl.get("approach_in_link") or [1.0, 0.0, 0.0]
+            if gb > 0.0 and len(ap) == 3:
+                bias = [float(ap[0]) * gb, float(ap[1]) * gb, float(ap[2]) * gb]
+        return link_id, bias
+
+    @staticmethod
+    def _parse_tcp_field(raw: Any, odom: dict) -> np.ndarray | None:
+        """Parse an explicit TCP vector / dict / 4x4 matrix from a Robot Port header."""
+        if isinstance(raw, dict):
+            p = raw.get("p") or raw.get("pos") or raw.get("position")
+            if isinstance(p, (list, tuple)) and len(p) >= 3:
+                return np.array([float(p[0]), float(p[1]), float(p[2])], dtype=float)
+            return None
+        if isinstance(raw, (list, tuple, np.ndarray)):
+            arr = np.asarray(raw, dtype=float)
+            if arr.shape == (4, 4):
+                bx, by = float(odom.get("x", 0.0)), float(odom.get("y", 0.0))
+                byaw = float(odom.get("yaw", 0.0))
+                p_world = pose_compose({"p": [bx, by, 0.0], "q": quat_from_yaw(byaw)}, {"p": arr[:3, 3].tolist(), "q": [1.0, 0.0, 0.0, 0.0]})["p"]
+                return np.asarray(p_world, dtype=float)
+            flat = arr.ravel()
+            if len(flat) >= 3:
+                return np.asarray(flat[:3], dtype=float)
+        return None
+
+    def _tcp_map_pos(self, header: dict | None = None, *, arm: str | None = None) -> np.ndarray:
+        """Current TCP [x, y, z] in Steward map frame from live encoders or TCP telemetry."""
         if header is not None:
             odom = header.get("odometry") or self.odometry
-            vj = self._virtual_joints(header.get("joints") or self.joints)
+            raw_j = header.get("joints") if isinstance(header.get("joints"), dict) else self.joints
         else:
             odom = self.odometry
-            vj = self._virtual_joints(self.joints)
+            raw_j = self.joints
+
+        side = self._canon_arm(arm) if self.is_dual_arm else None
+        if side is not None and header is not None and f"tcp_{side}" in header:
+            parsed = self._parse_tcp_field(header[f"tcp_{side}"], odom)
+            if parsed is not None:
+                return parsed
+
         yaw = float(odom.get("yaw", 0.0))
         c, s = math.cos(yaw), math.sin(yaw)
-        r = self.spec.tool_offset + vj["reach"]
-        lat = self.spec.lateral
+        if side is not None:
+            # Prefer arm-specific FK chain when arm encoders are reported in joints
+            chain = self.arm_joints.get(side) or ()
+            flange_id, bias = self._arm_flange_link_and_bias(side)
+            if flange_id is not None and chain and sum(1 for jn in chain if jn in raw_j) >= min(3, len(chain)):
+                poses = self._link_poses(joints=raw_j, odometry=odom)
+                if flange_id in poses:
+                    tcp_p = pose_compose(poses[flange_id], {"p": bias, "q": [1.0, 0.0, 0.0, 0.0]})["p"]
+                    return np.asarray(tcp_p, dtype=float)
+            # Arm-specific planar keys (reach_left/lift_left) if supplied
+            if f"reach_{side}" in raw_j and f"lift_{side}" in raw_j:
+                r_s = self._arm_tool_offset(side) + float(raw_j[f"reach_{side}"])
+                lat_s = self._arm_lateral(side)
+                return np.array([
+                    float(odom.get("x", 0.0)) + c * r_s - s * lat_s,
+                    float(odom.get("y", 0.0)) + s * r_s + c * lat_s,
+                    float(raw_j[f"lift_{side}"]),
+                ], float)
+            if side in self._last_cmd_tcp_map and "reach" not in raw_j:
+                return self._last_cmd_tcp_map[side].copy()
+
+        vj = self._virtual_joints(raw_j)
+        tool_off = self._arm_tool_offset(side)
+        lat = self._arm_lateral(side)
+        r = tool_off + vj["reach"]
         px = float(odom.get("x", 0.0)) + c * r - s * lat
         py = float(odom.get("y", 0.0)) + s * r + c * lat
         pz = vj["lift"]
         return np.array([px, py, pz], float)
 
     def _target_to_planar(self, tx: float, ty: float, tz: float,
-                          base_xy: tuple[float, float] | None = None) -> tuple[float, float, float]:
+                          base_xy: tuple[float, float] | None = None,
+                          *, arm: str | None = None) -> tuple[float, float, float]:
         """Convert Steward map-frame target (tx, ty, tz) to ``(heading, reach, lift)``."""
         bx, by = (self.odometry["x"], self.odometry["y"]) if base_xy is None else base_xy
         dx, dy = float(tx) - bx, float(ty) - by
         dist = math.hypot(dx, dy)
-        lat = self.spec.lateral
+        tool_off = self._arm_tool_offset(arm)
+        lat = self._arm_lateral(arm)
         if self.fixed_heading:
             heading = self.odometry["yaw"]
             c, s = math.cos(heading), math.sin(heading)
             r_eff = c * dx + s * dy
-            reach = r_eff - self.spec.tool_offset
+            if self.is_dual_arm:
+                lat_err = (-s * dx + c * dy) - lat
+                fwd = r_eff - tool_off
+                reach = math.hypot(fwd, lat_err) if fwd >= -0.02 else fwd
+            else:
+                reach = r_eff - tool_off
         elif dist > abs(lat) + 1e-4:
             r_eff = math.sqrt(max(0.0, dist * dist - lat * lat))
             heading = wrap_angle(math.atan2(dy, dx) - math.atan2(lat, max(r_eff, 1e-6)))
-            reach = r_eff - self.spec.tool_offset
+            reach = r_eff - tool_off
         else:
             heading = self.odometry["yaw"] if dist < 1e-4 else wrap_angle(math.atan2(dy, dx))
-            reach = max(0.0, dist - self.spec.tool_offset)
+            reach = max(0.0, dist - tool_off)
         return heading, reach, float(tz)
 
     def _clamp_reach_lift(self, reach: float, lift: float) -> tuple[float, float]:
@@ -1646,12 +2284,13 @@ class UniversalEgoRuntime:
         *,
         min_lift: float | None = None,
         prefer_lift_weight: float = 3.0,
+        arm: str | None = None,
     ) -> tuple[float, float, float]:
         """Keep approach/carry poses inside ``grid_arm`` when extended XY reaches exceed ceiling lift."""
         l_tgt = min(max(float(target_lift), self.spec.lift_min), self.spec.lift_max)
         if self.spec.grid_arm is None:
             return float(tx), float(ty), l_tgt
-        heading, r_tgt, _ = self._target_to_planar(tx, ty, l_tgt)
+        heading, r_tgt, _ = self._target_to_planar(tx, ty, l_tgt, arm=arm)
         r_tgt = min(max(r_tgt, self.spec.reach_min), self.spec.reach_max)
         if self.spec.grid_arm.reachable(l_tgt, r_tgt):
             return float(tx), float(ty), l_tgt
@@ -1669,9 +2308,10 @@ class UniversalEgoRuntime:
         else:
             r_c, l_c = best[1], best[2]
         c, s = math.cos(heading), math.sin(heading)
-        r_eff = self.spec.tool_offset + r_c
+        r_eff = self._arm_tool_offset(arm) + r_c
+        lat = self._arm_lateral(arm)
         bx, by = self.odometry["x"], self.odometry["y"]
-        return float(bx + c * r_eff - s * self.spec.lateral), float(by + s * r_eff + c * self.spec.lateral), float(l_c)
+        return float(bx + c * r_eff - s * lat), float(by + s * r_eff + c * lat), float(l_c)
 
     def _check_envelope(self, reach: float, lift: float, margin: float = 0.035) -> list[str]:
         issues: list[str] = []
@@ -1691,8 +2331,16 @@ class UniversalEgoRuntime:
                 )
         return issues
 
-    def _is_holding_now(self, grip: dict | None = None) -> bool:
-        g = self.gripper_state if grip is None else grip
+    def _is_holding_now(self, grip: dict | None = None, *, arm: str | None = None) -> bool:
+        if grip is not None:
+            g = grip
+        elif self.is_dual_arm:
+            if arm is not None:
+                g = self.gripper_states.get(self._canon_arm(arm)) or {}
+            else:
+                return any(self._is_holding_now(self.gripper_states[s]) for s in ("left", "right"))
+        else:
+            g = self.gripper_state
         if g.get("holding") is True:
             return True
         if g.get("holding") is False:
@@ -1702,6 +2350,14 @@ class UniversalEgoRuntime:
             gap = sum(abs(float(x)) for x in fq)
             return gap > FINGER_HOLD_GAP_M
         return False
+
+    def _arm_holding_check(self, grip: dict | None = None, arm: str | None = None) -> bool:
+        """Check per-arm holding while keeping ``_is_holding_now(grip=None)`` positional signature intact for monkeypatches."""
+        if grip is not None:
+            return bool(self._is_holding_now(grip))
+        if self.is_dual_arm and arm is not None:
+            return bool(self._is_holding_now(self.gripper_states.get(self._canon_arm(arm)) or {}))
+        return bool(self._is_holding_now())
 
     # ------------------------------------------------------------------ SAM 3 + RGB-D perception
     def _prompt_vocab(self) -> dict[str, str]:
@@ -4752,17 +5408,48 @@ class UniversalEgoRuntime:
             obj["roleConfidence"] = round(float(conf), 3)
         return self._annotate_relative_sizes(objects)
 
+    def _dual_holding_snapshot(self) -> tuple[bool, bool, bool]:
+        left_h = bool(self.holding_left is not None or self._is_holding_now(self.gripper_states.get("left")))
+        right_h = bool(self.holding_right is not None or self._is_holding_now(self.gripper_states.get("right")))
+        any_h = bool(left_h or right_h or self.held_id is not None)
+        return any_h, left_h, right_h
+
     def summary(self) -> dict:
         with self._lock:
             objs = [self._obj_to_summary(obj, self.stamp) for obj in self.objects.values()]
             self._assign_roles(objs)
             job = self.current_job.to_dict() if self.current_job else None
             vj = {k: round(float(v), 3) for k, v in self._virtual_joints().items()}
-            holding_by_grip = {self.spec.gripper_link: self.held_id} if self.held_id else {}
-            res = {
-                "version": self.version,
-                "t": round(self.stamp, 3),
-                "self": {
+            if self.is_dual_arm:
+                any_h, left_h, right_h = self._dual_holding_snapshot()
+                holding_by_grip = {
+                    k: v
+                    for k, v in (
+                        (self.arm_grippers.get("left", "gripper_left"), self.holding_left),
+                        (self.arm_grippers.get("right", "gripper_right"), self.holding_right),
+                    )
+                    if v is not None
+                }
+                self_block: dict[str, Any] = {
+                    **self._base_view(),
+                    "x": round(self.odometry["x"], 3),
+                    "y": round(self.odometry["y"], 3),
+                    "yawDeg": round(math.degrees(self.odometry["yaw"]), 1),
+                    "holding": self.held_id,
+                    "holdingByGripper": holding_by_grip,
+                    "holdingLeft": self.holding_left,
+                    "holdingRight": self.holding_right,
+                    "activeArm": self.active_arm,
+                    "gripper": {
+                        "holding": any_h,
+                        "left_holding": left_h,
+                        "right_holding": right_h,
+                    },
+                    "joints": vj,
+                }
+            else:
+                holding_by_grip = {self.spec.gripper_link: self.held_id} if self.held_id else {}
+                self_block = {
                     **self._base_view(),
                     "x": round(self.odometry["x"], 3),
                     "y": round(self.odometry["y"], 3),
@@ -4770,7 +5457,11 @@ class UniversalEgoRuntime:
                     "holding": self.held_id,
                     "holdingByGripper": holding_by_grip,
                     "joints": vj,
-                },
+                }
+            res = {
+                "version": self.version,
+                "t": round(self.stamp, 3),
+                "self": self_block,
                 "objects": objs,
                 "dropped": list(self.dropped_records[-20:]),
                 "currentSkill": job,
@@ -4786,13 +5477,38 @@ class UniversalEgoRuntime:
 
     def ego_state(self) -> SceneState:
         with self._lock:
+            if self.is_dual_arm:
+                any_h, left_h, right_h = self._dual_holding_snapshot()
+                l_state = (self.gripper_states.get("left") or {}).get("state") or ("closed" if left_h else "open")
+                r_state = (self.gripper_states.get("right") or {}).get("state") or ("closed" if right_h else "open")
+                all_state = "closed" if (l_state == "closed" or r_state == "closed") else "open"
+                self_vars = {
+                    "gripper": Est(
+                        value={
+                            "state": all_state,
+                            "holding": any_h,
+                            "left_holding": left_h,
+                            "right_holding": right_h,
+                            "left_held": self.holding_left,
+                            "right_held": self.holding_right,
+                        },
+                        t=self.stamp,
+                    ),
+                    "gripper_left": Est(value=l_state, t=self.stamp),
+                    "gripper_right": Est(value=r_state, t=self.stamp),
+                    "holding": Est(value=any_h, t=self.stamp),
+                    "left_holding": Est(value=left_h, t=self.stamp),
+                    "right_holding": Est(value=right_h, t=self.stamp),
+                }
+            else:
+                self_vars = {"gripper": Est(value=self.gripper_state.get("state") or "open", t=self.stamp)}
             me = Entity(
                 id=SELF_ID,
                 role="robot",
                 category=exact(self.spec.embodiment),
                 pose=Est(value=self._base_pose(), t=self.stamp),
                 body=RigidTree(root=exact("planar"), links=[], joints=[]),
-                state_vars={"gripper": Est(value=self.gripper_state.get("state") or "open", t=self.stamp)},
+                state_vars=self_vars,
             )
             entities = [me]
             relations = []
@@ -4819,7 +5535,20 @@ class UniversalEgoRuntime:
                 ))
                 if obj.on is not None:
                     relations.append(Relation("supported-by", {"entity": obj.id}, {"entity": obj.on}, derived=True))
-                if obj.id == self.held_id:
+                if self.is_dual_arm:
+                    if obj.id == self.holding_left:
+                        relations.append(Relation(
+                            "attached", {"entity": obj.id},
+                            {"entity": SELF_ID, "link": self.arm_grippers.get("left", "gripper_left")},
+                            derived=True,
+                        ))
+                    if obj.id == self.holding_right and obj.id != self.holding_left:
+                        relations.append(Relation(
+                            "attached", {"entity": obj.id},
+                            {"entity": SELF_ID, "link": self.arm_grippers.get("right", "gripper_right")},
+                            derived=True,
+                        ))
+                elif obj.id == self.held_id:
                     relations.append(Relation("attached", {"entity": obj.id},
                                               {"entity": SELF_ID, "link": self.spec.gripper_link}, derived=True))
             return SceneState(mode="ego", stamp=self.stamp, version=self.version, self_id=SELF_ID,
@@ -5333,6 +6062,12 @@ class UniversalEgoRuntime:
         req = request if isinstance(request, dict) else {}
         if "owner" in req:
             self._check_control(req.get("owner"))
+        raw_arm = req.get("arm", "auto")
+        arm: str | None = None
+        if raw_arm is not None and _normalize_arm_name(raw_arm) is None:
+            raise ValueError(f"unknown arm {raw_arm!r}; expected 'left', 'right', 'L', 'R', or 'auto'")
+        if self.is_dual_arm:
+            arm = self._select_arm_for_target(None, requested_arm=raw_arm, action="move_tcp_delta")
         if not any(k in req for k in ("dx", "dy", "dz")):
             raise ValueError("at least one of dx, dy, dz is required")
         vals: dict[str, float] = {}
@@ -5358,8 +6093,10 @@ class UniversalEgoRuntime:
         with self._motion_lock:
             self._stop_event.clear()
             try:
+                if arm is not None:
+                    self.active_arm = arm
                 hdr0 = self._read_proprio()
-                tcp_before = self._tcp_map_pos(hdr0)
+                tcp_before = self._tcp_map_pos(hdr0, arm=arm)
                 vj = self._virtual_joints(hdr0.get("joints") or self.joints)
                 tx = float(tcp_before[0]) + dx
                 ty = float(tcp_before[1]) + dy
@@ -5372,12 +6109,13 @@ class UniversalEgoRuntime:
                     tol=tol,
                     allow_base_drive=False,
                     step_m=0.05,
+                    arm=arm,
                 )
-                tcp_after = self._tcp_map_pos(self._read_proprio())
+                tcp_after = self._tcp_map_pos(self._read_proprio(), arm=arm)
             except (_EpisodeEnded, _SkillAborted) as exc:
                 raise RuntimeError(str(exc)) from None
         delta_achieved = [round(float(a - b), 4) for a, b in zip(tcp_after, tcp_before)]
-        return {
+        res = {
             "ok": bool(ok),
             "contact_stopped": bool(contact_stopped),
             "delta_requested": [round(dx, 4), round(dy, 4), round(dz, 4)],
@@ -5386,6 +6124,9 @@ class UniversalEgoRuntime:
             "tcp_after": [round(float(v), 4) for v in tcp_after],
             "stamp": round(float(self.stamp), 3),
         }
+        if self.is_dual_arm and arm is not None:
+            res["arm"] = arm
+        return res
 
     def _gripper_pose(self, packet: dict) -> dict:
         pkt = dict(packet)
@@ -5404,7 +6145,12 @@ class UniversalEgoRuntime:
         }
         raw_ref = str(pkt.get("reference_camera") or self._primary_camera)
         vj = self._virtual_joints(raw_enc)
-        res = compute_gripper_pose(self.estimator.robot_model, pkt, self.spec.gripper_link, vj)
+        link_name = self.spec.gripper_link
+        if self.is_dual_arm:
+            cand_link, _ = self._arm_flange_link_and_bias(self.active_arm)
+            if cand_link is not None:
+                link_name = cand_link
+        res = compute_gripper_pose(self.estimator.robot_model, pkt, link_name, vj)
         raw_g2c = res.get("gripper_to_camera") or {}
         g2c = {_sanitize_camera_id(cid): _clean_rigid_transform(mat) for cid, mat in raw_g2c.items()}
         if "head_camera" not in g2c and g2c:
@@ -6153,6 +6899,7 @@ class UniversalEgoRuntime:
         target_z: float | None = None,
         normal_xy: tuple[float, float] | None = None,
         prefer_standoff: bool = False,
+        arm: str | None = None,
     ) -> tuple[float, float, float]:
         """Choose a base ``(x, y, yaw)`` placing ``(tx, ty)`` inside reach while avoiding support footprints."""
         if self.fixed_base:
@@ -6161,6 +6908,8 @@ class UniversalEgoRuntime:
         dx, dy = float(tx) - bx, float(ty) - by
         dist = math.hypot(dx, dy)
         supports = self._support_footprints_xy()
+        tool_off = self._arm_tool_offset(arm)
+        lat = self._arm_lateral(arm)
 
         work_r_min = max(self.spec.reach_min + 0.08, 0.14)
         work_r_max = min(self.spec.reach_max - 0.04, 0.72)
@@ -6173,11 +6922,11 @@ class UniversalEgoRuntime:
         if work_r_max < work_r_min:
             work_r_min, work_r_max = self.spec.reach_min, max(self.spec.reach_min, self.spec.reach_max - 0.04)
 
-        eff_min = self.spec.tool_offset + max(self.spec.reach_min + 0.03, 0.08)
-        eff_max = self.spec.tool_offset + min(work_r_max, self.spec.reach_max - 0.04)
+        eff_min = tool_off + max(self.spec.reach_min + 0.03, 0.08)
+        eff_max = tool_off + min(work_r_max, self.spec.reach_max - 0.04)
         l_target = self.spec.home_lift if target_z is None else float(target_z)
         if not prefer_standoff and eff_min <= dist <= eff_max:
-            heading, reach, lift = self._target_to_planar(tx, ty, l_target)
+            heading, reach, lift = self._target_to_planar(tx, ty, l_target, arm=arm)
             r_c, l_c = self._clamp_reach_lift(reach, lift)
             cur_yaw = float(self.odometry.get("yaw", 0.0))
             in_place_ok = self._base_clears_supports(bx, by, heading, supports, clearance=0.04, rotation_safe=True) or (
@@ -6189,7 +6938,7 @@ class UniversalEgoRuntime:
                 return bx, by, heading
 
         if prefer_standoff and 0.59 <= dist <= 0.72:
-            heading, reach, lift = self._target_to_planar(tx, ty, l_target)
+            heading, reach, lift = self._target_to_planar(tx, ty, l_target, arm=arm)
             aligned = True
             if normal_xy is not None:
                 nx, ny = float(normal_xy[0]), float(normal_xy[1])
@@ -6207,11 +6956,11 @@ class UniversalEgoRuntime:
         stand_lo = 0.62 if (not self.fixed_base and self.spec.grid_arm is not None) else 0.59
         stand_hi = 0.67 if (not self.fixed_base and self.spec.grid_arm is not None) else 0.64
         opt_stand = min(
-            max(stand_lo, self.spec.tool_offset + work_r_min),
+            max(stand_lo, tool_off + work_r_min),
             min(stand_hi, eff_max),
         )
-        if opt_stand < self.spec.tool_offset + self.spec.reach_min:
-            opt_stand = self.spec.tool_offset + 0.5 * (self.spec.reach_min + max(self.spec.reach_min, self.spec.reach_max - 0.04))
+        if opt_stand < tool_off + self.spec.reach_min:
+            opt_stand = tool_off + 0.5 * (self.spec.reach_min + max(self.spec.reach_min, self.spec.reach_max - 0.04))
 
         if normal_xy is not None:
             nx, ny = float(normal_xy[0]), float(normal_xy[1])
@@ -6260,7 +7009,6 @@ class UniversalEgoRuntime:
                     math.pi,
                 )
 
-        lat = self.spec.lateral
         nom_c, nom_s = math.cos(yaw_nom), math.sin(yaw_nom)
         nom_dock = (
             float(tx) - nom_c * opt_stand + nom_s * lat,
@@ -6294,7 +7042,7 @@ class UniversalEgoRuntime:
                     dy_c = float(ty) - ss * stand_c - cc * lat
                     if not self._base_clears_supports(dx_c, dy_c, yaw_c, supports, clearance=clr_req, rotation_safe=rot_safe):
                         continue
-                    _, r_try, l_try = self._target_to_planar(tx, ty, l_target, base_xy=(dx_c, dy_c))
+                    _, r_try, l_try = self._target_to_planar(tx, ty, l_target, base_xy=(dx_c, dy_c), arm=arm)
                     if r_try > self.spec.reach_max - 0.04 + 1e-4 or r_try < self.spec.reach_min - 1e-4:
                         continue
                     r_c, l_c = self._clamp_reach_lift(r_try, l_try)
@@ -6310,7 +7058,7 @@ class UniversalEgoRuntime:
         # If target sits deep over a large tabletop so no dock fully clears all OBBs, pick maximum-standoff
         # valid pose inside reach_max - 0.015 maximizing base clearance from furniture OBBs.
         hl, hw, ox_b, oy_b, _ = self._base_footprint_2d()
-        eff_hard_max = self.spec.tool_offset + min(self.spec.reach_max - 0.015, 0.74)
+        eff_hard_max = tool_off + min(self.spec.reach_max - 0.015, 0.74)
         fb_stands = list(dict.fromkeys([*cand_stands, eff_hard_max]))
         best_fb: tuple[float, float, float] | None = None
         best_fb_score: tuple[float, float] = (-math.inf, -math.inf)
@@ -6320,7 +7068,7 @@ class UniversalEgoRuntime:
             for stand_c in fb_stands:
                 dx_c = float(tx) - cc * stand_c + ss * lat
                 dy_c = float(ty) - ss * stand_c - cc * lat
-                _, r_try, l_try = self._target_to_planar(tx, ty, l_target, base_xy=(dx_c, dy_c))
+                _, r_try, l_try = self._target_to_planar(tx, ty, l_target, base_xy=(dx_c, dy_c), arm=arm)
                 if r_try > self.spec.reach_max - 0.015 + 1e-4 or r_try < self.spec.reach_min - 1e-4:
                     continue
                 r_c, l_c = self._clamp_reach_lift(r_try, l_try)
@@ -6438,6 +7186,7 @@ class UniversalEgoRuntime:
         obj: _TrackedObject,
         *,
         base_xy: tuple[float, float] | None = None,
+        arm: str | None = None,
     ) -> tuple[float, float, float, float, bool]:
         """Choose ``(gx, gy, gz, wrist_yaw, is_rim_grasp)`` from live RGB-D points.
 
@@ -6616,7 +7365,7 @@ class UniversalEgoRuntime:
                 gz = min(gz, rim_z - 0.005)
             gz = min(max(gz, self.spec.lift_min), self.spec.lift_max)
 
-            heading, _, _ = self._target_to_planar(rx, ry, gz, base_xy=(bx, by))
+            heading, _, _ = self._target_to_planar(rx, ry, gz, base_xy=(bx, by), arm=arm)
             if rad_d > 1e-4:
                 phi_rad = math.atan2(rad_dy, rad_dx)
             else:
@@ -6643,7 +7392,7 @@ class UniversalEgoRuntime:
             gz = max(bottom_z + 0.008, min(z_pref, top_z - 0.008))
         gz = min(max(gz, self.spec.lift_min), self.spec.lift_max)
         if self.spec.grid_arm is not None:
-            _, r_g, _ = self._target_to_planar(cx, cy, gz, base_xy=(bx, by))
+            _, r_g, _ = self._target_to_planar(cx, cy, gz, base_xy=(bx, by), arm=arm)
             if not self.spec.grid_arm.reachable(gz, r_g):
                 lowered = False
                 for dz_step in (0.005, 0.010, 0.015):
@@ -6665,7 +7414,7 @@ class UniversalEgoRuntime:
             and eff_long >= 1.50 * max(eff_short, 0.02)
         )
         if eff_short <= 0.105 and (span_xy > jaw_thresh or aspect_elongated):
-            heading, _, _ = self._target_to_planar(cx, cy, gz, base_xy=(bx, by))
+            heading, _, _ = self._target_to_planar(cx, cy, gz, base_xy=(bx, by), arm=arm)
             yaw_ref = torso_yaw if upright_torso_used else obj.yaw
             c1 = wrap_angle(yaw_ref - heading)
             c2 = wrap_angle(yaw_ref + math.pi - heading)
@@ -7213,7 +7962,8 @@ class UniversalEgoRuntime:
         return hx, hy, hz, nx, ny
 
     def _free_spot_on(self, support: _TrackedObject, held_size: np.ndarray,
-                      offset: list[float] | None, clearance: float = 0.015) -> tuple[float, float]:
+                      offset: list[float] | None, clearance: float = 0.015,
+                      *, held_id_override: str | None = None) -> tuple[float, float]:
         if offset is not None:
             ox, oy = float(offset[0]), float(offset[1])
             c, s = math.cos(support.yaw), math.sin(support.yaw)
@@ -7222,8 +7972,9 @@ class UniversalEgoRuntime:
             return float(support.center[0]), float(support.center[1])
         # Search small candidate offsets on a larger surface avoiding objects resting on it
         with self._lock:
+            held_set = {x for x in (self.held_id, self.holding_left, self.holding_right, held_id_override) if x is not None}
             occupants = [o for o in self.objects.values()
-                         if o.id != support.id and o.id != self.held_id
+                         if o.id != support.id and o.id not in held_set
                          and (o.on == support.id or abs(o.bottom_z - support.top_z) < 0.08)]
         margin = 0.04 + 0.5 * float(max(held_size[0], held_size[1]))
         hx = max(0.0, float(support.size[0]) / 2.0 - margin)
@@ -7316,6 +8067,10 @@ class UniversalEgoRuntime:
             blockers: list[dict] = []
             plan: dict[str, Any] = {"skill": skill}
             risk = 0.05
+            raw_arm = params.get("arm", "auto")
+            norm_arm_req = _normalize_arm_name(raw_arm)
+            if params.get("arm") is not None and norm_arm_req is None:
+                issues.append(f"unknown arm {raw_arm!r}; expected 'left', 'right', 'L', 'R', or 'auto'")
 
             if skill not in _DIRECT_SKILLS:
                 issues.append(f"unknown skill {skill!r}; known: {', '.join(PUBLIC_SKILLS)}")
@@ -7350,71 +8105,118 @@ class UniversalEgoRuntime:
                 tid = params.get("target")
                 if not isinstance(tid, str) or tid not in self.objects:
                     issues.append(f"unknown target {tid!r} in Ego-State")
-                elif self.held_id is not None and self.held_id != tid:
-                    issues.append(f"gripper already holds {self.held_id}; place or release it first")
-                else:
+                elif not issues:
                     obj = self.objects[tid]
-                    if _is_pure_pressable_obj(obj):
-                        hx, hy, hz, nx, ny = self._resolve_press_target(obj)
-                        dock_x, dock_y, _ = self._compute_stand_base(
-                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
-                        )
-                        heading, reach, lift = self._target_to_planar(hx, hy, hz, base_xy=(dock_x, dock_y))
-                        if self.fixed_base:
-                            issues.extend(self._check_envelope(reach, lift))
-                        if not issues:
-                            r_c, l_c = self._clamp_reach_lift(reach, lift)
-                            plan.update({
-                                "target": tid,
-                                "targetP": [round(hx, 4), round(hy, 4), round(hz, 4)],
-                                "normal": [round(nx, 4), round(ny, 4)],
-                                "reach": round(r_c, 4),
-                                "lift": round(l_c, 4),
-                                "yaw": round(heading, 4),
-                                "dock": [round(dock_x, 4), round(dock_y, 4)],
-                            })
-                    elif obj.category in _SUPPORT_CATS and "graspable" not in obj.affordances:
-                        issues.append(f"{tid} ({obj.category}) is a support surface, not graspable")
-                    elif obj.size.min() > 0.50:
-                        issues.append(f"{tid} ({obj.category}, size {obj.size.round(3).tolist()}) is too large to grasp")
-                    else:
-                        dock_x, dock_y, _ = self._compute_stand_base(
-                            float(obj.center[0]), float(obj.center[1]), target_z=float(obj.center[2])
-                        )
-                        tx, ty, gz, wy, is_rim = self._select_grasp_pose(obj, base_xy=(dock_x, dock_y))
-                        approach_z = _cap_lift(max(obj.top_z + 0.08, gz + 0.06), self.spec)
-                        heading, reach, lift = self._target_to_planar(tx, ty, gz, base_xy=(dock_x, dock_y))
-                        if self.fixed_base:
-                            issues.extend(self._check_envelope(reach, lift))
-                            if self.fixed_heading and abs(wrap_angle(heading - self.odometry["yaw"])) > 0.15:
-                                issues.append("target lies off fixed arm heading")
-                        if not issues:
-                            r_clamped, l_clamped = self._clamp_reach_lift(reach, lift)
-                            risk = 0.05 if abs(r_clamped - reach) < 0.015 and abs(l_clamped - lift) < 0.015 else 0.18
-                            plan.update({
-                                "target": tid,
-                                "targetP": [round(float(tx), 4), round(float(ty), 4), round(float(gz), 4)],
-                                "approachLift": round(approach_z, 4),
-                                "reach": round(r_clamped, 4),
-                                "lift": round(l_clamped, 4),
-                                "yaw": round(heading, 4),
-                                "wristYaw": round(wy, 4),
-                                "rimGrasp": bool(is_rim),
-                                "dock": [round(dock_x, 4), round(dock_y, 4)],
-                                "arm": params.get("arm"),
-                            })
+                    chosen_arm: str | None = None
+                    if self.is_dual_arm:
+                        chosen_arm = self._select_arm_for_target(obj.center, requested_arm=raw_arm, action="pick")
+                        if norm_arm_req in ("left", "right"):
+                            held_sel = self._arm_held(chosen_arm)
+                            if held_sel is not None and held_sel != tid:
+                                issues.append(f"{chosen_arm} gripper already holds {held_sel}; place or release it first")
+                        elif self.holding_left is not None and self.holding_right is not None and tid not in (self.holding_left, self.holding_right):
+                            issues.append(
+                                f"both grippers already hold objects ({self.holding_left}, {self.holding_right}); place or release one first"
+                            )
+                    elif self.held_id is not None and self.held_id != tid:
+                        issues.append(f"gripper already holds {self.held_id}; place or release it first")
+
+                    if not issues:
+                        if _is_pure_pressable_obj(obj):
+                            hx, hy, hz, nx, ny = self._resolve_press_target(obj)
+                            if self.is_dual_arm and norm_arm_req == "auto":
+                                chosen_arm = self._select_arm_for_target((hx, hy, hz), requested_arm=raw_arm, action="press")
+                            dock_x, dock_y, _ = self._compute_stand_base(
+                                hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=chosen_arm
+                            )
+                            heading, reach, lift = self._target_to_planar(hx, hy, hz, base_xy=(dock_x, dock_y), arm=chosen_arm)
+                            if self.fixed_base:
+                                issues.extend(self._check_envelope(reach, lift))
+                            if not issues:
+                                r_c, l_c = self._clamp_reach_lift(reach, lift)
+                                plan.update({
+                                    "target": tid,
+                                    "targetP": [round(hx, 4), round(hy, 4), round(hz, 4)],
+                                    "normal": [round(nx, 4), round(ny, 4)],
+                                    "reach": round(r_c, 4),
+                                    "lift": round(l_c, 4),
+                                    "yaw": round(heading, 4),
+                                    "dock": [round(dock_x, 4), round(dock_y, 4)],
+                                    "arm": chosen_arm if self.is_dual_arm else params.get("arm"),
+                                })
+                        elif obj.category in _SUPPORT_CATS and "graspable" not in obj.affordances:
+                            issues.append(f"{tid} ({obj.category}) is a support surface, not graspable")
+                        elif obj.size.min() > 0.50:
+                            issues.append(f"{tid} ({obj.category}, size {obj.size.round(3).tolist()}) is too large to grasp")
+                        else:
+                            dock_x, dock_y, _ = self._compute_stand_base(
+                                float(obj.center[0]), float(obj.center[1]), target_z=float(obj.center[2]), arm=chosen_arm
+                            )
+                            tx, ty, gz, wy, is_rim = self._select_grasp_pose(obj, base_xy=(dock_x, dock_y), arm=chosen_arm)
+                            approach_z = _cap_lift(max(obj.top_z + 0.08, gz + 0.06), self.spec)
+                            heading, reach, lift = self._target_to_planar(tx, ty, gz, base_xy=(dock_x, dock_y), arm=chosen_arm)
+                            if self.fixed_base:
+                                issues.extend(self._check_envelope(reach, lift))
+                                if self.fixed_heading and abs(wrap_angle(heading - self.odometry["yaw"])) > 0.15:
+                                    issues.append("target lies off fixed arm heading")
+                            if not issues:
+                                r_clamped, l_clamped = self._clamp_reach_lift(reach, lift)
+                                risk = 0.05 if abs(r_clamped - reach) < 0.015 and abs(l_clamped - lift) < 0.015 else 0.18
+                                plan.update({
+                                    "target": tid,
+                                    "targetP": [round(float(tx), 4), round(float(ty), 4), round(float(gz), 4)],
+                                    "approachLift": round(approach_z, 4),
+                                    "reach": round(r_clamped, 4),
+                                    "lift": round(l_clamped, 4),
+                                    "yaw": round(heading, 4),
+                                    "wristYaw": round(wy, 4),
+                                    "rimGrasp": bool(is_rim),
+                                    "dock": [round(dock_x, 4), round(dock_y, 4)],
+                                    "arm": chosen_arm if self.is_dual_arm else params.get("arm"),
+                                })
 
             elif skill == "place":
-                holding_now = self.held_id is not None or self._is_holding_now()
-                if not holding_now:
-                    issues.append("gripper is empty; pick an object before calling place")
-                else:
-                    held_obj = self.objects.get(self.held_id) if self.held_id else None
+                on_id = params.get("on") or (params.get("into") if isinstance(params.get("into"), str) else None)
+                at_xy = params.get("at")
+                into_flag = bool(params.get("into", False))
+                est_place_xyz = None
+                if isinstance(on_id, str) and on_id in self.objects:
+                    est_place_xyz = self.objects[on_id].center
+                elif isinstance(at_xy, (list, tuple)) and len(at_xy) >= 2:
+                    est_place_xyz = (float(at_xy[0]), float(at_xy[1]), 0.05)
+
+                chosen_arm_p: str | None = None
+                if not issues:
+                    if self.is_dual_arm:
+                        chosen_arm_p = self._select_arm_for_target(est_place_xyz, requested_arm=raw_arm, action="place")
+                        if norm_arm_req in ("left", "right"):
+                            holding_now = self._arm_held(chosen_arm_p) is not None or self._is_arm_gripper_holding(chosen_arm_p)
+                            if not holding_now:
+                                issues.append(f"{chosen_arm_p} gripper is empty; pick an object with {chosen_arm_p} arm before calling place")
+                        else:
+                            holding_now = (
+                                self.holding_left is not None
+                                or self.holding_right is not None
+                                or self.held_id is not None
+                                or self._is_holding_now()
+                            )
+                            if not holding_now:
+                                issues.append("gripper is empty; pick an object before calling place")
+                    else:
+                        holding_now = self.held_id is not None or self._is_holding_now()
+                        if not holding_now:
+                            issues.append("gripper is empty; pick an object before calling place")
+
+                if not issues:
+                    held_id_use = (self._arm_held(chosen_arm_p) or self.held_id) if (self.is_dual_arm and chosen_arm_p) else self.held_id
+                    grasp_local_use = (
+                        self._held_grasp_local_by_arm.get(chosen_arm_p)
+                        if (self.is_dual_arm and chosen_arm_p)
+                        else self._held_grasp_local
+                    )
+                    held_obj = self.objects.get(held_id_use) if held_id_use else None
                     held_size = held_obj.size if held_obj is not None else np.array([0.05, 0.05, 0.05])
                     held_h = float(held_size[2])
-                    on_id = params.get("on") or (params.get("into") if isinstance(params.get("into"), str) else None)
-                    at_xy = params.get("at")
-                    into_flag = bool(params.get("into", False))
                     if on_id is not None:
                         if not isinstance(on_id, str) or on_id not in self.objects:
                             issues.append(f"unknown support {on_id!r} in Ego-State")
@@ -7433,7 +8235,8 @@ class UniversalEgoRuntime:
                                     f"interior shelf or cabinet cavity; choose a shelf/cabinet interior entity"
                                 )
                             sx, sy = self._free_spot_on(sup, held_size, params.get("offset"),
-                                                        float(params.get("clearance", 0.015)))
+                                                        float(params.get("clearance", 0.015)),
+                                                        held_id_override=held_id_use)
                             is_shelf = _is_shelf_cat(sup.category) and (into_flag or float(sup.top_z) >= 1.20)
                             openable_cavity = (
                                 is_shelf
@@ -7489,9 +8292,9 @@ class UniversalEgoRuntime:
                             shelf_hi_z = _cap_lift(max(approach_z, sz + 0.065), self.spec) if is_shelf else sz
                             dock_z = shelf_hi_z if (is_shelf and not self.fixed_base and self.spec.grid_arm is not None) else sz
                             dock_x, dock_y, _ = self._compute_stand_base(
-                                sx, sy, target_z=dock_z, normal_xy=normal_arg, prefer_standoff=(normal_arg is not None)
+                                sx, sy, target_z=dock_z, normal_xy=normal_arg, prefer_standoff=(normal_arg is not None), arm=chosen_arm_p
                             )
-                            heading, reach, lift = self._target_to_planar(sx, sy, sz, base_xy=(dock_x, dock_y))
+                            heading, reach, lift = self._target_to_planar(sx, sy, sz, base_xy=(dock_x, dock_y), arm=chosen_arm_p)
                             if is_shelf and front_normal is not None and not self.fixed_base and self.spec.grid_arm is not None:
                                 l_app = min(max(float(shelf_hi_z), self.spec.lift_min), self.spec.lift_max)
                                 app_valid_r = [float(rv) for rv in self.spec.grid_arm.axes["reach"] if self.spec.grid_arm.reachable(l_app, rv)]
@@ -7502,11 +8305,11 @@ class UniversalEgoRuntime:
                                     pull_out = min(0.10, reach - app_r_cap + 0.01)
                                     sx += fnx_s * pull_out
                                     sy += fny_s * pull_out
-                                    heading, reach, lift = self._target_to_planar(sx, sy, sz, base_xy=(dock_x, dock_y))
+                                    heading, reach, lift = self._target_to_planar(sx, sy, sz, base_xy=(dock_x, dock_y), arm=chosen_arm_p)
                             wy_place = round(float(params["yaw"]), 4) if params.get("yaw") is not None else 0.0
                             obj_spot = [round(sx, 4), round(sy, 4), round(sz, 4)]
-                            if self._held_grasp_local is not None:
-                                lx_g, ly_g = self._held_grasp_local
+                            if grasp_local_use is not None:
+                                lx_g, ly_g = grasp_local_use
                                 target_sx, target_sy = sx, sy
                                 cand_h = heading
                                 cand_sx, cand_sy = target_sx, target_sy
@@ -7518,10 +8321,10 @@ class UniversalEgoRuntime:
                                     cand_sx = target_sx - (c_p * lx_g - s_p * ly_g)
                                     cand_sy = target_sy - (s_p * lx_g + c_p * ly_g)
                                     cand_dx, cand_dy, _ = self._compute_stand_base(
-                                        cand_sx, cand_sy, target_z=sz, normal_xy=normal_arg, prefer_standoff=(normal_arg is not None)
+                                        cand_sx, cand_sy, target_z=sz, normal_xy=normal_arg, prefer_standoff=(normal_arg is not None), arm=chosen_arm_p
                                     )
                                     cand_h, cand_r, cand_l = self._target_to_planar(
-                                        cand_sx, cand_sy, sz, base_xy=(cand_dx, cand_dy)
+                                        cand_sx, cand_sy, sz, base_xy=(cand_dx, cand_dy), arm=chosen_arm_p
                                     )
                                 if not self.fixed_base or not self._check_envelope(cand_r, cand_l):
                                     sx, sy = cand_sx, cand_sy
@@ -7532,7 +8335,7 @@ class UniversalEgoRuntime:
                             if not issues:
                                 r_c, l_c = self._clamp_reach_lift(reach, lift)
                                 plan.update({
-                                    "object": self.held_id or "held",
+                                    "object": held_id_use or "held",
                                     "support": on_id,
                                     "into": use_into,
                                     "centerOnSupport": (params.get("offset") is None),
@@ -7546,21 +8349,21 @@ class UniversalEgoRuntime:
                                     "wristYaw": wy_place,
                                     "roll": float(params.get("roll", math.pi if params.get("flip") else 0.0)),
                                     "dock": [round(dock_x, 4), round(dock_y, 4)],
-                                    "arm": params.get("arm"),
+                                    "arm": chosen_arm_p if self.is_dual_arm else params.get("arm"),
                                     **({"frontNormal": front_normal} if front_normal is not None else {}),
                                 })
                     elif isinstance(at_xy, (list, tuple)) and len(at_xy) >= 2:
                         sx, sy = float(at_xy[0]), float(at_xy[1])
                         sz = min(max(self.spec.lift_min + 0.01, 0.02 + 0.45 * held_h), self.spec.lift_max)
                         approach_z = _cap_lift(sz + 0.09, self.spec)
-                        dock_x, dock_y, _ = self._compute_stand_base(sx, sy, target_z=sz)
-                        heading, reach, lift = self._target_to_planar(sx, sy, sz, base_xy=(dock_x, dock_y))
+                        dock_x, dock_y, _ = self._compute_stand_base(sx, sy, target_z=sz, arm=chosen_arm_p)
+                        heading, reach, lift = self._target_to_planar(sx, sy, sz, base_xy=(dock_x, dock_y), arm=chosen_arm_p)
                         if self.fixed_base:
                             issues.extend(self._check_envelope(reach, lift))
                         if not issues:
                             r_c, l_c = self._clamp_reach_lift(reach, lift)
                             plan.update({
-                                "object": self.held_id or "held",
+                                "object": held_id_use or "held",
                                 "support": None,
                                 "into": False,
                                 "spot": [round(sx, 4), round(sy, 4), round(sz, 4)],
@@ -7569,7 +8372,7 @@ class UniversalEgoRuntime:
                                 "lift": round(l_c, 4),
                                 "yaw": round(heading, 4),
                                 "dock": [round(dock_x, 4), round(dock_y, 4)],
-                                "arm": params.get("arm"),
+                                "arm": chosen_arm_p if self.is_dual_arm else params.get("arm"),
                             })
                     else:
                         issues.append("place needs 'on' (entity id) or 'at' ([x, y])")
@@ -7578,38 +8381,53 @@ class UniversalEgoRuntime:
                 tid = params.get("target")
                 if not isinstance(tid, str) or tid not in self.objects:
                     issues.append(f"unknown target {tid!r} in Ego-State")
-                elif self.held_id is not None:
-                    issues.append(
-                        f"gripper already holds {self.held_id}; place or release it before {skill}ing {tid}"
-                    )
-                else:
+                elif not issues:
                     obj = self.objects[tid]
                     hx, hy, hz, nx, ny = self._resolve_open_handle(
                         obj, prefer_protrusion=(skill == "open"), allow_sam=False
                     )
-                    dock_x, dock_y, _ = self._compute_stand_base(
-                        hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
-                    )
-                    heading, reach, lift = self._target_to_planar(hx, hy, hz, base_xy=(dock_x, dock_y))
-                    if self.fixed_base:
-                        issues.extend(self._check_envelope(reach, lift))
+                    chosen_arm_oc: str | None = None
+                    if self.is_dual_arm:
+                        chosen_arm_oc = self._select_arm_for_target((hx, hy, hz), requested_arm=raw_arm, action=skill)
+                        if norm_arm_req in ("left", "right"):
+                            held_sel = self._arm_held(chosen_arm_oc)
+                            if held_sel is not None:
+                                issues.append(
+                                    f"{chosen_arm_oc} gripper already holds {held_sel}; place or release it before {skill}ing {tid}"
+                                )
+                        elif self.holding_left is not None and self.holding_right is not None:
+                            issues.append(
+                                f"both grippers already hold objects; place or release one before {skill}ing {tid}"
+                            )
+                    elif self.held_id is not None:
+                        issues.append(
+                            f"gripper already holds {self.held_id}; place or release it before {skill}ing {tid}"
+                        )
                     if not issues:
-                        r_c, l_c = self._clamp_reach_lift(reach, lift)
-                        plan.update({
-                            "target": tid,
-                            "targetP": [round(hx, 4), round(hy, 4), round(hz, 4)],
-                            "normal": [round(nx, 4), round(ny, 4)],
-                            "reach": round(r_c, 4),
-                            "lift": round(l_c, 4),
-                            "yaw": round(heading, 4),
-                            "dock": [round(dock_x, 4), round(dock_y, 4)],
-                        })
+                        dock_x, dock_y, _ = self._compute_stand_base(
+                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=chosen_arm_oc
+                        )
+                        heading, reach, lift = self._target_to_planar(hx, hy, hz, base_xy=(dock_x, dock_y), arm=chosen_arm_oc)
+                        if self.fixed_base:
+                            issues.extend(self._check_envelope(reach, lift))
+                        if not issues:
+                            r_c, l_c = self._clamp_reach_lift(reach, lift)
+                            plan.update({
+                                "target": tid,
+                                "targetP": [round(hx, 4), round(hy, 4), round(hz, 4)],
+                                "normal": [round(nx, 4), round(ny, 4)],
+                                "reach": round(r_c, 4),
+                                "lift": round(l_c, 4),
+                                "yaw": round(heading, 4),
+                                "dock": [round(dock_x, 4), round(dock_y, 4)],
+                                **({"arm": chosen_arm_oc} if self.is_dual_arm else {}),
+                            })
 
             elif skill in ("press", "turn_on", "turn_off"):
                 tid = params.get("target") or params.get("on")
                 if not isinstance(tid, str) or tid not in self.objects:
                     issues.append(f"unknown target {tid!r} in Ego-State")
-                else:
+                elif not issues:
                     obj = self.objects[tid]
                     off = params.get("offset")
                     if isinstance(off, (list, tuple)) and len(off) >= 2:
@@ -7621,10 +8439,15 @@ class UniversalEgoRuntime:
                             hz = min(max(float(obj.center[2]) + float(off[2]), self.spec.lift_min), self.spec.lift_max)
                     else:
                         hx, hy, hz, nx, ny = self._resolve_press_target(obj)
-                    dock_x, dock_y, _ = self._compute_stand_base(
-                        hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
+                    chosen_arm_pr = (
+                        self._select_arm_for_target((hx, hy, hz), requested_arm=raw_arm, action="press")
+                        if self.is_dual_arm
+                        else None
                     )
-                    heading, reach, lift = self._target_to_planar(hx, hy, hz, base_xy=(dock_x, dock_y))
+                    dock_x, dock_y, _ = self._compute_stand_base(
+                        hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=chosen_arm_pr
+                    )
+                    heading, reach, lift = self._target_to_planar(hx, hy, hz, base_xy=(dock_x, dock_y), arm=chosen_arm_pr)
                     if self.fixed_base:
                         issues.extend(self._check_envelope(reach, lift))
                     if not issues:
@@ -7637,25 +8460,50 @@ class UniversalEgoRuntime:
                             "lift": round(l_c, 4),
                             "yaw": round(heading, 4),
                             "dock": [round(dock_x, 4), round(dock_y, 4)],
+                            **({"arm": chosen_arm_pr} if self.is_dual_arm else {}),
                         })
 
             elif skill in ("assemble_onto", "fasten_onto", "insert_screw_into_hole"):
                 part = params.get("part") or params.get("target")
                 body_id = params.get("body") or params.get("on")
-                if not isinstance(part, str) or (part not in self.objects and part != self.held_id):
+                part_held = isinstance(part, str) and (
+                    part == self.held_id
+                    or (self.is_dual_arm and part in (self.holding_left, self.holding_right))
+                )
+                if not isinstance(part, str) or (part not in self.objects and not part_held):
                     issues.append(f"unknown part {part!r}")
                 elif not isinstance(body_id, str) or body_id not in self.objects:
                     issues.append(f"unknown body {body_id!r}")
-                else:
-                    plan.update({"part": part, "body": body_id, "spot": self.objects[body_id].center.tolist()})
+                elif not issues:
+                    sup = self.objects[body_id]
+                    chosen_arm_a = (
+                        self._select_arm_for_target(
+                            sup.center,
+                            requested_arm=raw_arm,
+                            action="place" if part_held else "pick",
+                        )
+                        if self.is_dual_arm
+                        else None
+                    )
+                    plan.update({
+                        "part": part,
+                        "body": body_id,
+                        "spot": sup.center.tolist(),
+                        **({"arm": chosen_arm_a} if self.is_dual_arm else {}),
+                    })
 
             elif skill in ("wipe", "pour"):
                 on_id = params.get("on")
                 if not isinstance(on_id, str) or on_id not in self.objects:
                     issues.append(f"{skill} needs valid 'on' entity")
-                else:
+                elif not issues:
                     sup = self.objects[on_id]
                     hx, hy, hz, nx, ny = self._select_front_point(sup, prefer_protrusion=False)
+                    chosen_arm_wp = (
+                        self._select_arm_for_target((hx, hy, hz), requested_arm=raw_arm, action=skill)
+                        if self.is_dual_arm
+                        else None
+                    )
                     plan.update({
                         "on": on_id,
                         "spot": sup.center.tolist(),
@@ -7663,6 +8511,7 @@ class UniversalEgoRuntime:
                         "normal": [round(nx, 4), round(ny, 4)],
                         "offset": params.get("offset"),
                         "endOffset": params.get("endOffset"),
+                        **({"arm": chosen_arm_wp} if self.is_dual_arm else {}),
                     })
             else:
                 # Regrasp / seat / drive / flip pass basic parameter validation cleanly
@@ -7758,6 +8607,183 @@ class UniversalEgoRuntime:
         rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
         return rz @ ry @ rx
 
+    def _tcp_command_matrix(
+        self, wp_p: np.ndarray, heading: float, wy: float, wp: float, wr: float
+    ) -> list[list[float]]:
+        """Build 4x4 robot-base-frame TCP homogeneous transform matrix matching Steward port protocol."""
+        tool_down = np.diag([1.0, -1.0, -1.0])
+        r_world = matrix_from_quat(quat_from_yaw(float(heading))) @ self._wrist_rot_matrix(wy, wp, wr) @ tool_down
+        odom = self.odometry
+        byaw = float(odom.get("yaw", 0.0))
+        r_base = matrix_from_quat(quat_from_yaw(byaw))
+        p_base = r_base.T @ (np.asarray(wp_p, dtype=float) - np.array([float(odom.get("x", 0.0)), float(odom.get("y", 0.0)), 0.0]))
+        rot_loc = r_base.T @ r_world
+        T = np.eye(4, dtype=float)
+        T[:3, :3] = rot_loc
+        T[:3, 3] = p_base
+        return [[round(float(T[r_i, c_i]), 5) for c_i in range(4)] for r_i in range(4)]
+
+    def _solve_dual_arm_joints(
+        self, side: str, wp_p: np.ndarray, wy: float, wp: float, wr: float
+    ) -> dict[str, float]:
+        """Compute arm-specific joint targets for joint-controlled dual-arm ports (RoboTwin / ALOHA fallback)."""
+        chain = self.arm_joints.get(side) or ()
+        if not chain:
+            return {}
+        flange_id, bias = self._arm_flange_link_and_bias(side)
+        children, root_id = self._joint_tree
+        chain_set = set(chain)
+        all_tree_jts = {jt["id"]: jt for plist in children.values() for jt, _ in plist}
+
+        # Case 1: Full URDF chain exists in _joint_tree -> damped least-squares position Jacobian IK
+        if flange_id is not None and all(jn in all_tree_jts for jn in chain):
+            active_chain: list[str] = []
+            for jn in chain:
+                active_chain.append(jn)
+                if all_tree_jts[jn].get("child") == flange_id:
+                    break
+            qmap = dict(self.joints)
+            q_vec = np.array([float(qmap.get(jn, (all_tree_jts[jn].get("q", {}).get("value") or [0.0])[0])) for jn in active_chain], float)
+            tgt = np.asarray(wp_p, dtype=float)
+            bias_pose = {"p": bias, "q": [1.0, 0.0, 0.0, 0.0]}
+
+            # Parent pose right before active_chain[0]
+            first_jt = all_tree_jts[active_chain[0]]
+            base_poses = self._link_poses(joints=qmap, odometry=self.odometry)
+            mount_pose = base_poses.get(first_jt["parent"], self._base_pose())
+            jt_objs = [all_tree_jts[jn] for jn in active_chain]
+
+            def _fk_pos(qv: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                cur = mount_pose
+                for jt_o, val in zip(jt_objs, qv):
+                    cur = _apply_joint(cur, jt_o, float(val))
+                tcp = pose_compose(cur, bias_pose)
+                return np.asarray(tcp["p"], float), matrix_from_quat(tcp["q"])
+
+            n_j = len(q_vec)
+            eps = 1e-4
+            lam2 = 2e-3
+            for _ in range(18):
+                pos_c, rot_c = _fk_pos(q_vec)
+                e_pos = tgt - pos_c
+                # Mildly align approach axis downward along -Z
+                app_dir = rot_c[:, 0] if any(abs(b) > 1e-4 for b in bias) else rot_c[:, 2]
+                e_ori = np.array([0.0, 0.0, -1.0]) - app_dir
+                if float(np.linalg.norm(e_pos)) < 0.0015 and float(np.linalg.norm(e_ori)) < 0.05:
+                    break
+                err = np.concatenate([e_pos, 0.06 * e_ori])
+                J = np.zeros((6, n_j), dtype=float)
+                for j_i in range(n_j):
+                    qp = q_vec.copy()
+                    qp[j_i] += eps
+                    pp, rp = _fk_pos(qp)
+                    J[:3, j_i] = (pp - pos_c) / eps
+                    ap = rp[:, 0] if any(abs(b) > 1e-4 for b in bias) else rp[:, 2]
+                    J[3:, j_i] = 0.06 * (ap - app_dir) / eps
+                dq = J.T @ np.linalg.solve(J @ J.T + lam2 * np.eye(6), err)
+                step_lim = 0.25
+                dq_norm = float(np.max(np.abs(dq)))
+                if dq_norm > step_lim:
+                    dq *= step_lim / dq_norm
+                q_vec = q_vec + dq
+            return {jn: round(float(qv), 5) for jn, qv in zip(active_chain, q_vec)}
+
+        # Case 2: Generic 6-DoF geometric fallback (e.g. ALOHA vx300s_* without local URDF)
+        odom = self.odometry
+        byaw = float(odom.get("yaw", 0.0))
+        c, s = math.cos(byaw), math.sin(byaw)
+        dx_w = float(wp_p[0]) - float(odom.get("x", 0.0))
+        dy_w = float(wp_p[1]) - float(odom.get("y", 0.0))
+        lx = c * dx_w + s * dy_w
+        ly = -s * dx_w + c * dy_w
+        mx, my, mz = self._arm_mount(side)
+        rx, ry, rz = lx - mx, ly - my, float(wp_p[2]) - mz
+        waist = math.atan2(ry, rx) if math.hypot(rx, ry) > 1e-4 else 0.0
+        l1, l2 = 0.28, 0.28
+        r_hor = math.hypot(rx, ry)
+        dist = min(l1 + l2 - 0.01, max(0.05, math.hypot(r_hor, rz)))
+        cos_elb = max(-1.0, min(1.0, (dist * dist - l1 * l1 - l2 * l2) / (2.0 * l1 * l2)))
+        elbow = -math.acos(cos_elb)
+        alpha = math.atan2(rz, r_hor)
+        beta = math.atan2(l2 * math.sin(-elbow), l1 + l2 * math.cos(elbow))
+        shoulder = alpha + beta
+        wrist_angle = -shoulder - elbow + float(wp)
+        q_vals = [waist, shoulder, elbow, float(wr), wrist_angle, float(wy) - waist]
+        return {jn: round(float(q_vals[i]), 5) for i, jn in enumerate(chain[: len(q_vals)])}
+
+    def _send_dual_arm_pose(
+        self,
+        side: str,
+        wp_p: np.ndarray,
+        heading: float,
+        wy_goal: float,
+        wp_goal: float,
+        wr_goal: float,
+        wp_r: float,
+        wp_l: float,
+        *,
+        base_cmd: list[float] | None = None,
+    ) -> None:
+        tcp_key = f"tcp_{side}"
+        if self._dual_arm_cmd_mode == "tcp":
+            cmd_d: dict[str, Any] = {tcp_key: self._tcp_command_matrix(wp_p, heading, wy_goal, wp_goal, wr_goal)}
+            if base_cmd is not None:
+                cmd_d["base"] = base_cmd
+            try:
+                self._send_cmd(cmd_d)
+                self._last_cmd_tcp_map[side] = np.asarray(wp_p, dtype=float).copy()
+                return
+            except HttpError as exc:
+                if exc.status not in (400, 422):
+                    raise
+                msg = str(exc).lower()
+                bad_key = any(tok in msg for tok in ("unknown", "unsupported", "unexpected", "unrecognized", "translatable"))
+                if (
+                    not bad_key
+                    and tcp_key not in msg
+                    and (re.search(r"\b3\b", msg) or any(tok in msg for tok in ("xyz", "length", "shape")))
+                ):
+                    self._dual_arm_cmd_mode = "tcp_xyz"
+                elif side in self.arm_joints:
+                    self._dual_arm_cmd_mode = "joints_map"
+                else:
+                    self._dual_arm_cmd_mode = "planar"
+
+        if self._dual_arm_cmd_mode == "tcp_xyz":
+            cmd_xyz: dict[str, Any] = {tcp_key: [round(float(wp_p[0]), 5), round(float(wp_p[1]), 5), round(float(wp_p[2]), 5)]}
+            if base_cmd is not None:
+                cmd_xyz["base"] = base_cmd
+            try:
+                self._send_cmd(cmd_xyz)
+                self._last_cmd_tcp_map[side] = np.asarray(wp_p, dtype=float).copy()
+                return
+            except HttpError as exc:
+                if exc.status not in (400, 422):
+                    raise
+                self._dual_arm_cmd_mode = "joints_map" if side in self.arm_joints else "planar"
+
+        if self._dual_arm_cmd_mode == "joints_map":
+            j_cmd = self._solve_dual_arm_joints(side, wp_p, wy_goal, wp_goal, wr_goal)
+            cmd_j: dict[str, Any] = {"joints": j_cmd}
+            if base_cmd is not None:
+                cmd_j["base"] = base_cmd
+            self._send_cmd(cmd_j)
+            self._last_cmd_tcp_map[side] = np.asarray(wp_p, dtype=float).copy()
+            self._last_cmd_joints[side] = dict(j_cmd)
+            return
+
+        cmd_p: dict[str, Any] = {
+            "lift": round(wp_l, 5),
+            "reach": round(wp_r, 5),
+            "wrist_yaw": round(wy_goal, 5),
+            "wrist_roll": round(wr_goal, 5),
+            "wrist_pitch": round(wp_goal, 5),
+        }
+        if base_cmd is not None:
+            cmd_p["base"] = base_cmd
+        self._send_cmd(cmd_p)
+        self._last_cmd_tcp_map[side] = np.asarray(wp_p, dtype=float).copy()
+
     def _move_planar_pose(
         self,
         target_heading: float,
@@ -7774,20 +8800,31 @@ class UniversalEgoRuntime:
         step_m: float = WAYPOINT_STEP_M,
         max_steps_per_wp: int = 35,
         pre_turn: bool = True,
+        goal_xyz: tuple[float, float, float] | None = None,
+        arm: str | None = None,
     ) -> tuple[bool, bool]:
         """Interpolate smooth Cartesian/planar waypoints and wait for arrival or contact-stop."""
+        side = self._canon_arm(arm) if self.is_dual_arm else None
         header = self._read_proprio()
-        p_cur = self._tcp_map_pos(header)
+        p_cur = self._tcp_map_pos(header, arm=side)
         bx, by = (self.odometry["x"], self.odometry["y"]) if base_xy is None else base_xy
         r_goal, l_goal = self._clamp_reach_lift(target_reach, target_lift)
         h_goal = self.odometry["yaw"] if self.fixed_heading else wrap_angle(target_heading)
 
         # Target in map coords
-        c, s = math.cos(h_goal), math.sin(h_goal)
-        r_eff = self.spec.tool_offset + r_goal
-        p_goal = np.array([bx + c * r_eff - s * self.spec.lateral,
-                           by + s * r_eff + c * self.spec.lateral,
-                           l_goal], float)
+        if side is not None and goal_xyz is not None:
+            p_goal = np.array([
+                float(goal_xyz[0]),
+                float(goal_xyz[1]),
+                min(max(float(goal_xyz[2]), self.spec.lift_min), self.spec.lift_max),
+            ], float)
+        else:
+            c, s = math.cos(h_goal), math.sin(h_goal)
+            r_eff = self._arm_tool_offset(side) + r_goal
+            lat = self._arm_lateral(side)
+            p_goal = np.array([bx + c * r_eff - s * lat,
+                               by + s * r_eff + c * lat,
+                               l_goal], float)
         dist = float(np.linalg.norm(p_goal - p_cur))
         n_wp = max(1, int(math.ceil(dist / max(float(step_m), 0.01))))
 
@@ -7804,7 +8841,8 @@ class UniversalEgoRuntime:
             if contact_stop_xy is not None else None
         )
         if (
-            pre_turn
+            side is None
+            and pre_turn
             and self.fixed_base
             and not self.fixed_heading
             and contact_detector is None
@@ -7828,7 +8866,7 @@ class UniversalEgoRuntime:
                     turn_stall = 0
                 prev_turn_yaw = cur_yaw
             header = self._read_proprio()
-            p_cur = self._tcp_map_pos(header)
+            p_cur = self._tcp_map_pos(header, arm=side)
             dist = float(np.linalg.norm(p_goal - p_cur))
             n_wp = max(1, int(math.ceil(dist / max(float(step_m), 0.01))))
 
@@ -7851,19 +8889,29 @@ class UniversalEgoRuntime:
         for k in range(1, n_wp + 1):
             frac = k / n_wp
             wp_p = p_cur + frac * (p_goal - p_cur)
-            wp_h, wp_r, wp_l = self._target_to_planar(wp_p[0], wp_p[1], wp_p[2], base_xy=(bx, by))
+            wp_h, wp_r, wp_l = self._target_to_planar(wp_p[0], wp_p[1], wp_p[2], base_xy=(bx, by), arm=side)
             wp_r, wp_l = self._clamp_reach_lift(wp_r, wp_l)
-            cmd: dict[str, Any] = {
-                "lift": round(wp_l, 5),
-                "reach": round(wp_r, 5),
-                "wrist_yaw": round(wy_goal, 5),
-                "wrist_roll": round(wr_goal, 5),
-                "wrist_pitch": round(wp_goal, 5),
-            }
-            if not self.fixed_heading:
-                if self.fixed_base or abs(wrap_angle(wp_h - float(self.odometry.get("yaw", 0.0)))) > 0.03:
-                    cmd["base"] = [round(bx, 5), round(by, 5), round(wp_h, 5)]
-            self._send_cmd(cmd)
+            base_cmd: list[float] | None = None
+            if not self.fixed_heading and (side is None or not self.fixed_base):
+                if (side is None and self.fixed_base) or abs(wrap_angle(wp_h - float(self.odometry.get("yaw", 0.0)))) > 0.03:
+                    base_cmd = [round(bx, 5), round(by, 5), round(wp_h, 5)]
+            if side is not None:
+                if goal_xyz is not None and not self.fixed_base:
+                    base_cmd = None
+                self._send_dual_arm_pose(side, wp_p, float(self.odometry.get("yaw", 0.0)) if goal_xyz is not None else wp_h, wy_goal, wp_goal, wr_goal, wp_r, wp_l, base_cmd=base_cmd)
+                sent_base = base_cmd is not None
+            else:
+                cmd: dict[str, Any] = {
+                    "lift": round(wp_l, 5),
+                    "reach": round(wp_r, 5),
+                    "wrist_yaw": round(wy_goal, 5),
+                    "wrist_roll": round(wr_goal, 5),
+                    "wrist_pitch": round(wp_goal, 5),
+                }
+                if base_cmd is not None:
+                    cmd["base"] = base_cmd
+                self._send_cmd(cmd)
+                sent_base = "base" in cmd
 
             is_last = (k == n_wp)
             wp_tol = tol if is_last else max(0.055, tol * 2.5)
@@ -7872,9 +8920,24 @@ class UniversalEgoRuntime:
             settled_ticks = 0
             for tick in range(max_steps_per_wp):
                 header = self._read_proprio()
-                cur_tcp = self._tcp_map_pos(header)
+                cur_tcp = self._tcp_map_pos(header, arm=side)
                 err = float(np.linalg.norm(wp_p - cur_tcp))
                 cur_q = header.get("joints") or {}
+                if (
+                    side is not None
+                    and self._dual_arm_cmd_mode == "joints_map"
+                    and f"tcp_{side}" not in header
+                    and side in self._last_cmd_joints
+                    and self._arm_flange_link_and_bias(side)[0] is None
+                ):
+                    tgt_j = self._last_cmd_joints[side]
+                    j_diffs = [
+                        abs(float(cur_q[jn]) - float(jv))
+                        for jn, jv in tgt_j.items()
+                        if jn in cur_q and isinstance(cur_q[jn], (int, float))
+                    ]
+                    if j_diffs:
+                        err = max(err, max(j_diffs))
                 max_dq = (
                     max((abs(float(cur_q[jn]) - float(prev_q.get(jn, cur_q[jn])))
                          for jn in cur_q if isinstance(cur_q[jn], (int, float))), default=0.0)
@@ -7887,7 +8950,7 @@ class UniversalEgoRuntime:
                 if horiz_detector is not None and is_last and horiz_detector.update(self.stamp, float(cur_tcp[0]), float(cur_tcp[1])):
                     contact_stopped = True
                     return True, True
-                yaw_err = 0.0 if self.fixed_heading else abs(wrap_angle(wp_h - float(self.odometry.get("yaw", 0.0))))
+                yaw_err = 0.0 if (self.fixed_heading or not sent_base) else abs(wrap_angle(wp_h - float(self.odometry.get("yaw", 0.0))))
                 rot_ok = True
                 if (
                     is_last
@@ -7918,7 +8981,7 @@ class UniversalEgoRuntime:
                     # Break promptly once tightly aligned or encoders settled on final pose
                     if not is_last:
                         break
-                    if err <= 0.005 and ("base" not in cmd or tick >= 1):
+                    if err <= 0.005 and (not sent_base or tick >= 1):
                         break
                     if tick >= 1 and (max_dq <= 0.006 or (contact_detector is None and tol >= 0.018 and max_dq <= 0.025)):
                         break
@@ -7953,12 +9016,13 @@ class UniversalEgoRuntime:
         contact_stop_xy: tuple[float, float, float, float] | None = None,
         allow_base_drive: bool = True,
         step_m: float = WAYPOINT_STEP_M,
+        arm: str | None = None,
     ) -> tuple[bool, bool]:
         if allow_base_drive and not self.fixed_base:
-            bx, by, _ = self._compute_stand_base(tx, ty, target_z=tz)
+            bx, by, _ = self._compute_stand_base(tx, ty, target_z=tz, arm=arm)
             if math.hypot(bx - self.odometry["x"], by - self.odometry["y"]) > 0.03:
                 self._drive_base(bx, by, math.atan2(ty - by, tx - bx))
-        heading, reach, lift = self._target_to_planar(tx, ty, tz)
+        heading, reach, lift = self._target_to_planar(tx, ty, tz, arm=arm)
         fixed_grid = (
             self.fixed_base
             and not self.fixed_heading
@@ -7974,6 +9038,8 @@ class UniversalEgoRuntime:
             tol=tol, contact_stop_z=contact_stop_z, contact_stop_xy=contact_stop_xy,
             step_m=eff_step,
             pre_turn=not fixed_grid,
+            goal_xyz=(float(tx), float(ty), float(tz)) if self.is_dual_arm else None,
+            arm=arm,
         )
 
     def _drive_base(self, gx: float, gy: float, gyaw: float, max_steps: int = 120, avoid_obstacles: bool = True) -> bool:
@@ -8033,29 +9099,69 @@ class UniversalEgoRuntime:
                     stall = 0
         return False
 
-    def _set_gripper(self, action: str, settle_ticks: int = 6) -> dict:
-        self._send_cmd({"gripper": action})
+    def _set_gripper(self, action: str, settle_ticks: int = 6, *, arm: str | None = None) -> dict:
+        side = self._canon_arm(arm) if self.is_dual_arm else None
+        if side is None:
+            self._send_cmd({"gripper": action})
+            header = self._read_proprio()
+            grip = header.get("gripper") or self.gripper_state
+            if grip.get("holding") is None:
+                for _ in range(settle_ticks):
+                    self._step_clock(0.05)
+                    header = self._read_proprio()
+                    grip = header.get("gripper") or self.gripper_state
+                    if grip.get("holding") is not None:
+                        break
+            return grip
+
+        g_top_key = f"gripper_{side}"
+        g_link = self.arm_grippers.get(side) or ("fl_link6" if side == "left" else "fr_link6")
+        if self._dual_grip_mode == "gripper_link":
+            self._send_cmd({"gripper": {g_link: action}})
+        elif self._dual_grip_mode == "gripper_side_map":
+            self._send_cmd({"gripper": {side: action}})
+        elif self._dual_grip_mode == "gripper_top":
+            self._send_cmd({g_top_key: action})
+        else:
+            try:
+                self._send_cmd({g_top_key: action})
+                self._dual_grip_mode = "gripper_top"
+            except HttpError as exc:
+                if exc.status not in (400, 422):
+                    raise
+                try:
+                    self._send_cmd({"gripper": {side: action}})
+                    self._dual_grip_mode = "gripper_side_map"
+                except HttpError as exc2:
+                    if exc2.status not in (400, 422):
+                        raise
+                    self._send_cmd({"gripper": {g_link: action}})
+                    self._dual_grip_mode = "gripper_link"
+
         header = self._read_proprio()
-        grip = header.get("gripper") or self.gripper_state
+        grip = self._extract_side_gripper(header, side) or dict(self.gripper_states.get(side) or {})
         if grip.get("holding") is None:
             for _ in range(settle_ticks):
                 self._step_clock(0.05)
                 header = self._read_proprio()
-                grip = header.get("gripper") or self.gripper_state
+                grip = self._extract_side_gripper(header, side) or dict(self.gripper_states.get(side) or {})
                 if grip.get("holding") is not None:
                     break
         return grip
 
-    def _align_base_lateral(self, tx: float, ty: float, *, tol: float = 0.005, max_steps: int = 25) -> bool:
-        """Pure lateral base slide eliminating cross-track error ``local_y - spec.lateral``."""
+    def _align_base_lateral(
+        self, tx: float, ty: float, *, tol: float = 0.005, max_steps: int = 25, arm: str | None = None
+    ) -> bool:
+        """Pure lateral base slide eliminating cross-track error ``local_y - arm_lateral``."""
         if self.fixed_base or self.fixed_heading:
             return True
+        lat = self._arm_lateral(arm)
         hdr = self._read_proprio()
         odom = hdr.get("odometry") or self.odometry
         bx, by, yaw = float(odom.get("x", 0.0)), float(odom.get("y", 0.0)), float(odom.get("yaw", 0.0))
         c, s = math.cos(yaw), math.sin(yaw)
         local_y = -s * (float(tx) - bx) + c * (float(ty) - by)
-        side = local_y - float(self.spec.lateral)
+        side = local_y - lat
         if abs(side) <= 0.004:
             return True
         gx = bx - s * side
@@ -8069,7 +9175,7 @@ class UniversalEgoRuntime:
             odom = hdr.get("odometry") or self.odometry
             nx, ny, nyaw = float(odom.get("x", 0.0)), float(odom.get("y", 0.0)), float(odom.get("yaw", 0.0))
             cn, sn = math.cos(nyaw), math.sin(nyaw)
-            cur_side = (-sn * (float(tx) - nx) + cn * (float(ty) - ny)) - float(self.spec.lateral)
+            cur_side = (-sn * (float(tx) - nx) + cn * (float(ty) - ny)) - lat
             if abs(cur_side) <= tol:
                 return True
             if abs(prev_side - abs(cur_side)) < 0.0005:
@@ -8082,19 +9188,31 @@ class UniversalEgoRuntime:
             prev_side = abs(cur_side)
         return False
 
-    def _planar_reach_at(self, tx: float, ty: float) -> float:
+    def _planar_reach_at(self, tx: float, ty: float, *, arm: str | None = None) -> float:
         """Exact planar ``reach`` to place gripper at ``(tx, ty)`` from current odometry."""
         odom = self.odometry
         bx, by, yaw = float(odom.get("x", 0.0)), float(odom.get("y", 0.0)), float(odom.get("yaw", 0.0))
         c, s = math.cos(yaw), math.sin(yaw)
         local_x = c * (float(tx) - bx) + s * (float(ty) - by)
-        return local_x - float(self.spec.tool_offset)
+        return local_x - self._arm_tool_offset(arm)
 
-    def _clamp_xy_to_reach(self, tx: float, ty: float, margin: float = 0.005) -> tuple[float, float]:
+    def _clamp_xy_to_reach(self, tx: float, ty: float, margin: float = 0.005, *, arm: str | None = None) -> tuple[float, float]:
         """Clamp map-frame ``(tx, ty)`` to stay inside ``reach_max - margin`` around current fixed base."""
         if not self.fixed_base:
             return float(tx), float(ty)
-        bx, by = float(self.odometry.get("x", 0.0)), float(self.odometry.get("y", 0.0))
+        bx, by, byaw = float(self.odometry.get("x", 0.0)), float(self.odometry.get("y", 0.0)), float(self.odometry.get("yaw", 0.0))
+        if self.is_dual_arm:
+            mx, my, _ = self._arm_mount(arm)
+            c, s = math.cos(byaw), math.sin(byaw)
+            ax = bx + c * mx - s * my
+            ay = by + s * mx + c * my
+            dx, dy = float(tx) - ax, float(ty) - ay
+            dist = math.hypot(dx, dy)
+            max_r = max(self.spec.reach_min, self.spec.reach_max - margin)
+            if dist > max_r and dist > 1e-6:
+                scale = max_r / dist
+                return ax + dx * scale, ay + dy * scale
+            return float(tx), float(ty)
         dx, dy = float(tx) - bx, float(ty) - by
         dist = math.hypot(dx, dy)
         max_r = max(self.spec.reach_min, self.spec.tool_offset + self.spec.reach_max - margin)
@@ -8126,26 +9244,42 @@ class UniversalEgoRuntime:
         stop_on_stall: bool = False,
         track_base_tol: float | None = None,
         max_settle_ticks: int = 9,
+        arm: str | None = None,
     ) -> bool:
-        """Send synchronized ``base`` + planar joint waypoints step-by-step."""
+        """Send synchronized ``base`` + planar/TCP joint waypoints step-by-step."""
+        side = self._canon_arm(arm) if self.is_dual_arm else None
         prev_xy = (float(self.odometry["x"]), float(self.odometry["y"]))
         stall = 0
         for idx, wp in enumerate(waypoints):
             cmd: dict[str, Any] = {}
             cmd_xy: tuple[float, float] | None = None
             cmd_yaw: float | None = None
+            bx_wp = float(self.odometry.get("x", 0.0))
+            by_wp = float(self.odometry.get("y", 0.0))
+            yaw_wp = float(self.odometry.get("yaw", 0.0))
             if "base" in wp and not self.fixed_base:
                 bx, by, byaw = wp["base"]
                 cmd["base"] = [round(float(bx), 5), round(float(by), 5), round(float(byaw), 5)]
                 cmd_xy = (float(bx), float(by))
                 cmd_yaw = float(byaw)
+                bx_wp, by_wp, yaw_wp = float(bx), float(by), float(byaw)
             r_val, l_val = self._clamp_reach_lift(float(wp["reach"]), float(wp["lift"]))
-            cmd["lift"] = round(l_val, 5)
-            cmd["reach"] = round(r_val, 5)
-            cmd["wrist_yaw"] = round(float(wp.get("wrist_yaw", 0.0)), 5)
-            cmd["wrist_roll"] = round(float(wp.get("wrist_roll", 0.0)), 5)
-            cmd["wrist_pitch"] = round(float(wp.get("wrist_pitch", 0.0)), 5)
-            self._send_cmd(cmd)
+            wy_w = round(float(wp.get("wrist_yaw", 0.0)), 5)
+            wr_w = round(float(wp.get("wrist_roll", 0.0)), 5)
+            wp_w = round(float(wp.get("wrist_pitch", 0.0)), 5)
+            if side is not None:
+                c_w, s_w = math.cos(yaw_wp), math.sin(yaw_wp)
+                r_eff_w = self._arm_tool_offset(side) + r_val
+                lat_w = self._arm_lateral(side)
+                wp_p = np.array([bx_wp + c_w * r_eff_w - s_w * lat_w, by_wp + s_w * r_eff_w + c_w * lat_w, l_val], float)
+                self._send_dual_arm_pose(side, wp_p, yaw_wp, wy_w, wp_w, wr_w, r_val, l_val, base_cmd=cmd.get("base"))
+            else:
+                cmd["lift"] = round(l_val, 5)
+                cmd["reach"] = round(r_val, 5)
+                cmd["wrist_yaw"] = wy_w
+                cmd["wrist_roll"] = wr_w
+                cmd["wrist_pitch"] = wp_w
+                self._send_cmd(cmd)
             min_ticks = max(1, int(settle_ticks))
             cap_ticks = max(min_ticks, int(max_settle_ticks)) if (track_base_tol is not None and cmd_xy is not None) else min_ticks
             cur_xy = prev_xy
@@ -8829,7 +9963,7 @@ class UniversalEgoRuntime:
                     self._drive_base(wp_x, wp_y, byaw, max_steps=70)
         return self._drive_base(bx, by, byaw, max_steps=100)
 
-    def _effective_reach_max(self, target_z: float | None = None) -> float:
+    def _effective_reach_max(self, target_z: float | None = None, *, arm: str | None = None) -> float:
         """Effective planar base-to-target reach limit including tool_offset, lateral offset, and reach grid."""
         work_r_max = max(self.spec.reach_min, float(self.spec.reach_max) - 0.04)
         if self.spec.grid_arm is not None and target_z is not None:
@@ -8845,9 +9979,10 @@ class UniversalEgoRuntime:
                 ]
             if valid_r:
                 work_r_max = min(work_r_max, max(valid_r))
-        r_eff = float(self.spec.tool_offset) + work_r_max
-        if abs(float(self.spec.lateral)) > 1e-4:
-            return math.hypot(r_eff, float(self.spec.lateral))
+        r_eff = self._arm_tool_offset(arm) + work_r_max
+        lat = self._arm_lateral(arm)
+        if abs(float(lat)) > 1e-4:
+            return math.hypot(r_eff, float(lat))
         return r_eff
 
     def _check_mobile_base_reach(
@@ -8859,6 +9994,8 @@ class UniversalEgoRuntime:
         ty: float,
         tz: float | None,
         drive_ok: bool,
+        *,
+        arm: str | None = None,
     ) -> bool:
         """Abort manipulation early if base stalled and target stays beyond arm reach + 0.12m slack."""
         if self.fixed_base or drive_ok:
@@ -8866,7 +10003,7 @@ class UniversalEgoRuntime:
         bx = float(self.odometry.get("x", 0.0))
         by = float(self.odometry.get("y", 0.0))
         dist_xy = float(math.hypot(float(tx) - bx, float(ty) - by))
-        eff_max = float(self._effective_reach_max(tz))
+        eff_max = float(self._effective_reach_max(tz, arm=arm))
         if dist_xy <= eff_max + 0.12:
             return True
         dist_r = round(dist_xy, 4)
@@ -8882,7 +10019,8 @@ class UniversalEgoRuntime:
             "base_stalled": True,
             "base_to_target_m": dist_r,
             "arm_reach_max_m": eff_r,
-            "holding": self._is_holding_now(),
+            "holding": self._arm_holding_check(None, arm),
+            **({"arm": arm} if self.is_dual_arm and arm else {}),
         }
         return False
 
@@ -8900,7 +10038,7 @@ class UniversalEgoRuntime:
             return None
 
     def _plan_pick_waypoints(
-        self, tx: float, ty: float, gz: float, top_z: float
+        self, tx: float, ty: float, gz: float, top_z: float, *, arm: str | None = None
     ) -> tuple[float, float, tuple[float, float, float], tuple[float, float, float]]:
         """Compute reachable approach and clear post-grasp carry waypoints for ``pick``."""
         approach_z = _cap_lift(max(top_z + 0.08, gz + 0.06), self.spec)
@@ -8910,7 +10048,7 @@ class UniversalEgoRuntime:
             carry_z = min(self.spec.lift_max, max(approach_z, top_z + 0.14, gz + 0.16))
         else:
             carry_z = _cap_lift(max(approach_z, gz + 0.10), self.spec)
-        _, r_pick, _ = self._target_to_planar(tx, ty, gz)
+        _, r_pick, _ = self._target_to_planar(tx, ty, gz, arm=arm)
         app_reach_ok = self.spec.grid_arm is None or self.spec.grid_arm.reachable(approach_z, r_pick)
         cry_reach_ok = self.spec.grid_arm is None or self.spec.grid_arm.reachable(carry_z, r_pick)
         app_tgt_z = approach_z if app_reach_ok else min(approach_z, gz + 0.040)
@@ -8922,11 +10060,13 @@ class UniversalEgoRuntime:
             tx, ty, app_tgt_z,
             min_lift=(approach_z - 0.01) if app_reach_ok else (gz + 0.015),
             prefer_lift_weight=1.5,
+            arm=arm,
         )
         cry_xyz = self._reachable_lift_target(
             tx, ty, cry_tgt_z,
             min_lift=(carry_z - 0.01) if cry_reach_ok else (gz + 0.045),
             prefer_lift_weight=1.5,
+            arm=arm,
         )
         return approach_z, carry_z, app_xyz, cry_xyz
 
@@ -8939,9 +10079,16 @@ class UniversalEgoRuntime:
             if _is_pure_pressable_obj(obj):
                 self._execute_press(job, "press", plan)
                 return
+            arm: str | None = (
+                self._select_arm_for_target(obj.center, requested_arm=plan.get("arm", "auto"), action="pick")
+                if self.is_dual_arm
+                else None
+            )
+            if arm is not None:
+                self.active_arm = arm
             before_pos = obj.center.copy()
             obj_cx, obj_cy = float(obj.center[0]), float(obj.center[1])
-            tx, ty, gz, wy, is_rim = self._select_grasp_pose(obj)
+            tx, ty, gz, wy, is_rim = self._select_grasp_pose(obj, arm=arm)
             top_z = float(obj.top_z)
 
         # Quick fresh look at target (zero clock drift) to refine XY/Z/rim if slightly shifted
@@ -8953,7 +10100,7 @@ class UniversalEgoRuntime:
                         fresh = self.objects[tid]
                         if np.linalg.norm(fresh.center[:2] - np.array([obj_cx, obj_cy])) <= 0.15:
                             obj_cx, obj_cy = float(fresh.center[0]), float(fresh.center[1])
-                            tx, ty, gz, wy, is_rim = self._select_grasp_pose(fresh)
+                            tx, ty, gz, wy, is_rim = self._select_grasp_pose(fresh, arm=arm)
                             top_z = float(fresh.top_z)
             except (_EpisodeEnded, _SkillAborted):
                 raise
@@ -8962,11 +10109,11 @@ class UniversalEgoRuntime:
 
         self._recent_placed = None
         if not self.fixed_base:
-            bx, by, byaw = self._compute_stand_base(tx, ty, target_z=gz)
+            bx, by, byaw = self._compute_stand_base(tx, ty, target_z=gz, arm=arm)
             drive_d = math.hypot(bx - self.odometry["x"], by - self.odometry["y"])
             if drive_d > 0.03:
                 drive_ok = self._drive_base(bx, by, byaw)
-                if not self._check_mobile_base_reach(job, "pick", tid, tx, ty, gz, drive_ok):
+                if not self._check_mobile_base_reach(job, "pick", tid, tx, ty, gz, drive_ok, arm=arm):
                     return
                 if drive_d > 0.15 and callable(getattr(self.link, "sensors", None)):
                     self._safe_post_motion_reobserve(run_vlm=False)
@@ -8975,28 +10122,28 @@ class UniversalEgoRuntime:
                         fresh = self.objects[tid]
                         if np.linalg.norm(fresh.center[:2] - np.array([obj_cx, obj_cy])) <= 0.15:
                             obj_cx, obj_cy = float(fresh.center[0]), float(fresh.center[1])
-                            tx, ty, gz, wy, is_rim = self._select_grasp_pose(fresh)
+                            tx, ty, gz, wy, is_rim = self._select_grasp_pose(fresh, arm=arm)
                             top_z = float(fresh.top_z)
-            self._align_base_lateral(tx, ty)
-            _, r_chk, _ = self._target_to_planar(tx, ty, gz)
+            self._align_base_lateral(tx, ty, arm=arm)
+            _, r_chk, _ = self._target_to_planar(tx, ty, gz, arm=arm)
             if r_chk > self.spec.reach_max - 0.015:
-                bx2, by2, byaw2 = self._compute_stand_base(tx, ty, target_z=gz, prefer_standoff=False)
+                bx2, by2, byaw2 = self._compute_stand_base(tx, ty, target_z=gz, prefer_standoff=False, arm=arm)
                 if math.hypot(bx2 - self.odometry["x"], by2 - self.odometry["y"]) > 0.03:
                     drive_ok2 = self._drive_base(bx2, by2, byaw2)
-                    if not self._check_mobile_base_reach(job, "pick", tid, tx, ty, gz, drive_ok2):
+                    if not self._check_mobile_base_reach(job, "pick", tid, tx, ty, gz, drive_ok2, arm=arm):
                         return
-                    self._align_base_lateral(tx, ty)
+                    self._align_base_lateral(tx, ty, arm=arm)
 
         approach_z, carry_z, (app_x, app_y, app_z), (cry_x, cry_y, cry_z) = self._plan_pick_waypoints(
-            tx, ty, gz, top_z
+            tx, ty, gz, top_z, arm=arm
         )
 
         job.log.append(
-            f"open gripper & {'rim-' if is_rim else ''}approach {tid} at "
+            f"open gripper{f' [{arm}]' if arm else ''} & {'rim-' if is_rim else ''}approach {tid} at "
             f"({app_x:.3f}, {app_y:.3f}, {app_z:.3f}) wy={wy:.2f}"
         )
-        self._set_gripper("open")
-        self._move_world_xyz(app_x, app_y, app_z, wrist_yaw=wy, tol=0.020, allow_base_drive=False, step_m=0.22)
+        self._set_gripper("open", arm=arm)
+        self._move_world_xyz(app_x, app_y, app_z, wrist_yaw=wy, tol=0.020, allow_base_drive=False, step_m=0.22, arm=arm)
 
         # Pre-descend wrist camera re-centering for small/thin/clipped graspables before lowering arm
         wrist_cam = next((cid for cid in self._cameras if any(tok in cid.lower() for tok in ("hand", "wrist", "grip"))), None)
@@ -9071,10 +10218,10 @@ class UniversalEgoRuntime:
                         tx, ty = nx_c, ny_c
                         obj_cx, obj_cy = nx_c, ny_c
                         approach_z, carry_z, (app_x, app_y, app_z), (cry_x, cry_y, cry_z) = self._plan_pick_waypoints(
-                            tx, ty, gz, top_z
+                            tx, ty, gz, top_z, arm=arm
                         )
                         job.log.append(f"wrist-recenter {tid} to ({tx:.3f}, {ty:.3f})")
-                        self._move_world_xyz(app_x, app_y, app_z, wrist_yaw=wy, tol=0.015, allow_base_drive=False, step_m=0.14)
+                        self._move_world_xyz(app_x, app_y, app_z, wrist_yaw=wy, tol=0.015, allow_base_drive=False, step_m=0.14, arm=arm)
             except (_EpisodeEnded, _SkillAborted):
                 raise
             except Exception:
@@ -9114,8 +10261,8 @@ class UniversalEgoRuntime:
                 wy_try = 0.0
                 used_rim = False
                 if not self.fixed_base:
-                    self._align_base_lateral(cur_x, cur_y)
-                self._move_world_xyz(cur_x, cur_y, approach_z, wrist_yaw=wy_try, tol=0.020, allow_base_drive=False, step_m=0.22)
+                    self._align_base_lateral(cur_x, cur_y, arm=arm)
+                self._move_world_xyz(cur_x, cur_y, approach_z, wrist_yaw=wy_try, tol=0.020, allow_base_drive=False, step_m=0.22, arm=arm)
             elif self.fixed_base:
                 cur_x, cur_y, cur_gz = tx, ty, gz - 0.010
             else:
@@ -9124,25 +10271,27 @@ class UniversalEgoRuntime:
             job.log.append(f"attempt {attempt}: descend to z={cur_gz:.3f}m, close, lift to z={cry_z:.3f}m")
             self._move_world_xyz(
                 cur_x, cur_y, cur_gz, wrist_yaw=wy_try, tol=0.012,
-                contact_stop_z=cur_gz, allow_base_drive=False, step_m=0.14,
+                contact_stop_z=cur_gz, allow_base_drive=False, step_m=0.14, arm=arm,
             )
-            grip = self._set_gripper("close")
-            pre_lift_holding = bool(self._is_holding_now(grip) or grip.get("holding") is True)
+            grip = self._set_gripper("close", arm=arm)
+            pre_lift_holding = bool(self._arm_holding_check(grip, arm) or grip.get("holding") is True)
             lift_x = cry_x if (cur_x == tx and cur_y == ty) else cur_x
             lift_y = cry_y if (cur_x == tx and cur_y == ty) else cur_y
             tcp_close_hdr = self._read_proprio()
-            tcp_close_pos = self._tcp_map_pos(tcp_close_hdr)
+            tcp_close_pos = self._tcp_map_pos(tcp_close_hdr, arm=arm)
             tcp_close_wy = float((tcp_close_hdr.get("joints") or self.joints).get("wrist_yaw", wy_try))
             tcp_close_byaw = float((tcp_close_hdr.get("odometry") or self.odometry).get("yaw", self.odometry.get("yaw", 0.0)))
             self._move_world_xyz(
-                lift_x, lift_y, cry_z, wrist_yaw=wy_try, tol=0.022, allow_base_drive=False, step_m=0.18,
+                lift_x, lift_y, cry_z, wrist_yaw=wy_try, tol=0.022, allow_base_drive=False, step_m=0.18, arm=arm,
             )
-            grip = self._read_proprio().get("gripper") or grip
-            holding = self._is_holding_now(grip)
+            hdr_after_lift = self._read_proprio()
+            grip = (self._extract_side_gripper(hdr_after_lift, arm) or grip) if arm else (hdr_after_lift.get("gripper") or grip)
+            holding = self._arm_holding_check(grip, arm)
             if not holding and pre_lift_holding and grip.get("state") == "closed":
                 self._step_clock(0.05)
-                grip = self._read_proprio().get("gripper") or grip
-                holding = self._is_holding_now(grip)
+                hdr_after_lift = self._read_proprio()
+                grip = (self._extract_side_gripper(hdr_after_lift, arm) or grip) if arm else (hdr_after_lift.get("gripper") or grip)
+                holding = self._arm_holding_check(grip, arm)
             if holding or grip.get("holding") is True:
                 holding = True
                 picked_rim = used_rim
@@ -9155,7 +10304,7 @@ class UniversalEgoRuntime:
                 )
                 break
             if attempt < 3:
-                self._set_gripper("open")
+                self._set_gripper("open", arm=arm)
                 if callable(getattr(self.link, "sensors", None)):
                     try:
                         self._refresh_perception(run_crops=False, run_vlm=False)
@@ -9164,18 +10313,18 @@ class UniversalEgoRuntime:
                                 fresh = self.objects[tid]
                                 if np.linalg.norm(fresh.center[:2] - np.array([obj_cx, obj_cy])) <= 0.12:
                                     obj_cx, obj_cy = float(fresh.center[0]), float(fresh.center[1])
-                                    tx, ty, gz, wy, is_rim = self._select_grasp_pose(fresh)
+                                    tx, ty, gz, wy, is_rim = self._select_grasp_pose(fresh, arm=arm)
                     except (_EpisodeEnded, _SkillAborted):
                         raise
                     except Exception:
                         pass
                 approach_z, carry_z, (app_x, app_y, app_z), (cry_x, cry_y, cry_z) = self._plan_pick_waypoints(
-                    tx, ty, gz, top_z
+                    tx, ty, gz, top_z, arm=arm
                 )
-                self._move_world_xyz(app_x, app_y, app_z, wrist_yaw=wy, tol=0.020, allow_base_drive=False, step_m=0.22)
+                self._move_world_xyz(app_x, app_y, app_z, wrist_yaw=wy, tol=0.020, allow_base_drive=False, step_m=0.22, arm=arm)
 
         if not holding:
-            self._set_gripper("open")
+            self._set_gripper("open", arm=arm)
             self._safe_post_motion_reobserve(run_vlm=False)
             with self._lock:
                 after_arr = self.objects[tid].center.copy() if tid in self.objects else before_pos.copy()
@@ -9191,6 +10340,7 @@ class UniversalEgoRuntime:
                 "holding": False,
                 "lifted_dz_m": lifted_dz,
                 "target_pos_after": after_pos,
+                **({"arm": arm} if self.is_dual_arm and arm else {}),
             }
             return
 
@@ -9203,24 +10353,24 @@ class UniversalEgoRuntime:
                     float(self.spec.lift_max),
                     max(carry_z, top_z + 0.14, start_ref_z + 0.16),
                 )
-                cur_lift_pos = self._tcp_map_pos()
+                cur_lift_pos = self._tcp_map_pos(arm=arm)
                 clr_x, clr_y, clr_z = self._reachable_lift_target(
                     float(cur_lift_pos[0]),
                     float(cur_lift_pos[1]),
                     clear_target_z,
                     min_lift=min(float(self.spec.lift_max), start_ref_z + 0.14),
                     prefer_lift_weight=1.5,
+                    arm=arm,
                 )
                 if clr_z >= float(cur_lift_pos[2]) + 0.015 and float(cur_lift_pos[2]) < clear_target_z - 0.015:
                     job.log.append(f"post-grasp clearance lift to z={clr_z:.3f}m")
                     self._move_world_xyz(
                         clr_x, clr_y, clr_z,
-                        wrist_yaw=picked_wy, tol=0.020, allow_base_drive=False, step_m=0.18,
+                        wrist_yaw=picked_wy, tol=0.020, allow_base_drive=False, step_m=0.18, arm=arm,
                     )
 
         with self._lock:
-            self.held_id = tid
-            self._held_grasp_local = None
+            grasp_local: tuple[float, float] | None = None
             if tid in self.objects:
                 obj_cur = self.objects[tid]
                 ref_cx, ref_cy = obj_cx, obj_cy
@@ -9233,8 +10383,8 @@ class UniversalEgoRuntime:
                 if off_d <= 0.12 and (picked_rim or off_d >= 0.006):
                     grip_yaw = grasp_byaw + grasp_wy
                     cg, sg = math.cos(grip_yaw), math.sin(grip_yaw)
-                    self._held_grasp_local = (cg * dx_c + sg * dy_c, -sg * dx_c + cg * dy_c)
-                new_c = self._tcp_map_pos()
+                    grasp_local = (cg * dx_c + sg * dy_c, -sg * dx_c + cg * dy_c)
+                new_c = self._tcp_map_pos(arm=arm)
                 delta_p = new_c - obj_cur.center
                 obj_cur.center = new_c
                 obj_cur.top_z += float(delta_p[2])
@@ -9246,9 +10396,13 @@ class UniversalEgoRuntime:
                 if obj_cur.points is not None and len(obj_cur.points) > 0:
                     obj_cur.points = obj_cur.points + delta_p
                 obj_cur.on = None
+            self._set_arm_held(arm, tid, grasp_local)
+            if arm is not None:
+                self.gripper_states[arm]["holding"] = True
+                self.gripper_states[arm]["state"] = "closed"
         self._safe_post_motion_reobserve(run_vlm=False)
         with self._lock:
-            after_arr = self.objects[tid].center.copy() if tid in self.objects else self._tcp_map_pos()
+            after_arr = self.objects[tid].center.copy() if tid in self.objects else self._tcp_map_pos(arm=arm)
         lifted_dz = round(float(after_arr[2] - before_pos[2]), 4)
         after_pos = [round(float(v), 4) for v in after_arr]
         job.state = "succeeded"
@@ -9259,6 +10413,7 @@ class UniversalEgoRuntime:
             "rimGrasp": bool(picked_rim),
             "lifted_dz_m": lifted_dz,
             "target_pos_after": after_pos,
+            **({"arm": arm} if self.is_dual_arm and arm else {}),
         }
 
     def _execute_place(self, job: _SkillJob, plan: dict) -> None:
@@ -9271,19 +10426,28 @@ class UniversalEgoRuntime:
         wr = float(plan.get("roll", 0.0))
         sup_id = plan.get("support")
         front_normal = plan.get("frontNormal")
-        prev_held = self.held_id
+        arm: str | None = (
+            self._select_arm_for_target((sx, sy, sz), requested_arm=plan.get("arm", "auto"), action="place")
+            if self.is_dual_arm
+            else None
+        )
+        if arm is not None:
+            self.active_arm = arm
+        prev_held = (self._arm_held(arm) or self.held_id) if arm else self.held_id
+        held_grasp_local = self._held_grasp_local_by_arm.get(arm) if arm else self._held_grasp_local
         has_front = isinstance(front_normal, (list, tuple)) and len(front_normal) >= 2
         place_pitch = 0.65 if (has_front and not self.fixed_base and self.spec.grid_arm is not None and approach_z >= 1.25) else 0.0
         drop_pitch = min(place_pitch, 0.45) if place_pitch > 0.0 else 0.0
 
-        cur_tcp = self._tcp_map_pos()
+        cur_tcp = self._tcp_map_pos(arm=arm)
         transit_z = approach_z
         if not has_front:
+            held_set = {x for x in (prev_held, self.holding_left, self.holding_right, self.held_id) if x is not None}
             if not self.fixed_base:
                 with self._lock:
                     max_sup_top = max(
                         (float(o.top_z) for o in self.objects.values()
-                         if o.id != self.held_id and not _is_shelf_cat(o.category)
+                         if o.id not in held_set and not _is_shelf_cat(o.category)
                          and _cat_matches_any(o.category, _TABLETOP_SUPPORT_CATS)
                          and 0.25 <= float(o.top_z) <= 1.10),
                         default=0.0,
@@ -9299,7 +10463,7 @@ class UniversalEgoRuntime:
                     held_max_dim = float(held_obj.size.max()) if held_obj is not None else 0.06
                     max_obs_top = max(
                         (float(o.top_z) for o in self.objects.values()
-                         if o.id not in (prev_held, sup_id)
+                         if o.id not in held_set and o.id != sup_id
                          and not _is_shelf_cat(o.category)
                          and not _cat_matches_any(o.category, _TABLETOP_SUPPORT_CATS)
                          and float(o.bottom_z) <= 0.35
@@ -9316,7 +10480,7 @@ class UniversalEgoRuntime:
                 job.log.append(f"lift clear to z={transit_z:.3f}m before transit")
                 self._move_world_xyz(
                     float(cur_tcp[0]), float(cur_tcp[1]), transit_z,
-                    wrist_yaw=wy, wrist_roll=wr, tol=0.022, allow_base_drive=False, step_m=0.22,
+                    wrist_yaw=wy, wrist_roll=wr, tol=0.022, allow_base_drive=False, step_m=0.22, arm=arm,
                 )
 
         if not self.fixed_base:
@@ -9325,11 +10489,11 @@ class UniversalEgoRuntime:
                 bx, by = float(dock[0]), float(dock[1])
                 byaw = float(plan.get("yaw", math.atan2(sy - by, sx - bx)))
             else:
-                bx, by, byaw = self._compute_stand_base(sx, sy, target_z=sz)
+                bx, by, byaw = self._compute_stand_base(sx, sy, target_z=sz, arm=arm)
             drive_d = math.hypot(bx - self.odometry["x"], by - self.odometry["y"])
             if drive_d > 0.03:
                 drive_ok = self._drive_base(bx, by, byaw)
-                if not self._check_mobile_base_reach(job, "place", sup_id, sx, sy, sz, drive_ok):
+                if not self._check_mobile_base_reach(job, "place", sup_id, sx, sy, sz, drive_ok, arm=arm):
                     return
             if (
                 drive_d > 0.15
@@ -9350,8 +10514,8 @@ class UniversalEgoRuntime:
                     if math.hypot(nsx - ox_tgt, nsy - oy_tgt) <= 0.14:
                         ox_tgt, oy_tgt = nsx, nsy
                         sx, sy = nsx, nsy
-                        if self._held_grasp_local is not None:
-                            lx_g, ly_g = self._held_grasp_local
+                        if held_grasp_local is not None:
+                            lx_g, ly_g = held_grasp_local
                             cand_sx, cand_sy = ox_tgt, oy_tgt
                             for _ in range(2):
                                 cand_h = math.atan2(cand_sy - self.odometry["y"], cand_sx - self.odometry["x"])
@@ -9360,14 +10524,14 @@ class UniversalEgoRuntime:
                                 cand_sx = ox_tgt - (c_p * lx_g - s_p * ly_g)
                                 cand_sy = oy_tgt - (s_p * lx_g + c_p * ly_g)
                             sx, sy = cand_sx, cand_sy
-            self._align_base_lateral(sx, sy)
+            self._align_base_lateral(sx, sy, arm=arm)
 
-        cur_tcp = self._tcp_map_pos()
+        cur_tcp = self._tcp_map_pos(arm=arm)
         if cur_tcp[2] < approach_z - 0.02 and not has_front:
             job.log.append(f"lift clear to z={approach_z:.3f}m")
             self._move_world_xyz(
                 float(cur_tcp[0]), float(cur_tcp[1]), approach_z,
-                wrist_yaw=wy, wrist_roll=wr, tol=0.022, allow_base_drive=False, step_m=0.22,
+                wrist_yaw=wy, wrist_roll=wr, tol=0.022, allow_base_drive=False, step_m=0.22, arm=arm,
             )
 
         if has_front:
@@ -9376,38 +10540,38 @@ class UniversalEgoRuntime:
             job.log.append(f"align in front of opening ({pre_x:.3f}, {pre_y:.3f}, {approach_z:.3f}) wp={place_pitch:.2f}")
             self._move_world_xyz(
                 pre_x, pre_y, approach_z,
-                wrist_yaw=wy, wrist_roll=wr, wrist_pitch=place_pitch, tol=0.022, allow_base_drive=False, step_m=0.22,
+                wrist_yaw=wy, wrist_roll=wr, wrist_pitch=place_pitch, tol=0.022, allow_base_drive=False, step_m=0.22, arm=arm,
             )
             self._move_world_xyz(
                 sx, sy, approach_z,
-                wrist_yaw=wy, wrist_roll=wr, wrist_pitch=place_pitch, tol=0.018, allow_base_drive=False, step_m=0.14,
+                wrist_yaw=wy, wrist_roll=wr, wrist_pitch=place_pitch, tol=0.018, allow_base_drive=False, step_m=0.14, arm=arm,
             )
         else:
             over_z = max(approach_z, transit_z)
             job.log.append(f"move above place spot ({sx:.3f}, {sy:.3f}, {over_z:.3f})")
-            self._move_world_xyz(sx, sy, over_z, wrist_yaw=wy, wrist_roll=wr, tol=0.020, allow_base_drive=False, step_m=0.22)
+            self._move_world_xyz(sx, sy, over_z, wrist_yaw=wy, wrist_roll=wr, tol=0.020, allow_base_drive=False, step_m=0.22, arm=arm)
 
         job.log.append(f"descend to z={sz:.3f}m with contact-stop guard")
         _, contact_stopped = self._move_world_xyz(
             sx, sy, sz, wrist_yaw=wy, wrist_roll=wr, wrist_pitch=drop_pitch, tol=0.012,
-            contact_stop_z=sz, allow_base_drive=False, step_m=0.14,
+            contact_stop_z=sz, allow_base_drive=False, step_m=0.14, arm=arm,
         )
         if contact_stopped:
             job.log.append("contact stop triggered; releasing cleanly")
 
         rel_hdr = self._read_proprio()
-        rel_tcp = self._tcp_map_pos(rel_hdr)
+        rel_tcp = self._tcp_map_pos(rel_hdr, arm=arm)
         placed_est = np.array([ox_tgt, oy_tgt, sz], float)
-        if self._held_grasp_local is not None:
+        if held_grasp_local is not None:
             rel_odom = rel_hdr.get("odometry") or self.odometry
             rel_joints = rel_hdr.get("joints") or self.joints
             rel_yaw = float(rel_odom.get("yaw", 0.0)) + float(rel_joints.get("wrist_yaw", wy))
             cr, sr = math.cos(rel_yaw), math.sin(rel_yaw)
-            lx_g, ly_g = self._held_grasp_local
+            lx_g, ly_g = held_grasp_local
             placed_est[0] = float(rel_tcp[0]) + (cr * lx_g - sr * ly_g)
             placed_est[1] = float(rel_tcp[1]) + (sr * lx_g + cr * ly_g)
 
-        self._set_gripper("open")
+        self._set_gripper("open", arm=arm)
         with self._lock:
             if prev_held and prev_held in self.objects:
                 obj = self.objects[prev_held]
@@ -9425,8 +10589,10 @@ class UniversalEgoRuntime:
                     obj.points = obj.points + delta_p
                 obj.on = sup_id
                 self._recent_placed = (prev_held, float(self.stamp), placed_est.copy(), obj.category)
-            self.held_id = None
-            self._held_grasp_local = None
+            self._set_arm_held(arm, None, None)
+            if arm is not None:
+                self.gripper_states[arm]["holding"] = False
+                self.gripper_states[arm]["state"] = "open"
             self._update_relations()
             self.version += 1
 
@@ -9439,28 +10605,30 @@ class UniversalEgoRuntime:
                 # Lift straight vertically first while holding drop_pitch so open fingers clear placed rim without dragging
                 self._move_world_xyz(
                     sx, sy, clear_z,
-                    wrist_yaw=wy, wrist_roll=wr, wrist_pitch=drop_pitch, tol=0.018, allow_base_drive=False,
+                    wrist_yaw=wy, wrist_roll=wr, wrist_pitch=drop_pitch, tol=0.018, allow_base_drive=False, arm=arm,
                 )
             job.log.append(f"retract horizontally out of opening to ({ret_x:.3f}, {ret_y:.3f})")
             self._move_world_xyz(
                 ret_x, ret_y, clear_z,
-                wrist_yaw=wy, wrist_roll=wr, wrist_pitch=drop_pitch, tol=0.022, allow_base_drive=False,
+                wrist_yaw=wy, wrist_roll=wr, wrist_pitch=drop_pitch, tol=0.022, allow_base_drive=False, arm=arm,
             )
             if abs(ret_z - clear_z) > 0.05:
                 self._move_world_xyz(
                     ret_x, ret_y, ret_z,
-                    wrist_yaw=wy, wrist_roll=wr, wrist_pitch=0.0, tol=0.024, allow_base_drive=False,
+                    wrist_yaw=wy, wrist_roll=wr, wrist_pitch=0.0, tol=0.024, allow_base_drive=False, arm=arm,
                 )
         else:
             job.log.append(f"retract cleanly to z={approach_z:.3f}m")
-            self._move_world_xyz(sx, sy, approach_z, tol=0.022, allow_base_drive=False)
+            self._move_world_xyz(sx, sy, approach_z, tol=0.022, allow_base_drive=False, arm=arm)
 
         pre_reobs_t = float(self.stamp)
         obs_t = self._safe_post_motion_reobserve(run_vlm=False)
-        grip_after = self._read_proprio().get("gripper") or self.gripper_state
-        holding_after = bool(self._is_holding_now(grip_after) or grip_after.get("holding") is True)
+        hdr_after = self._read_proprio()
+        grip_after = (self._extract_side_gripper(hdr_after, arm) or self.gripper_states.get(arm) or {}) if arm else (hdr_after.get("gripper") or self.gripper_state)
+        holding_after = bool(self._arm_holding_check(grip_after, arm) or grip_after.get("holding") is True)
         placed_arr = placed_est.copy()
         actual_on: str | None = sup_id
+        other_held = {x for x in (self.holding_left, self.holding_right, self.held_id) if x is not None}
         with self._lock:
             p_obj = self.objects.get(prev_held) if prev_held else None
             if p_obj is not None and obs_t is not None and p_obj.last_seen > pre_reobs_t + 1e-4:
@@ -9469,7 +10637,7 @@ class UniversalEgoRuntime:
             elif obs_t is not None:
                 near_fresh = [
                     o for o in self.objects.values()
-                    if o.id != sup_id and o.last_seen > pre_reobs_t + 1e-4
+                    if o.id != sup_id and o.id not in other_held and o.last_seen > pre_reobs_t + 1e-4
                     and o.category not in _SUPPORT_CATS
                     and math.hypot(float(o.center[0]) - float(placed_est[0]), float(o.center[1]) - float(placed_est[1])) <= 0.18
                 ]
@@ -9514,6 +10682,7 @@ class UniversalEgoRuntime:
             "off_target_m": off_target_m,
             "actual_on": actual_on,
             **({"on_target": on_target} if on_target is not None else {}),
+            **({"arm": arm} if self.is_dual_arm and arm else {}),
         }
 
     def _fixed_base_top_clear_approach(
@@ -9527,26 +10696,27 @@ class UniversalEgoRuntime:
         wrist_roll: float = 0.0,
         wrist_pitch: float = 0.0,
         tol: float = 0.018,
+        arm: str | None = None,
     ) -> float:
         """Lift above obstacle clearance before moving in XY to fixed-base standoff, then descend vertically."""
         top_z = min(self.spec.lift_max, max(float(target_z) + 0.08, float(clear_z)))
-        cur = self._tcp_map_pos()
+        cur = self._tcp_map_pos(arm=arm)
         if math.hypot(tx - float(cur[0]), ty - float(cur[1])) > 0.04 and float(cur[2]) < top_z - 0.02:
             self._move_world_xyz(
                 float(cur[0]), float(cur[1]), top_z,
                 wrist_yaw=wrist_yaw, wrist_roll=wrist_roll, wrist_pitch=wrist_pitch,
-                tol=0.022, allow_base_drive=False, step_m=0.16,
+                tol=0.022, allow_base_drive=False, step_m=0.16, arm=arm,
             )
         if top_z > float(target_z) + 0.02:
             self._move_world_xyz(
                 tx, ty, top_z,
                 wrist_yaw=wrist_yaw, wrist_roll=wrist_roll, wrist_pitch=wrist_pitch,
-                tol=0.020, allow_base_drive=False, step_m=0.16,
+                tol=0.020, allow_base_drive=False, step_m=0.16, arm=arm,
             )
         self._move_world_xyz(
             tx, ty, target_z,
             wrist_yaw=wrist_yaw, wrist_roll=wrist_roll, wrist_pitch=wrist_pitch,
-            tol=tol, allow_base_drive=False, step_m=0.10,
+            tol=tol, allow_base_drive=False, step_m=0.10, arm=arm,
         )
         return top_z
 
@@ -9563,24 +10733,25 @@ class UniversalEgoRuntime:
         wrist_roll: float = 0.0,
         wrist_pitch: float = 0.0,
         tol: float = 0.022,
+        arm: str | None = None,
     ) -> None:
         """Lift above obstacle clearance before retracting horizontally so open fingers never snag handles."""
         if top_z > float(target_z) + 0.02:
             self._move_world_xyz(
                 from_x, from_y, top_z,
                 wrist_yaw=wrist_yaw, wrist_roll=wrist_roll, wrist_pitch=wrist_pitch,
-                tol=tol, allow_base_drive=False, step_m=0.12,
+                tol=tol, allow_base_drive=False, step_m=0.12, arm=arm,
             )
             self._move_world_xyz(
                 ret_x, ret_y, top_z,
                 wrist_yaw=wrist_yaw, wrist_roll=wrist_roll, wrist_pitch=wrist_pitch,
-                tol=tol, allow_base_drive=False, step_m=0.16,
+                tol=tol, allow_base_drive=False, step_m=0.16, arm=arm,
             )
         else:
             self._move_world_xyz(
                 ret_x, ret_y, target_z,
                 wrist_yaw=wrist_yaw, wrist_roll=wrist_roll, wrist_pitch=wrist_pitch,
-                tol=tol, allow_base_drive=False, step_m=0.14,
+                tol=tol, allow_base_drive=False, step_m=0.14, arm=arm,
             )
 
     def _execute_open_close(self, job: _SkillJob, skill: str, plan: dict) -> None:
@@ -9616,6 +10787,13 @@ class UniversalEgoRuntime:
         nx: float,
         ny: float,
     ) -> None:
+        arm: str | None = (
+            self._select_arm_for_target((hx, hy, hz), requested_arm=plan.get("arm", "auto"), action=skill)
+            if self.is_dual_arm
+            else None
+        )
+        if arm is not None:
+            self.active_arm = arm
 
         door_reach_tol = max(0.45, float(max(obj.size[0], obj.size[1])) + 0.14)
         if callable(getattr(self.link, "sensors", None)):
@@ -9636,18 +10814,18 @@ class UniversalEgoRuntime:
                 pass
 
         if skill == "close":
-            self._set_gripper("close")
+            self._set_gripper("close", arm=arm)
 
         if not self.fixed_base:
             bx, by, byaw = self._compute_stand_base(
-                hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
+                hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=arm
             )
             drive_ok = True
             if skill == "close":
                 drive_ok = self._drive_clear_to_face(obj, bx, by, byaw, nx, ny)
             elif math.hypot(bx - self.odometry["x"], by - self.odometry["y"]) > 0.03 or abs(wrap_angle(byaw - self.odometry["yaw"])) > 0.08:
                 drive_ok = self._drive_base(bx, by, byaw, max_steps=100)
-            if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok):
+            if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok, arm=arm):
                 return
             with self._lock:
                 cur_obj = self.objects.get(tid)
@@ -9661,12 +10839,12 @@ class UniversalEgoRuntime:
                     hx, hy, hz, nx, ny = nhx, nhy, nhz, nnx, nny
                     if shift1 > 0.06 and skill == "open":
                         nbx, nby, nbyaw = self._compute_stand_base(
-                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
+                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=arm
                         )
                         drive_ok1 = self._drive_base(nbx, nby, nbyaw, max_steps=100)
-                        if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok1):
+                        if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok1, arm=arm):
                             return
-            self._align_base_lateral(hx, hy)
+            self._align_base_lateral(hx, hy, arm=arm)
             self._safe_post_motion_reobserve(run_vlm=False)
             with self._lock:
                 cur_obj = self.objects.get(tid)
@@ -9681,12 +10859,12 @@ class UniversalEgoRuntime:
                     hx, hy, hz, nx, ny = nhx, nhy, nhz, nnx, nny
                     if shift2 > 0.06 and skill == "open":
                         nbx, nby, nbyaw = self._compute_stand_base(
-                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
+                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=arm
                         )
                         drive_ok2 = self._drive_base(nbx, nby, nbyaw, max_steps=100)
-                        if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok2):
+                        if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok2, arm=arm):
                             return
-                        self._align_base_lateral(hx, hy)
+                        self._align_base_lateral(hx, hy, arm=arm)
                         if shift2 > 0.08:
                             self._safe_post_motion_reobserve(run_vlm=False)
                             with self._lock:
@@ -9702,19 +10880,19 @@ class UniversalEgoRuntime:
                                     hx, hy, hz, nx, ny = nh2x, nh2y, nh2z, nn2x, nn2y
                                     if shift3 > 0.06:
                                         n2bx, n2by, n2byaw = self._compute_stand_base(
-                                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
+                                            hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=arm
                                         )
                                         drive_ok3 = self._drive_base(n2bx, n2by, n2byaw, max_steps=100)
-                                        if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok3):
+                                        if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok3, arm=arm):
                                             return
                                     if shift3 > 0.015:
-                                        self._align_base_lateral(hx, hy)
+                                        self._align_base_lateral(hx, hy, arm=arm)
                     elif shift2 > 0.015:
-                        self._align_base_lateral(hx, hy)
+                        self._align_base_lateral(hx, hy, arm=arm)
 
         before_pos = obj.center.copy()
         yaw_now = float(self.odometry["yaw"])
-        reach_at = self._planar_reach_at(hx, hy)
+        reach_at = self._planar_reach_at(hx, hy, arm=arm)
         ux, uy = -nx, -ny
         disp = 0.0
         n_vec = np.array([nx, ny], float)
@@ -9747,48 +10925,48 @@ class UniversalEgoRuntime:
 
         if skill == "close":
             wy_c, wp_c, wr_c = self._forward_poke_posture(hz)
-            if self.fixed_base and not self.fixed_heading:
+            if self.fixed_base and (not self.fixed_heading or arm is not None):
                 tip_ahead = 0.0
                 if obj.points is not None and len(obj.points) >= 6:
                     rel_tip = float(np.percentile((obj.points[:, :2] - np.array([hx, hy])) @ n_vec, 99))
                     tip_ahead = max(0.0, min(rel_tip, 0.16))
-                pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * (0.14 + tip_ahead), hy + ny * (0.14 + tip_ahead))
-                push_x, push_y = self._clamp_xy_to_reach(hx - nx * 0.22, hy - ny * 0.22)
+                pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * (0.14 + tip_ahead), hy + ny * (0.14 + tip_ahead), arm=arm)
+                push_x, push_y = self._clamp_xy_to_reach(hx - nx * 0.22, hy - ny * 0.22, arm=arm)
                 job.log.append(f"close {tid} (fixed-base xyz): standoff ({pre_x:.3f}, {pre_y:.3f}, {hz:.3f})")
                 if self.spec.wrist_pitch_max < 0.25:
                     top_z_c = self._fixed_base_top_clear_approach(
                         pre_x, pre_y, hz, float(obj.top_z) + 0.05,
-                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.018,
+                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.018, arm=arm,
                     )
                     self._move_world_xyz(
                         push_x, push_y, hz,
-                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.020, allow_base_drive=False, step_m=0.055,
+                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.020, allow_base_drive=False, step_m=0.055, arm=arm,
                     )
-                    self._set_gripper("open")
+                    self._set_gripper("open", arm=arm)
                     self._fixed_base_top_clear_retract(
                         push_x, push_y, pre_x, pre_y, hz, top_z_c,
-                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.022,
+                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.022, arm=arm,
                     )
                 else:
                     self._move_world_xyz(
                         pre_x, pre_y, hz,
-                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.018, allow_base_drive=False, step_m=0.14,
+                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.018, allow_base_drive=False, step_m=0.14, arm=arm,
                     )
                     self._move_world_xyz(
                         push_x, push_y, hz,
-                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.020, allow_base_drive=False, step_m=0.08,
+                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.020, allow_base_drive=False, step_m=0.08, arm=arm,
                     )
-                    self._set_gripper("open")
+                    self._set_gripper("open", arm=arm)
                     self._move_world_xyz(
                         pre_x, pre_y, hz,
-                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.022, allow_base_drive=False, step_m=0.14,
+                        wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.022, allow_base_drive=False, step_m=0.14, arm=arm,
                     )
             else:
                 pre_r = max(self.spec.reach_min, reach_at - 0.14)
                 job.log.append(f"close {tid}: poke standoff at ({hx:.3f}, {hy:.3f}, {hz:.3f}) wp={wp_c:.2f}")
                 self._move_planar_pose(
                     yaw_now, pre_r, hz,
-                    wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.018,
+                    wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.018, arm=arm,
                 )
                 is_mobile_grid = (not self.fixed_base and self.spec.grid_arm is not None)
                 push_stroke = 0.18 if is_mobile_grid else (0.34 if not self.fixed_base else 0.24)
@@ -9796,7 +10974,7 @@ class UniversalEgoRuntime:
                 self._move_planar_pose(
                     yaw_now, push_arm_r, hz,
                     wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c,
-                    tol=0.020, step_m=0.06, max_steps_per_wp=22,
+                    tol=0.020, step_m=0.06, max_steps_per_wp=22, arm=arm,
                 )
                 if is_mobile_grid:
                     bx0, by0 = float(self.odometry["x"]), float(self.odometry["y"])
@@ -9811,11 +10989,11 @@ class UniversalEgoRuntime:
                         }
                         for k in range(1, 9)
                     ]
-                    self._execute_synced_steps(adv_wps, step_s=0.05, settle_ticks=3, stop_on_stall=True)
-                self._set_gripper("open")
+                    self._execute_synced_steps(adv_wps, step_s=0.05, settle_ticks=3, stop_on_stall=True, arm=arm)
+                self._set_gripper("open", arm=arm)
                 self._move_planar_pose(
                     yaw_now, pre_r, hz,
-                    wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.022, step_m=0.12,
+                    wrist_yaw=wy_c, wrist_roll=wr_c, wrist_pitch=wp_c, tol=0.022, step_m=0.12, arm=arm,
                 )
 
             self._safe_post_motion_reobserve(run_vlm=False)
@@ -9836,35 +11014,35 @@ class UniversalEgoRuntime:
                     else:
                         ghz = min(max(ghz, float(cur_obj.bottom_z) + 0.035), float(cur_obj.top_z) - 0.015)
                 _, wy_g, wp_g, wr_g = self._classify_open_posture(cur_obj, ghx, ghy, ghz, gnx, gny)
-                if self.fixed_base and not self.fixed_heading:
-                    gpre_x, gpre_y = self._clamp_xy_to_reach(ghx + gnx * 0.14, ghy + gny * 0.14)
-                    geng_x, geng_y = self._clamp_xy_to_reach(ghx - gnx * 0.018, ghy - gny * 0.018)
-                    gpush_x, gpush_y = self._clamp_xy_to_reach(ghx - gnx * 0.22, ghy - gny * 0.22)
-                    self._set_gripper("open")
+                if self.fixed_base and (not self.fixed_heading or arm is not None):
+                    gpre_x, gpre_y = self._clamp_xy_to_reach(ghx + gnx * 0.14, ghy + gny * 0.14, arm=arm)
+                    geng_x, geng_y = self._clamp_xy_to_reach(ghx - gnx * 0.018, ghy - gny * 0.018, arm=arm)
+                    gpush_x, gpush_y = self._clamp_xy_to_reach(ghx - gnx * 0.22, ghy - gny * 0.22, arm=arm)
+                    self._set_gripper("open", arm=arm)
                     if self.spec.wrist_pitch_max < 0.25:
                         top_z_g = self._fixed_base_top_clear_approach(
                             gpre_x, gpre_y, ghz, float(cur_obj.top_z) + 0.05,
-                            wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020,
+                            wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, arm=arm,
                         )
                     else:
                         top_z_g = ghz
-                        self._move_world_xyz(gpre_x, gpre_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, allow_base_drive=False, step_m=0.16)
-                    self._move_world_xyz(geng_x, geng_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.014, allow_base_drive=False, step_m=0.08)
-                    self._set_gripper("close")
-                    self._move_world_xyz(gpush_x, gpush_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, allow_base_drive=False, step_m=0.055)
-                    self._set_gripper("open")
+                        self._move_world_xyz(gpre_x, gpre_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, allow_base_drive=False, step_m=0.16, arm=arm)
+                    self._move_world_xyz(geng_x, geng_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.014, allow_base_drive=False, step_m=0.08, arm=arm)
+                    self._set_gripper("close", arm=arm)
+                    self._move_world_xyz(gpush_x, gpush_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, allow_base_drive=False, step_m=0.055, arm=arm)
+                    self._set_gripper("open", arm=arm)
                     if self.spec.wrist_pitch_max < 0.25:
                         self._fixed_base_top_clear_retract(
                             gpush_x, gpush_y, gpre_x, gpre_y, ghz, top_z_g,
-                            wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.024,
+                            wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.024, arm=arm,
                         )
                     else:
-                        self._move_world_xyz(gpre_x, gpre_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.024, allow_base_drive=False, step_m=0.16)
+                        self._move_world_xyz(gpre_x, gpre_y, ghz, wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.024, allow_base_drive=False, step_m=0.16, arm=arm)
                 else:
                     if not self.fixed_base:
-                        self._align_base_lateral(ghx, ghy)
+                        self._align_base_lateral(ghx, ghy, arm=arm)
                     yaw_g = float(self.odometry["yaw"])
-                    reach_g = self._planar_reach_at(ghx, ghy)
+                    reach_g = self._planar_reach_at(ghx, ghy, arm=arm)
                     lead_r = reach_g
                     if _is_drawer_cat(cur_obj.category) and cur_obj.points is not None and len(cur_obj.points) >= 6:
                         gn_vec = np.array([gnx, gny], float)
@@ -9876,20 +11054,21 @@ class UniversalEgoRuntime:
                                 self._planar_reach_at(
                                     ghx + gnx * (lead_p - gh_proj),
                                     ghy + gny * (lead_p - gh_proj),
+                                    arm=arm,
                                 ),
                             )
                     pre_rg = max(self.spec.reach_min, min(reach_g, lead_r) - 0.12)
                     eng_rg = min(self.spec.reach_max, reach_g + 0.015)
-                    self._set_gripper("open")
+                    self._set_gripper("open", arm=arm)
                     self._move_planar_pose(
                         yaw_g, pre_rg, ghz,
-                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, step_m=0.25, max_steps_per_wp=24,
+                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, step_m=0.25, max_steps_per_wp=24, arm=arm,
                     )
                     self._move_planar_pose(
                         yaw_g, eng_rg, ghz,
-                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.014, step_m=0.14, max_steps_per_wp=24,
+                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.014, step_m=0.14, max_steps_per_wp=24, arm=arm,
                     )
-                    last_grip_c = self._set_gripper("close")
+                    last_grip_c = self._set_gripper("close", arm=arm)
                     if last_grip_c.get("holding") is False and _is_drawer_cat(cur_obj.category):
                         c_probes: list[tuple[float, float]] = [
                             (max(self.spec.reach_min, lead_r - 0.045), ghz),
@@ -9905,16 +11084,16 @@ class UniversalEgoRuntime:
                                 continue
                             seen_c.add(key_p)
                             pre_probe = max(self.spec.reach_min, min(pre_rg, pr_r - 0.075))
-                            self._set_gripper("open")
+                            self._set_gripper("open", arm=arm)
                             self._move_planar_pose(
                                 yaw_g, pre_probe, pr_z,
-                                wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, step_m=0.25, max_steps_per_wp=24,
+                                wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, step_m=0.25, max_steps_per_wp=24, arm=arm,
                             )
                             self._move_planar_pose(
                                 yaw_g, pr_r, pr_z,
-                                wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.014, step_m=0.14, max_steps_per_wp=24,
+                                wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.014, step_m=0.14, max_steps_per_wp=24, arm=arm,
                             )
-                            last_grip_c = self._set_gripper("close")
+                            last_grip_c = self._set_gripper("close", arm=arm)
                             if last_grip_c.get("holding") is not False:
                                 ghz = pr_z
                                 reach_g = pr_r
@@ -9923,7 +11102,7 @@ class UniversalEgoRuntime:
                     push_rg = min(self.spec.reach_max - 0.015, reach_g + push_ext)
                     self._move_planar_pose(
                         yaw_g, push_rg, ghz,
-                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, step_m=0.06, max_steps_per_wp=22,
+                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.020, step_m=0.06, max_steps_per_wp=22, arm=arm,
                     )
                     if not self.fixed_base:
                         ux_g, uy_g = -gnx, -gny
@@ -9939,47 +11118,47 @@ class UniversalEgoRuntime:
                             }
                             for k in range(1, 7)
                         ]
-                        self._execute_synced_steps(push_wps, step_s=0.05, settle_ticks=3, stop_on_stall=True)
-                    self._set_gripper("open")
+                        self._execute_synced_steps(push_wps, step_s=0.05, settle_ticks=3, stop_on_stall=True, arm=arm)
+                    self._set_gripper("open", arm=arm)
                     self._move_planar_pose(
                         yaw_g, pre_rg, ghz,
-                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.024, step_m=0.20, max_steps_per_wp=22,
+                        wrist_yaw=wy_g, wrist_roll=wr_g, wrist_pitch=wp_g, tol=0.024, step_m=0.20, max_steps_per_wp=22, arm=arm,
                     )
                 self._safe_post_motion_reobserve(run_vlm=False)
                 disp = _measure_disp(is_open=False)
         else:
             is_linear, wy_o, wp_o, wr_o = self._classify_open_posture(obj, hx, hy, hz, nx, ny)
-            if self.fixed_base and not self.fixed_heading and self.spec.wrist_pitch_max < 0.25:
+            if self.fixed_base and not self.fixed_heading and self.spec.wrist_pitch_max < 0.25 and arm is None:
                 top_z = min(self.spec.lift_max, max(hz + 0.14, float(obj.top_z) + 0.05))
                 job.log.append(
                     f"open {tid} (fixed-base top-down): handle ({hx:.3f}, {hy:.3f}, {hz:.3f}) n=({nx:.2f},{ny:.2f})"
                 )
 
                 def _fixed_top_pull(tx_h: float, ty_h: float, pull_z: float, *, close_grip: bool) -> None:
-                    tx_c, ty_c = self._clamp_xy_to_reach(tx_h, ty_h)
+                    tx_c, ty_c = self._clamp_xy_to_reach(tx_h, ty_h, arm=arm)
                     hook_z = min(max(pull_z, self.spec.lift_min), self.spec.lift_max)
-                    self._set_gripper("open")
+                    self._set_gripper("open", arm=arm)
                     self._move_world_xyz(
                         tx_c, ty_c, top_z,
-                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.018, allow_base_drive=False, step_m=0.16,
+                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.018, allow_base_drive=False, step_m=0.16, arm=arm,
                     )
                     self._move_world_xyz(
                         tx_c, ty_c, hook_z,
-                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.012, allow_base_drive=False, step_m=0.06,
+                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.012, allow_base_drive=False, step_m=0.06, arm=arm,
                     )
                     if close_grip:
-                        self._set_gripper("close")
+                        self._set_gripper("close", arm=arm)
                     px_end, py_end = tx_c, ty_c
                     for i in range(1, 7):
-                        px_end, py_end = self._clamp_xy_to_reach(tx_c + nx * (0.24 * (i / 6.0)), ty_c + ny * (0.24 * (i / 6.0)))
+                        px_end, py_end = self._clamp_xy_to_reach(tx_c + nx * (0.24 * (i / 6.0)), ty_c + ny * (0.24 * (i / 6.0)), arm=arm)
                         self._move_world_xyz(
                             px_end, py_end, hook_z,
-                            wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, allow_base_drive=False, step_m=0.08,
+                            wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, allow_base_drive=False, step_m=0.08, arm=arm,
                         )
-                    self._set_gripper("open")
+                    self._set_gripper("open", arm=arm)
                     self._move_world_xyz(
                         px_end, py_end, top_z,
-                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.022, allow_base_drive=False, step_m=0.18,
+                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.022, allow_base_drive=False, step_m=0.18, arm=arm,
                     )
 
                 _fixed_top_pull(hx, hy, hz - 0.006, close_grip=True)
@@ -10004,22 +11183,23 @@ class UniversalEgoRuntime:
                         "displacementM": round(disp, 3),
                         "handle_displacement_m": round(disp, 4),
                         "partial_warning": True,
+                        **({"arm": arm} if self.is_dual_arm and arm else {}),
                     }
                     return
-            elif self.fixed_base and not self.fixed_heading:
-                pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * 0.12, hy + ny * 0.12)
-                eng_x, eng_y = self._clamp_xy_to_reach(hx - nx * 0.018, hy - ny * 0.018)
+            elif self.fixed_base and (not self.fixed_heading or arm is not None):
+                pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * 0.12, hy + ny * 0.12, arm=arm)
+                eng_x, eng_y = self._clamp_xy_to_reach(hx - nx * 0.018, hy - ny * 0.018, arm=arm)
                 job.log.append(f"open {tid} (fixed-base xyz): handle ({hx:.3f}, {hy:.3f}, {hz:.3f})")
-                self._set_gripper("open")
-                self._move_world_xyz(pre_x, pre_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.020, allow_base_drive=False, step_m=0.16)
-                self._move_world_xyz(eng_x, eng_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.014, allow_base_drive=False, step_m=0.10)
-                self._set_gripper("close")
+                self._set_gripper("open", arm=arm)
+                self._move_world_xyz(pre_x, pre_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.020, allow_base_drive=False, step_m=0.16, arm=arm)
+                self._move_world_xyz(eng_x, eng_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.014, allow_base_drive=False, step_m=0.10, arm=arm)
+                self._set_gripper("close", arm=arm)
                 for i in range(1, 7):
-                    px_i, py_i = self._clamp_xy_to_reach(eng_x + nx * (0.24 * (i / 6.0)), eng_y + ny * (0.24 * (i / 6.0)))
-                    self._move_world_xyz(px_i, py_i, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, allow_base_drive=False, step_m=0.08)
-                self._set_gripper("open")
-                ret_x, ret_y = self._clamp_xy_to_reach(eng_x + nx * 0.34, eng_y + ny * 0.34)
-                self._move_world_xyz(ret_x, ret_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.024, allow_base_drive=False, step_m=0.18)
+                    px_i, py_i = self._clamp_xy_to_reach(eng_x + nx * (0.24 * (i / 6.0)), eng_y + ny * (0.24 * (i / 6.0)), arm=arm)
+                    self._move_world_xyz(px_i, py_i, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, allow_base_drive=False, step_m=0.08, arm=arm)
+                self._set_gripper("open", arm=arm)
+                ret_x, ret_y = self._clamp_xy_to_reach(eng_x + nx * 0.34, eng_y + ny * 0.34, arm=arm)
+                self._move_world_xyz(ret_x, ret_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.024, allow_base_drive=False, step_m=0.18, arm=arm)
                 self._safe_post_motion_reobserve(run_vlm=True)
                 disp = _measure_disp(is_open=True)
                 if disp < 0.08:
@@ -10034,6 +11214,7 @@ class UniversalEgoRuntime:
                         "displacementM": round(disp, 3),
                         "handle_displacement_m": round(disp, 4),
                         "partial_warning": True,
+                        **({"arm": arm} if self.is_dual_arm and arm else {}),
                     }
                     return
             else:
@@ -10050,16 +11231,16 @@ class UniversalEgoRuntime:
                     f"open {tid} ({'linear' if is_linear else 'arc'}): handle ({hx:.3f}, {hy:.3f}, {hz:.3f}) "
                     f"wy={wy_o:.2f} wp={wp_o:.2f} wr={wr_o:.2f}"
                 )
-                self._set_gripper("open")
+                self._set_gripper("open", arm=arm)
                 self._move_planar_pose(
                     yaw_now, pre_r, hz,
-                    wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.020, step_m=0.25, max_steps_per_wp=28,
+                    wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.020, step_m=0.25, max_steps_per_wp=28, arm=arm,
                 )
                 self._move_planar_pose(
                     yaw_now, eng_r, hz,
-                    wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.014, step_m=0.14, max_steps_per_wp=26,
+                    wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.014, step_m=0.14, max_steps_per_wp=26, arm=arm,
                 )
-                grip = self._set_gripper("close")
+                grip = self._set_gripper("close", arm=arm)
                 last_grip = grip
                 if grip.get("holding") is False:
                     retry_probes: list[tuple[float, float, float, float, float]] = []
@@ -10072,7 +11253,7 @@ class UniversalEgoRuntime:
                             if lead_p > h_proj:
                                 lead_r_o = min(
                                     reach_at,
-                                    self._planar_reach_at(hx + nx * (lead_p - h_proj), hy + ny * (lead_p - h_proj)),
+                                    self._planar_reach_at(hx + nx * (lead_p - h_proj), hy + ny * (lead_p - h_proj), arm=arm),
                                 )
                         rr_lin = min(self.spec.reach_max, max(reach_at, lead_r_o) + 0.026)
                         if self.spec.grid_arm is None:
@@ -10097,25 +11278,25 @@ class UniversalEgoRuntime:
                     for alt_wy, alt_wp, alt_wr, retry_r, retry_hz in retry_probes:
                         if hinge_info is not None and abs(alt_wy - math.pi) < 0.05 and hinge_info[2] > 0.0:
                             alt_wy = -math.pi
-                        self._set_gripper("open")
+                        self._set_gripper("open", arm=arm)
                         self._move_planar_pose(
                             yaw_now, pre_r, retry_hz,
-                            wrist_yaw=alt_wy, wrist_roll=alt_wr, wrist_pitch=alt_wp, tol=0.020, step_m=0.25, max_steps_per_wp=26,
+                            wrist_yaw=alt_wy, wrist_roll=alt_wr, wrist_pitch=alt_wp, tol=0.020, step_m=0.25, max_steps_per_wp=26, arm=arm,
                         )
                         self._move_planar_pose(
                             yaw_now, retry_r, retry_hz,
-                            wrist_yaw=alt_wy, wrist_roll=alt_wr, wrist_pitch=alt_wp, tol=0.014, step_m=0.15, max_steps_per_wp=26,
+                            wrist_yaw=alt_wy, wrist_roll=alt_wr, wrist_pitch=alt_wp, tol=0.014, step_m=0.15, max_steps_per_wp=26, arm=arm,
                         )
-                        last_grip = self._set_gripper("close")
+                        last_grip = self._set_gripper("close", arm=arm)
                         wy_o, wp_o, wr_o, hz = alt_wy, alt_wp, alt_wr, retry_hz
                         if last_grip.get("holding") is not False:
                             break
 
                 if last_grip.get("holding") is False:
-                    self._set_gripper("open")
+                    self._set_gripper("open", arm=arm)
                     self._move_planar_pose(
                         yaw_now, pre_r, hz,
-                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.025, step_m=0.30, max_steps_per_wp=22,
+                        wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.025, step_m=0.30, max_steps_per_wp=22, arm=arm,
                     )
                     job.state = "failed"
                     job.message = f"open failed on {tid}: missed/slipped handle before pull (holding=False, handle_displacement_m=0.000m)"
@@ -10125,6 +11306,7 @@ class UniversalEgoRuntime:
                         "displacementM": 0.0,
                         "handle_displacement_m": 0.0,
                         "partial_warning": True,
+                        **({"arm": arm} if self.is_dual_arm and arm else {}),
                     }
                     return
 
@@ -10134,12 +11316,12 @@ class UniversalEgoRuntime:
                 if is_linear or self.fixed_base or self.spec.grid_arm is None:
                     pull_arm = 0.18 if (not self.fixed_base and self.spec.grid_arm is not None) else 0.24
                     n_arm = 6
-                    r_cur = self._planar_reach_at(hx, hy)
+                    r_cur = self._planar_reach_at(hx, hy, arm=arm)
                     for i in range(1, n_arm + 1):
                         r_step = max(self.spec.reach_min + 0.04, r_cur - pull_arm * (i / n_arm))
                         self._move_planar_pose(
                             yaw_now, r_step, hz,
-                            wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, step_m=0.08,
+                            wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, step_m=0.08, arm=arm,
                         )
                     if not self.fixed_base and self.spec.grid_arm is not None:
                         bx0, by0 = float(self.odometry["x"]), float(self.odometry["y"])
@@ -10155,18 +11337,20 @@ class UniversalEgoRuntime:
                             }
                             for k in range(1, 10)
                         ]
-                        self._execute_synced_steps(back_wps, step_s=0.05, settle_ticks=3, track_base_tol=0.035)
+                        self._execute_synced_steps(back_wps, step_s=0.05, settle_ticks=3, track_base_tol=0.035, arm=arm)
                 else:
                     hinge_info = hinge_info if hinge_info is not None else self._estimate_hinge_and_sign(obj, hx, hy, nx, ny)
                     hinge_x, hinge_y, arc_sgn = hinge_info
                     vx, vy = hx - hinge_x, hy - hinge_y
-                    r0 = min(max(self._planar_reach_at(hx, hy), self.spec.reach_min + 0.08), self.spec.reach_max - 0.04)
+                    r0 = min(max(self._planar_reach_at(hx, hy, arm=arm), self.spec.reach_min + 0.08), self.spec.reach_max - 0.04)
                     wy_lim = max(0.75, float(self.spec.wrist_yaw_max))
                     wy_safe = max(0.50, wy_lim - 0.08)
                     max_arc_rad = math.radians(96.0)
                     n_arc = 22
                     arc_wps = []
                     end_px, end_py, end_phi = hx, hy, 0.0
+                    tool_off_o = self._arm_tool_offset(arm)
+                    lat_o = self._arm_lateral(arm)
                     for k in range(1, n_arc + 1):
                         frac = k / n_arc
                         phi = arc_sgn * frac * max_arc_rad
@@ -10174,7 +11358,7 @@ class UniversalEgoRuntime:
                         px_k = hinge_x + cp * vx - sp * vy
                         py_k = hinge_y + sp * vx + cp * vy
                         r_k = min(max(self.spec.reach_min + 0.12, r0 - 0.025 * frac), self.spec.reach_max - 0.06)
-                        r_eff = float(self.spec.tool_offset) + r_k
+                        r_eff = tool_off_o + r_k
                         if abs(wy_o) > 1.8:
                             wy_arc = min(max(wy_o + phi, -math.pi), math.pi)
                             byaw_k = yaw_now
@@ -10188,8 +11372,8 @@ class UniversalEgoRuntime:
                                 wy_arc = math.copysign(wy_safe, desired_wy)
                                 byaw_k = wrap_angle(yaw_now + (desired_wy - wy_arc))
                         ck, sk = math.cos(byaw_k), math.sin(byaw_k)
-                        bx_k = px_k - r_eff * ck + float(self.spec.lateral) * sk
-                        by_k = py_k - r_eff * sk - float(self.spec.lateral) * ck
+                        bx_k = px_k - r_eff * ck + lat_o * sk
+                        by_k = py_k - r_eff * sk - lat_o * ck
                         last_wy_open = wy_arc
                         last_yaw_open = byaw_k
                         end_px, end_py, end_phi = px_k, py_k, phi
@@ -10201,10 +11385,10 @@ class UniversalEgoRuntime:
                             "wrist_roll": wr_o,
                             "wrist_pitch": wp_o,
                         })
-                    self._execute_synced_steps(arc_wps, step_s=0.05, settle_ticks=3, track_base_tol=0.032, max_settle_ticks=10)
+                    self._execute_synced_steps(arc_wps, step_s=0.05, settle_ticks=3, track_base_tol=0.032, max_settle_ticks=10, arm=arm)
 
-                held_end = self._is_holding_now()
-                self._set_gripper("open")
+                held_end = self._arm_holding_check(None, arm) if arm else self._is_holding_now()
+                self._set_gripper("open", arm=arm)
                 if not is_linear and not self.fixed_base and self.spec.grid_arm is not None and abs(end_phi) > 0.15:
                     cp_e, sp_e = math.cos(end_phi), math.sin(end_phi)
                     out_nx = cp_e * nx - sp_e * ny
@@ -10219,12 +11403,13 @@ class UniversalEgoRuntime:
                         tol=0.025,
                         allow_base_drive=False,
                         step_m=0.14,
+                        arm=arm,
                     )
                 else:
                     ret_r = max(self.spec.reach_min, float(self.joints.get("reach", pre_r)) - 0.16)
                     self._move_planar_pose(
                         last_yaw_open, ret_r, hz,
-                        wrist_yaw=last_wy_open, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.025, step_m=0.30, max_steps_per_wp=22,
+                        wrist_yaw=last_wy_open, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.025, step_m=0.30, max_steps_per_wp=22, arm=arm,
                     )
 
                 self._safe_post_motion_reobserve(run_vlm=True)
@@ -10241,6 +11426,7 @@ class UniversalEgoRuntime:
                         "displacementM": round(disp, 3),
                         "handle_displacement_m": round(disp, 4),
                         "partial_warning": True,
+                        **({"arm": arm} if self.is_dual_arm and arm else {}),
                     }
                     return
 
@@ -10265,6 +11451,7 @@ class UniversalEgoRuntime:
             "target": tid,
             "handle_displacement_m": disp_r,
             "partial_warning": partial_warn,
+            **({"arm": arm} if self.is_dual_arm and arm else {}),
         }
 
     def _execute_press(self, job: _SkillJob, skill: str, plan: dict) -> None:
@@ -10285,51 +11472,59 @@ class UniversalEgoRuntime:
         else:
             hx, hy, hz, nx, ny = self._resolve_press_target(obj)
 
+        arm: str | None = (
+            self._select_arm_for_target((hx, hy, hz), requested_arm=plan.get("arm", "auto"), action="press")
+            if self.is_dual_arm
+            else None
+        )
+        if arm is not None:
+            self.active_arm = arm
+
         if not self.fixed_base:
             bx, by, byaw = self._compute_stand_base(
-                hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True
+                hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=arm
             )
             if math.hypot(bx - self.odometry["x"], by - self.odometry["y"]) > 0.03 or abs(wrap_angle(byaw - self.odometry["yaw"])) > 0.08:
                 drive_ok_p = self._drive_base(bx, by, byaw, max_steps=100)
-                if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok_p):
+                if not self._check_mobile_base_reach(job, skill, tid, hx, hy, hz, drive_ok_p, arm=arm):
                     return
-            self._align_base_lateral(hx, hy)
+            self._align_base_lateral(hx, hy, arm=arm)
 
         wy_p, pitch_poke, wr_p = self._forward_poke_posture(hz)
-        self._set_gripper("close")
-        if self.fixed_base and not self.fixed_heading:
-            pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * 0.12, hy + ny * 0.12)
-            push_x, push_y = self._clamp_xy_to_reach(hx - nx * 0.15, hy - ny * 0.15)
-            ret_x, ret_y = self._clamp_xy_to_reach(hx + nx * 0.22, hy + ny * 0.22)
+        self._set_gripper("close", arm=arm)
+        if self.fixed_base and (not self.fixed_heading or arm is not None):
+            pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * 0.12, hy + ny * 0.12, arm=arm)
+            push_x, push_y = self._clamp_xy_to_reach(hx - nx * 0.15, hy - ny * 0.15, arm=arm)
+            ret_x, ret_y = self._clamp_xy_to_reach(hx + nx * 0.22, hy + ny * 0.22, arm=arm)
             job.log.append(f"{skill} {tid} (fixed-base xyz): standoff ({pre_x:.3f}, {pre_y:.3f}, {hz:.3f})")
             if self.spec.wrist_pitch_max < 0.25:
                 self._fixed_base_top_clear_approach(
                     pre_x, pre_y, hz, float(obj.top_z) + 0.05,
-                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.018,
+                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.018, arm=arm,
                 )
             else:
                 self._move_world_xyz(
                     pre_x, pre_y, hz,
-                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.018, allow_base_drive=False, step_m=0.14,
+                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.018, allow_base_drive=False, step_m=0.14, arm=arm,
                 )
             refined = self._refine_panel_button_eye_in_hand(obj, hx, hy, hz)
             if refined is not None:
                 hx, hy, hz = refined
-                pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * 0.12, hy + ny * 0.12)
-                push_x, push_y = self._clamp_xy_to_reach(hx - nx * 0.15, hy - ny * 0.15)
-                ret_x, ret_y = self._clamp_xy_to_reach(hx + nx * 0.22, hy + ny * 0.22)
+                pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * 0.12, hy + ny * 0.12, arm=arm)
+                push_x, push_y = self._clamp_xy_to_reach(hx - nx * 0.15, hy - ny * 0.15, arm=arm)
+                ret_x, ret_y = self._clamp_xy_to_reach(hx + nx * 0.22, hy + ny * 0.22, arm=arm)
                 job.log.append(f"{skill} {tid}: eye-in-hand refined start button ({hx:.3f}, {hy:.3f}, {hz:.3f})")
                 self._move_world_xyz(
                     pre_x, pre_y, hz,
-                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.016, allow_base_drive=False, step_m=0.14,
+                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.016, allow_base_drive=False, step_m=0.14, arm=arm,
                 )
             job.log.append(f"{skill} {tid} (fixed-base xyz): decisive press to ({push_x:.3f}, {push_y:.3f}, {hz:.3f}) and hold 2.8s")
             self._move_world_xyz(
                 push_x, push_y, hz,
-                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.008, allow_base_drive=False, step_m=0.08,
+                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.008, allow_base_drive=False, step_m=0.08, arm=arm,
             )
             self._hold_steps(2.8, step_s=0.05)
-            push_tcp = self._tcp_map_pos()
+            push_tcp = self._tcp_map_pos(arm=arm)
             contact_confirmed = bool(
                 math.hypot(float(push_tcp[0]) - hx, float(push_tcp[1]) - hy) <= 0.12
                 and abs(float(push_tcp[2]) - hz) <= 0.08
@@ -10337,11 +11532,11 @@ class UniversalEgoRuntime:
             job.log.append(f"{skill} {tid} (fixed-base xyz): retract to ({ret_x:.3f}, {ret_y:.3f}, {hz:.3f})")
             self._move_world_xyz(
                 ret_x, ret_y, hz,
-                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.022, allow_base_drive=False, step_m=0.16,
+                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.022, allow_base_drive=False, step_m=0.16, arm=arm,
             )
         else:
             yaw_now = float(self.odometry["yaw"])
-            reach_at = self._planar_reach_at(hx, hy)
+            reach_at = self._planar_reach_at(hx, hy, arm=arm)
             pre_r = max(self.spec.reach_min, reach_at - 0.12)
             push_r = min(self.spec.reach_max, reach_at + 0.035)
             ret_r = max(self.spec.reach_min, reach_at - 0.25)
@@ -10349,15 +11544,15 @@ class UniversalEgoRuntime:
             job.log.append(f"{skill} {tid}: standoff r={pre_r:.3f}m z={hz:.3f}m wy={wy_p:.2f} wp={pitch_poke:.2f}")
             self._move_planar_pose(
                 yaw_now, pre_r, hz,
-                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.020, step_m=0.12, max_steps_per_wp=40,
+                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.020, step_m=0.12, max_steps_per_wp=40, arm=arm,
             )
             refined = self._refine_panel_button_eye_in_hand(obj, hx, hy, hz)
             if refined is not None:
                 hx, hy, hz = refined
                 if not self.fixed_base:
-                    self._align_base_lateral(hx, hy)
+                    self._align_base_lateral(hx, hy, arm=arm)
                 yaw_now = float(self.odometry["yaw"])
-                reach_at = self._planar_reach_at(hx, hy)
+                reach_at = self._planar_reach_at(hx, hy, arm=arm)
                 wy_p, pitch_poke, wr_p = self._forward_poke_posture(hz)
                 pre_r = max(self.spec.reach_min, reach_at - 0.12)
                 push_r = min(self.spec.reach_max, reach_at + 0.035)
@@ -10365,16 +11560,16 @@ class UniversalEgoRuntime:
                 job.log.append(f"{skill} {tid}: eye-in-hand refined start button ({hx:.3f}, {hy:.3f}, {hz:.3f})")
                 self._move_planar_pose(
                     yaw_now, pre_r, hz,
-                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.018, step_m=0.12, max_steps_per_wp=40,
+                    wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.018, step_m=0.12, max_steps_per_wp=40, arm=arm,
                 )
             job.log.append(f"{skill} {tid}: decisive press to r={push_r:.3f}m and hold 2.8s")
             self._move_planar_pose(
                 yaw_now, push_r, hz,
                 wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke,
-                tol=0.015, contact_stop_xy=None, step_m=0.045, max_steps_per_wp=30,
+                tol=0.015, contact_stop_xy=None, step_m=0.045, max_steps_per_wp=30, arm=arm,
             )
             self._hold_steps(2.8, step_s=0.05)
-            push_tcp = self._tcp_map_pos()
+            push_tcp = self._tcp_map_pos(arm=arm)
             contact_confirmed = bool(
                 math.hypot(float(push_tcp[0]) - hx, float(push_tcp[1]) - hy) <= 0.10
                 and abs(float(push_tcp[2]) - hz) <= 0.08
@@ -10382,10 +11577,10 @@ class UniversalEgoRuntime:
             job.log.append(f"{skill} {tid}: retract to r={ret_r:.3f}m")
             self._move_planar_pose(
                 yaw_now, ret_r, hz,
-                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.024, step_m=0.40, max_steps_per_wp=22,
+                wrist_yaw=wy_p, wrist_roll=wr_p, wrist_pitch=pitch_poke, tol=0.024, step_m=0.40, max_steps_per_wp=22, arm=arm,
             )
         self._hold_steps(0.45, step_s=0.05)
-        ret_tcp = self._tcp_map_pos()
+        ret_tcp = self._tcp_map_pos(arm=arm)
         retracted_m = round(float(np.linalg.norm(ret_tcp - push_tcp)), 4)
         self._safe_post_motion_reobserve(run_vlm=False)
         pressed_pos = [round(hx, 4), round(hy, 4), round(hz, 4)]
@@ -10399,6 +11594,7 @@ class UniversalEgoRuntime:
             "pressed_pos": pressed_pos,
             "contact_confirmed": contact_confirmed,
             "retracted_m": retracted_m,
+            **({"arm": arm} if self.is_dual_arm and arm else {}),
         }
 
     def _execute_wipe(self, job: _SkillJob, plan: dict) -> None:
@@ -10427,12 +11623,21 @@ class UniversalEgoRuntime:
             ex, ey = sx + c * 0.12, sy + s * 0.12
         sz = _cap_lift(sup.top_z + 0.015, self.spec)
         z_hi = _cap_lift(sz + 0.08, self.spec)
-        self._move_world_xyz(sx, sy, z_hi, tol=0.020)
-        self._move_world_xyz(sx, sy, sz, tol=0.015, contact_stop_z=sz, allow_base_drive=False)
-        self._move_world_xyz(ex, ey, sz, tol=0.018, allow_base_drive=False)
-        self._move_world_xyz(ex, ey, z_hi, tol=0.020, allow_base_drive=False)
+        arm: str | None = (
+            self._select_arm_for_target((sx, sy, sz), requested_arm=plan.get("arm", "auto"), action="wipe")
+            if self.is_dual_arm
+            else None
+        )
+        if arm is not None:
+            self.active_arm = arm
+        self._move_world_xyz(sx, sy, z_hi, tol=0.020, arm=arm)
+        self._move_world_xyz(sx, sy, sz, tol=0.015, contact_stop_z=sz, allow_base_drive=False, arm=arm)
+        self._move_world_xyz(ex, ey, sz, tol=0.018, allow_base_drive=False, arm=arm)
+        self._move_world_xyz(ex, ey, z_hi, tol=0.020, allow_base_drive=False, arm=arm)
         job.state = "succeeded"
         job.message = "wipe complete"
+        if self.is_dual_arm and arm:
+            job.postcondition = {"arm": arm}
 
     @staticmethod
     def _explore_found_objects(obs: dict) -> bool:
@@ -10489,23 +11694,26 @@ class UniversalEgoRuntime:
         vj = self._virtual_joints(hdr.get("joints") or self.joints)
         cur_r, cur_l = float(vj["reach"]), float(vj["lift"])
         wy, wr, wp = float(vj["wrist_yaw"]), float(vj["wrist_roll"]), float(vj["wrist_pitch"])
+        nav_arm = self.active_arm if self.is_dual_arm else None
+        has_held = (self.holding_left is not None or self.holding_right is not None or self.held_id is not None) if self.is_dual_arm else (self.held_id is not None)
         safe_r = min(cur_r, max(self.spec.reach_min + 0.04, 0.12))
-        if self.held_id is not None or cur_r > max(float(self.spec.home_reach) + 0.05, 0.28):
+        if has_held or cur_r > max(float(self.spec.home_reach) + 0.05, 0.28):
             if cur_r > safe_r + 0.03:
                 target_r, target_l = self._clamp_reach_lift(safe_r, cur_l)
                 self._move_planar_pose(
                     yaw_now, target_r, target_l,
                     wrist_yaw=wy, wrist_roll=wr, wrist_pitch=wp,
-                    tol=0.025, step_m=0.22,
+                    tol=0.025, step_m=0.22, arm=nav_arm,
                 )
                 hdr = self._read_proprio()
                 vj = self._virtual_joints(hdr.get("joints") or self.joints)
                 cur_r, cur_l = float(vj["reach"]), float(vj["lift"])
-        if self.held_id is not None:
+        if has_held:
+            held_set = {x for x in (self.held_id, self.holding_left, self.holding_right) if x is not None}
             with self._lock:
                 max_sup_top = max(
                     (float(o.top_z) for o in self.objects.values()
-                     if o.id != self.held_id and not _is_shelf_cat(o.category)
+                     if o.id not in held_set and not _is_shelf_cat(o.category)
                      and (
                          _cat_matches_any(o.category, _TABLETOP_SUPPORT_CATS)
                          or o.category in ("plate", "tray")
@@ -10513,8 +11721,10 @@ class UniversalEgoRuntime:
                      and 0.25 <= float(o.top_z) <= 1.10),
                     default=0.0,
                 )
-                held_obj = self.objects.get(self.held_id)
-                held_h = float(held_obj.size[2]) if held_obj is not None else 0.06
+                held_h = max(
+                    (float(self.objects[hid].size[2]) for hid in held_set if hid in self.objects),
+                    default=0.06,
+                )
             carry_z = _cap_lift(
                 max(cur_l, (max_sup_top + held_h + 0.06) if max_sup_top > 0.25 else cur_l),
                 self.spec,
@@ -10524,7 +11734,7 @@ class UniversalEgoRuntime:
                 self._move_planar_pose(
                     yaw_now, r_lift, l_lift,
                     wrist_yaw=wy, wrist_roll=wr, wrist_pitch=wp,
-                    tol=0.025, step_m=0.22,
+                    tol=0.025, step_m=0.22, arm=nav_arm,
                 )
 
     def _execute_job_worker(self, job: _SkillJob, skill: str, plan: dict) -> None:
@@ -10552,9 +11762,13 @@ class UniversalEgoRuntime:
                 elif skill in ("assemble_onto", "fasten_onto", "insert_screw_into_hole"):
                     part = plan.get("part")
                     body_id = plan.get("body")
-                    if self.held_id != part and isinstance(part, str) and part in self.objects:
+                    arm_req = plan.get("arm", "auto")
+                    part_held = (part == self.held_id) or (
+                        self.is_dual_arm and part in (self.holding_left, self.holding_right)
+                    )
+                    if not part_held and isinstance(part, str) and part in self.objects:
                         obj = self.objects[part]
-                        sub_pick = {"target": part, "lift": float(obj.center[2])}
+                        sub_pick = {"target": part, "lift": float(obj.center[2]), **({"arm": arm_req} if self.is_dual_arm else {})}
                         self._execute_pick(job, sub_pick)
                     if job.state != "failed" and isinstance(body_id, str) and body_id in self.objects:
                         sup = self.objects[body_id]
@@ -10563,6 +11777,7 @@ class UniversalEgoRuntime:
                             "support": body_id, "into": False,
                             "spot": [float(sup.center[0]), float(sup.center[1]), sz],
                             "approachLift": _cap_lift(sup.top_z + 0.10, self.spec),
+                            **({"arm": arm_req} if self.is_dual_arm else {}),
                         }
                         self._execute_place(job, sub_place)
                 elif skill == "wipe":
@@ -10572,8 +11787,15 @@ class UniversalEgoRuntime:
                     if isinstance(on_id, str) and on_id in self.objects:
                         sup = self.objects[on_id]
                         z_hi = _cap_lift(sup.top_z + 0.10, self.spec)
-                        self._move_world_xyz(float(sup.center[0]), float(sup.center[1]), z_hi, wrist_roll=1.8)
-                        self._move_world_xyz(float(sup.center[0]), float(sup.center[1]), z_hi, wrist_roll=0.0)
+                        arm_p = (
+                            self._select_arm_for_target(sup.center, requested_arm=plan.get("arm", "auto"), action="pour")
+                            if self.is_dual_arm
+                            else None
+                        )
+                        if arm_p is not None:
+                            self.active_arm = arm_p
+                        self._move_world_xyz(float(sup.center[0]), float(sup.center[1]), z_hi, wrist_roll=1.8, arm=arm_p)
+                        self._move_world_xyz(float(sup.center[0]), float(sup.center[1]), z_hi, wrist_roll=0.0, arm=arm_p)
                     job.state = "succeeded"
                     job.message = "pour complete"
                 else:

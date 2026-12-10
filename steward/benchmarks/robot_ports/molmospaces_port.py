@@ -417,6 +417,7 @@ class MolmoSpacesPort(lb.LiberoPort):
         self.img_h = int(self.env._renderer.height)
         official_cams = list(self.env.camera_manager.registry.keys())
         self.cameras = {c: (self.img_w, self.img_h) for c in self._select_cameras(official_cams)}
+        self.video_cameras = {c: (self.img_w, self.img_h) for c in self._select_video_cameras(official_cams)}
 
         self._toff = 0.0
         self._active = False
@@ -578,14 +579,24 @@ class MolmoSpacesPort(lb.LiberoPort):
         self.left_g_cmd = 0.0
         self.gripper_state_cmd: str | None = None
 
+    @staticmethod
+    def _parse_camera_env(env_name: str, official_cams: list[str]) -> list[str] | None:
+        """Parse and validate a comma-separated camera override from an environment variable."""
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            return None
+        chosen = [c.strip() for c in raw.split(",") if c.strip()]
+        if not chosen:
+            raise ValueError(f"{env_name} must name at least one camera from {official_cams}")
+        bad = [c for c in chosen if c not in official_cams]
+        if bad:
+            raise KeyError(f"requested {env_name} {bad} not in official cameras {official_cams}")
+        return chosen
+
     def _select_cameras(self, official_cams: list[str]) -> list[str]:
-        req_cams_env = os.environ.get("MS_CAMERAS", "").strip()
-        if req_cams_env:
-            chosen = [c.strip() for c in req_cams_env.split(",") if c.strip()]
-            bad = [c for c in chosen if c not in official_cams]
-            if bad:
-                raise KeyError(f"requested MS_CAMERAS {bad} not in official cameras {official_cams}")
-            return chosen
+        requested = self._parse_camera_env("MS_CAMERAS", official_cams)
+        if requested is not None:
+            return requested
         if self.is_rby1:
             chosen = [c for c in ("head_camera", "wrist_camera_r") if c in official_cams]
             if not chosen:
@@ -596,16 +607,74 @@ class MolmoSpacesPort(lb.LiberoPort):
         wrist = [c for c in official_cams if "wrist" in c.lower()]
         return exo + wrist
 
+    def _select_video_cameras(self, official_cams: list[str]) -> list[str]:
+        """Select human-facing demo recording cameras, defaulting RBY1/RBY1M to normal-FOV follower + wrist."""
+        requested = self._parse_camera_env("MS_VIDEO_CAMERAS", official_cams)
+        if requested is not None:
+            return requested
+        if self.is_rby1 and "camera_follower" in official_cams:
+            return [c for c in ("camera_follower", "wrist_camera_r") if c in official_cams]
+        return list(self.cameras)
+
     # ---- dynamic camera pose hook for render sidecars ---------------------------------------------------------
+    def _robot_body_set(self) -> set[int]:
+        cached = getattr(self, "_cached_robot_bodies", None)
+        if cached is not None:
+            return cached
+        bodies: set[int] = set()
+        for bid in range(int(self.m.nbody)):
+            cur = bid
+            while cur > 0:
+                if cur == self.root:
+                    bodies.add(bid)
+                    break
+                cur = int(self.m.body_parentid[cur])
+        self._cached_robot_bodies = bodies
+        return bodies
+
+    def _unoccluded_follower_pos(self, pos: np.ndarray) -> np.ndarray:
+        """Pull ``camera_follower`` inside room walls when the behind-robot offset clips into geometry."""
+        import mujoco
+
+        p_anchor = np.asarray(self.d.xpos[self.root], dtype=np.float64) + np.array([0.0, 0.0, 1.50])
+        vec = pos - p_anchor
+        dist = float(np.linalg.norm(vec))
+        if dist <= 1e-6:
+            return pos
+        dir_v = vec / dist
+        robot_bodies = self._robot_body_set()
+        geomgroup = np.array([1, 1, 1, 0, 0, 0], dtype=np.uint8)
+        origin = p_anchor.copy()
+        rem = dist
+        for _ in range(16):
+            geomid = np.array([-1], dtype=np.int32)
+            t = float(mujoco.mj_ray(self.m, self.d, origin, dir_v, geomgroup, 1, -1, geomid))
+            gid = int(geomid[0])
+            if t < 0.0 or t >= rem or gid < 0:
+                return pos
+            if int(self.m.geom_bodyid[gid]) in robot_bodies:
+                step = max(t, 0.0) + 1e-3
+                origin = origin + dir_v * step
+                rem -= step
+                if rem <= 0.0:
+                    return pos
+                continue
+            hit_dist = (dist - rem) + t
+            return p_anchor + dir_v * max(0.45, hit_dist - 0.22)
+        return pos
+
     def camera_pose(self, cam: str) -> dict:
         self.env.camera_manager.registry.update_all_cameras(self.env)
         c = self.env.camera_manager.registry[cam]
         # Camera.get_pose() is cam-to-world in OpenCV axes (x right, y down, z forward).
         # Convert to MuJoCo camera axes (x right, y up, z -forward).
         T_cv = np.asarray(c.get_pose(), dtype=np.float64)
+        pos = np.asarray(T_cv[:3, 3], dtype=np.float64).copy()
+        if cam == "camera_follower" and self.is_rby1:
+            pos = self._unoccluded_follower_pos(pos)
         mat_mj = T_cv[:3, :3] @ np.diag([1.0, -1.0, -1.0])
         return {
-            "pos": T_cv[:3, 3].tolist(),
+            "pos": pos.tolist(),
             "mat": mat_mj.tolist(),
             "fovy": float(c.fov),
         }
@@ -730,17 +799,25 @@ class MolmoSpacesPort(lb.LiberoPort):
         return frame
 
     # ---- imaging ----------------------------------------------------------------------------------------------
+    def _render_camera(self, cam: str, width: int, height: int, *, need_depth: bool = True):
+        """Render RGB (and optionally metric depth) for any camera in ``env.camera_manager.registry``."""
+        if not self.native:
+            rgb, metres = self.renderer.render(cam, width, height)
+            return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
+        self.env.camera_manager.registry.update_all_cameras(self.env)
+        rgb = np.ascontiguousarray(self.env.render_rgb_frame(cam), dtype=np.uint8)
+        depth = (
+            np.ascontiguousarray(self.env.render_depth_frame(cam), dtype=np.float64)
+            if need_depth
+            else None
+        )
+        return rgb, depth
+
     def image(self, cam: str):
         if cam not in self.cameras:
             raise KeyError(f"no camera {cam!r}; official cameras: {list(self.cameras)}")
         w, h = self.cameras[cam]
-        if not self.native:
-            rgb, metres = self.renderer.render(cam, w, h)
-            return np.ascontiguousarray(rgb, dtype=np.uint8), np.asarray(metres, dtype=np.float64)
-        self.env.camera_manager.registry.update_all_cameras(self.env)
-        rgb = np.ascontiguousarray(self.env.render_rgb_frame(cam), dtype=np.uint8)
-        depth = np.ascontiguousarray(self.env.render_depth_frame(cam), dtype=np.float64)
-        return rgb, depth
+        return self._render_camera(cam, w, h, need_depth=True)
 
     def rgbd(self, cam) -> bytes:
         cam = cam or next(iter(self.cameras))
@@ -763,7 +840,11 @@ class MolmoSpacesPort(lb.LiberoPort):
     def camera_png(self, cam, width=None, height=None) -> bytes:
         from PIL import Image
 
-        rgb, _ = self.image(cam or next(iter(self.cameras)))
+        cam = cam or next(iter(self.cameras))
+        if cam not in self.cameras:
+            raise KeyError(f"no camera {cam!r}; official cameras: {list(self.cameras)}")
+        w, h = self.cameras[cam]
+        rgb, _ = self._render_camera(cam, w, h, need_depth=False)
         img = Image.fromarray(rgb)
         width, height = int(width or img.size[0]), int(height or img.size[1])
         if img.size != (width, height):
@@ -1346,7 +1427,10 @@ class MolmoSpacesPort(lb.LiberoPort):
         from PIL import Image
 
         self.next_frame = float(self.d.time) + self.frame_dt
-        row = np.concatenate([self.image(c)[0] for c in self.cameras], 1)
+        row = np.concatenate(
+            [self._render_camera(c, w, h, need_depth=False)[0] for c, (w, h) in self.video_cameras.items()],
+            1,
+        )
         Image.fromarray(row).save(os.path.join(self.out, "frames", f"{self.n_frames:05d}.jpg"), quality=90)
         self.n_frames += 1
 
@@ -1372,6 +1456,7 @@ class MolmoSpacesPort(lb.LiberoPort):
             "renderer": lb.renderer_choice(),
             "official_comparable": lb.renderer_choice() == "native",
             "cameras": list(self.cameras),
+            "video_cameras": list(self.video_cameras),
             "image": [self.img_w, self.img_h],
         }
         pipe_rec = {

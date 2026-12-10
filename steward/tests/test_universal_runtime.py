@@ -3757,3 +3757,686 @@ def test_mobile_pick_post_grasp_lift_clearance_with_headroom(tmp_path):
             rt_cap.stop()
     finally:
         port_cap.stop()
+
+
+# ---------------------------------------------------------------------------
+# Dual-Arm Support Tests (RoboTwin ALOHA-AgileX, ALOHA-ViperX, Mobile RBY1M)
+# ---------------------------------------------------------------------------
+class _MockDualArmPort:
+    """Configurable HTTP Robot Port supporting dual TCP, RoboTwin joint+link, or ALOHA joint+side modes."""
+
+    def __init__(
+        self,
+        body: str,
+        *,
+        mode: str = "tcp",  # "tcp" | "robotwin" | "aloha"
+        cameras: list[tuple[str, int, int, float]] | None = None,
+        close_holds_by_arm: dict[str, tuple[float, float, float]] | None = None,
+        identity_extra: dict | None = None,
+    ):
+        self.body = body
+        self.mode = mode
+        self.cameras = cameras or [("head_camera", 128, 128, 60.0)]
+        self.identity = {"robotId": "robot-1", "embodiment": body, **(identity_extra or {})}
+        self.spec, self.robot_model = _build_body_spec(body, self.identity)
+        self.odometry = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        self.target_odom = dict(self.odometry)
+        self.t = 0.0
+        self.clock_waits = 0
+        self.commands: list[dict] = []
+        self.rejected_commands: list[tuple[dict, str]] = []
+        self.close_holds_by_arm = dict(close_holds_by_arm or {})
+        self.gripper_closed = {"left": False, "right": False}
+        self.holding = {"left": False, "right": False}
+
+        if mode == "robotwin":
+            self.joints = {f"fl_joint{i}": 0.0 for i in range(1, 7)}
+            self.joints.update({f"fr_joint{i}": 0.0 for i in range(1, 7)})
+            self.target_joints = dict(self.joints)
+            self.tcp = {
+                "left": np.array([0.4562, 0.297, 0.885], float),
+                "right": np.array([0.4572, -0.3063, 0.885], float),
+            }
+        elif mode == "aloha":
+            self.joints = {
+                "vx300s_left/waist": 0.0, "vx300s_left/shoulder": 0.0, "vx300s_left/elbow": 0.0,
+                "vx300s_left/forearm_roll": 0.0, "vx300s_left/wrist_angle": 0.0, "vx300s_left/wrist_rotate": 0.0,
+                "vx300s_left/left_finger": 0.04, "vx300s_left/right_finger": 0.04,
+                "vx300s_right/waist": 0.0, "vx300s_right/shoulder": 0.0, "vx300s_right/elbow": 0.0,
+                "vx300s_right/forearm_roll": 0.0, "vx300s_right/wrist_angle": 0.0, "vx300s_right/wrist_rotate": 0.0,
+                "vx300s_right/left_finger": 0.04, "vx300s_right/right_finger": 0.04,
+            }
+            self.target_joints = dict(self.joints)
+            self.tcp = {
+                "left": np.array([0.35, 0.25, 0.85], float),
+                "right": np.array([0.35, -0.25, 0.85], float),
+            }
+        else:
+            ml = self.spec.arm_mounts.get("left", (self.spec.tool_offset, 0.25, self.spec.home_lift))
+            mr = self.spec.arm_mounts.get("right", (self.spec.tool_offset, -0.25, self.spec.home_lift))
+            self.joints = {}
+            self.target_joints = {}
+            self.tcp = {
+                "left": np.array([ml[0] + self.spec.home_reach, ml[1], self.spec.home_lift], float),
+                "right": np.array([mr[0] + self.spec.home_reach, mr[1], self.spec.home_lift], float),
+            }
+        self.target_tcp = {k: v.copy() for k, v in self.tcp.items()}
+        self.httpd: HTTPServer | None = None
+        self.thread: threading.Thread | None = None
+        self.url = ""
+
+    def _fk_tcp_map(self, side: str) -> np.ndarray:
+        if self.mode == "robotwin":
+            dummy = UniversalEgoRuntime.__new__(UniversalEgoRuntime)
+            dummy.estimator = type("_Est", (), {"robot_model": self.robot_model})()
+            dummy._joint_tree = UniversalEgoRuntime._index_joint_tree(self.robot_model)
+            poses = dummy._link_poses(joints=self.joints, odometry=self.odometry)
+            flange = "model/fl_link6" if side == "left" else "model/fr_link6"
+            tcp_p = pose_compose(poses[flange], {"p": [0.12, 0.0, 0.0], "q": [1.0, 0.0, 0.0, 0.0]})["p"]
+            return np.asarray(tcp_p, dtype=float)
+        if self.mode == "aloha":
+            prefix = "vx300s_left/" if side == "left" else "vx300s_right/"
+            waist = self.joints[f"{prefix}waist"]
+            sh = self.joints[f"{prefix}shoulder"]
+            elb = self.joints[f"{prefix}elbow"]
+            l1, l2 = 0.28, 0.28
+            r_hor = l1 * math.cos(sh) + l2 * math.cos(sh + elb)
+            rz = l1 * math.sin(sh) + l2 * math.sin(sh + elb)
+            rx = r_hor * math.cos(waist)
+            ry = r_hor * math.sin(waist)
+            lat = 0.25 if side == "left" else -0.25
+            return np.array([self.spec.tool_offset + rx, lat + ry, self.spec.home_lift + rz], float)
+        return self.tcp[side]
+
+    def _step_physics(self, dt: float) -> None:
+        self.t += max(0.01, float(dt))
+        for k in ("x", "y", "yaw"):
+            cur, tgt = self.odometry[k], self.target_odom[k]
+            step = 0.12 if k != "yaw" else 0.5
+            diff = wrap_angle(tgt - cur) if k == "yaw" else (tgt - cur)
+            self.odometry[k] = tgt if abs(diff) <= step else (
+                wrap_angle(cur + math.copysign(step, diff)) if k == "yaw" else cur + math.copysign(step, diff)
+            )
+        for jn in list(self.joints):
+            cur, tgt = self.joints[jn], self.target_joints[jn]
+            diff = tgt - cur
+            step = 0.35 if "finger" not in jn else 0.04
+            self.joints[jn] = tgt if abs(diff) <= step else cur + math.copysign(step, diff)
+        for side in ("left", "right"):
+            diff_v = self.target_tcp[side] - self.tcp[side]
+            d = float(np.linalg.norm(diff_v))
+            if d <= 0.05:
+                self.tcp[side] = self.target_tcp[side].copy()
+            else:
+                self.tcp[side] = self.tcp[side] + (diff_v / d) * 0.05
+
+    def _grippers_payload(self) -> dict:
+        if self.mode == "robotwin":
+            return {
+                f"{short}_link6": {
+                    "state": "closed" if self.gripper_closed[side] else "open",
+                    "holding": self.holding[side],
+                    "openingM": 0.03 if self.holding[side] else (0.0 if self.gripper_closed[side] else 0.08),
+                }
+                for side, short in (("left", "L"), ("right", "R"))
+            }
+        if self.mode == "aloha":
+            out = {}
+            for side in ("left", "right"):
+                prefix = f"vx300s_{side}/"
+                fg = [self.joints[f"{prefix}left_finger"], self.joints[f"{prefix}right_finger"]]
+                out[side] = {
+                    "state": "closed" if self.gripper_closed[side] else "open",
+                    "holding": None,  # Mimics aloha_port.py: inferred from fingerQpos!
+                    "fingerQpos": fg,
+                }
+            return out
+        return {
+            side: {
+                "state": "closed" if self.gripper_closed[side] else "open",
+                "holding": self.holding[side],
+            }
+            for side in ("left", "right")
+        }
+
+    def _proprio(self) -> dict:
+        hdr = {
+            "stamp": round(self.t, 4),
+            "episode": "dual-test-ep",
+            "odometry": {**self.odometry, "sigma": {"pos": 0.0, "yaw": 0.0}},
+            "joints": dict(self.joints),
+            "grippers": self._grippers_payload(),
+            "cameras": [{"id": cid, "intrinsics": {"width": w, "height": h, "fovy": fovy}}
+                        for cid, w, h, fovy in self.cameras],
+        }
+        if self.mode == "tcp":
+            hdr["tcp_left"] = [round(float(v), 5) for v in self.tcp["left"]]
+            hdr["tcp_right"] = [round(float(v), 5) for v in self.tcp["right"]]
+        elif self.mode == "aloha":
+            hdr["gripper"] = hdr["grippers"]["left"]
+        return hdr
+
+    def _update_gripper_close(self, side: str, val: str) -> None:
+        closed = str(val).lower() in ("close", "closed")
+        self.gripper_closed[side] = closed
+        if not closed:
+            self.holding[side] = False
+            if self.mode == "aloha":
+                self.target_joints[f"vx300s_{side}/left_finger"] = 0.04
+                self.target_joints[f"vx300s_{side}/right_finger"] = 0.04
+                self.joints[f"vx300s_{side}/left_finger"] = 0.04
+                self.joints[f"vx300s_{side}/right_finger"] = 0.04
+            return
+        cur_p = self._fk_tcp_map(side)
+        tgt_p = self.close_holds_by_arm.get(side)
+        if tgt_p is None:
+            near = True
+        else:
+            near = bool(np.linalg.norm(cur_p - np.asarray(tgt_p, float)) <= 0.12)
+        self.holding[side] = near
+        if self.mode == "aloha":
+            f_val = 0.015 if near else 0.002  # sum=0.030 > FINGER_HOLD_GAP_M(0.014) vs 0.004
+            self.target_joints[f"vx300s_{side}/left_finger"] = f_val
+            self.target_joints[f"vx300s_{side}/right_finger"] = f_val
+
+    def start(self) -> str:
+        port_obj = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send_json(self, code: int, obj: dict):
+                raw = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _reject(self, body_d: dict, msg: str):
+                port_obj.rejected_commands.append((dict(body_d), msg))
+                return self._send_json(400, {"error": msg})
+
+            def do_GET(self):
+                path = urlparse(self.path).path
+                if path == "/identity":
+                    return self._send_json(200, port_obj.identity)
+                if path in ("/sensors", "/sensors/proprioception"):
+                    return self._send_json(200, port_obj._proprio())
+                self.send_error(404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if self.path == "/command":
+                    port_obj.commands.append(dict(body))
+                    if port_obj.mode == "robotwin":
+                        extra = set(body) - {"joints", "gripper", "base"}
+                        if extra:
+                            return self._reject(body, f"no RoboTwin action for {sorted(extra)}")
+                        for jn, jv in (body.get("joints") or {}).items():
+                            if jn in port_obj.target_joints:
+                                port_obj.target_joints[jn] = float(jv)
+                        if isinstance(body.get("gripper"), dict):
+                            for gk, gv in body["gripper"].items():
+                                side = "left" if ("l_" in gk.lower() or "fl_" in gk.lower() or gk.lower() == "l") else "right"
+                                port_obj._update_gripper_close(side, str(gv))
+                        return self._send_json(200, {"ok": True, "t": round(port_obj.t, 4)})
+
+                    if port_obj.mode == "aloha":
+                        extra = set(body) - {"joints", "gripper", "action"}
+                        if extra:
+                            return self._reject(body, f"not translatable to ALOHA action: {sorted(extra)}")
+                        if isinstance(body.get("joints"), dict):
+                            for jn, jv in body["joints"].items():
+                                if jn not in port_obj.target_joints:
+                                    return self._reject(body, f"unknown ALOHA joint: {jn}")
+                                port_obj.target_joints[jn] = float(jv)
+                        if "gripper" in body:
+                            g = body["gripper"]
+                            if not isinstance(g, dict) or not set(g).issubset({"left", "right"}):
+                                return self._reject(body, "gripper must be dict keyed by left/right")
+                            for side, gv in g.items():
+                                port_obj._update_gripper_close(side, str(gv))
+                        return self._send_json(200, {"ok": True, "t": round(port_obj.t, 4)})
+
+                    if "base" in body:
+                        bx, by, byaw = (float(v) for v in body["base"])
+                        port_obj.target_odom = {"x": bx, "y": by, "yaw": wrap_angle(byaw)}
+                    for side in ("left", "right"):
+                        key = f"tcp_{side}"
+                        if key in body:
+                            arr = np.asarray(body[key], dtype=float)
+                            if arr.shape == (4, 4):
+                                p_w = pose_compose(
+                                    {"p": [port_obj.odometry["x"], port_obj.odometry["y"], 0.0],
+                                     "q": [math.cos(port_obj.odometry["yaw"] / 2), 0.0, 0.0, math.sin(port_obj.odometry["yaw"] / 2)]},
+                                    {"p": arr[:3, 3].tolist(), "q": [1.0, 0.0, 0.0, 0.0]},
+                                )["p"]
+                                port_obj.target_tcp[side] = np.asarray(p_w, dtype=float)
+                            else:
+                                port_obj.target_tcp[side] = np.asarray(arr.ravel()[:3], dtype=float)
+                        if f"gripper_{side}" in body:
+                            port_obj._update_gripper_close(side, str(body[f"gripper_{side}"]))
+                    return self._send_json(200, {"ok": True, "t": round(port_obj.t, 4)})
+
+                if self.path == "/clock/wait":
+                    port_obj.clock_waits += 1
+                    until = body.get("until")
+                    dt = 0.05 if until is None else max(0.01, float(until) - port_obj.t)
+                    port_obj._step_physics(dt)
+                    return self._send_json(200, {"t": round(port_obj.t, 4)})
+                self.send_error(404)
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        return self.url
+
+    def stop(self):
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+
+
+def test_dual_arm_build_body_spec_and_dynamic_detection():
+    """Verify dual-arm profile & proprioception detection without regressing single-arm embodiments."""
+    from steward.ego.universal_runtime import _detect_dual_arm_from_header
+
+    spec_rt, _ = _build_body_spec(
+        "robotwin-aloha-agilex",
+        {
+            "robotId": "robot-1",
+            "embodiment": "robotwin-aloha-agilex",
+            "grippers": {"left": "fl_link6", "right": "fr_link6"},
+            "action": "RoboTwin take_action(qpos, 14)",
+        },
+    )
+    assert spec_rt.is_dual_arm is True
+    assert spec_rt.selectable_arms == ("L", "R")
+    assert spec_rt.arm_mounts["left"][1] > 0.20
+    assert spec_rt.arm_mounts["right"][1] < -0.20
+    assert spec_rt.arm_grippers == {"left": "fl_link6", "right": "fr_link6"}
+    assert spec_rt.arm_joints["left"] == ("fl_joint1", "fl_joint2", "fl_joint3", "fl_joint4", "fl_joint5", "fl_joint6")
+    assert spec_rt.arm_joints["right"] == ("fr_joint1", "fr_joint2", "fr_joint3", "fr_joint4", "fr_joint5", "fr_joint6")
+
+    # Single-arm bodies must NOT be falsely promoted to dual-arm
+    for single_body in ("molmospaces-rby1m", "maniskill3-fetch", "vlabench-franka", "robocasa-panda-omron"):
+        spec_s, _ = _build_body_spec(single_body, {"robotId": "robot-1", "embodiment": single_body})
+        assert spec_s.is_dual_arm is False
+        assert spec_s.selectable_arms == ()
+
+    # Single-gripper RBY1M header carrying inactive left_arm_*/right_arm_* joint encoders must stay single-arm
+    det_single, _, _ = _detect_dual_arm_from_header({
+        "joints": {"left_arm_0": 0.0, "right_arm_0": 0.0, "torso_0": 0.0},
+        "grippers": {"gripper": {"state": "open", "holding": False}},
+    })
+    assert det_single is False
+
+    # Port-level dual-arm headers (ALOHA ViperX and bimanual RBY1M) promote cleanly
+    det_aloha, g_aloha, j_aloha = _detect_dual_arm_from_header({
+        "joints": {"vx300s_left/waist": 0.0, "vx300s_left/shoulder": 0.0, "vx300s_right/waist": 0.0, "vx300s_right/shoulder": 0.0},
+        "grippers": {"left": {"state": "open", "holding": None}, "right": {"state": "open", "holding": None}},
+    })
+    assert det_aloha is True
+    assert g_aloha == {"left": "left", "right": "right"}
+    assert j_aloha["left"][0].startswith("vx300s_left/") and j_aloha["right"][0].startswith("vx300s_right/")
+
+    det_rby, g_rby, j_rby = _detect_dual_arm_from_header({
+        "joints": {"left_arm_0": 0.0, "right_arm_0": 0.0},
+        "grippers": {"left": {"state": "open", "holding": False}, "right": {"state": "open", "holding": False}},
+    })
+    assert det_rby is True
+    assert g_rby == {"left": "left", "right": "right"}
+    assert j_rby == {"left": ("left_arm_0",), "right": ("right_arm_0",)}
+
+    spec_bi, _ = _build_body_spec(
+        "molmospaces-rby1m",
+        {
+            "robotId": "robot-1",
+            "embodiment": "molmospaces-rby1m",
+            "grippers": {"left": "left_gripper", "right": "right_gripper"},
+            "mounts": {"left": [0.22, 0.24, 1.05], "right": [0.22, -0.24, 1.05]},
+        },
+    )
+    assert spec_bi.is_dual_arm is True
+    assert spec_bi.selectable_arms == ("L", "R")
+    assert spec_bi.arm_mounts["left"] == pytest.approx((0.22, 0.24, 1.05))
+    assert spec_bi.arm_mounts["right"] == pytest.approx((0.22, -0.24, 1.05))
+
+
+def test_dual_arm_auto_selection_proximity_and_holding(tmp_path):
+    """Verify _select_arm_for_target respects explicit arm, empty-for-pick / holding-for-place, and rotated mounts."""
+    port = _MockDualArmPort("robotwin-aloha-agilex", mode="robotwin")
+    url = port.start()
+    try:
+        link = DirectRobotLink(url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "sel", body="robotwin-aloha-agilex")
+        try:
+            assert rt.is_dual_arm is True
+            assert rt.selectable_arms == ("L", "R")
+
+            # Empty hands: pick selects arm whose shoulder mount is closer in robot base frame
+            assert rt._select_arm_for_target((0.45, 0.25, 0.85), action="pick") == "left"
+            assert rt._select_arm_for_target((0.45, -0.25, 0.85), action="pick") == "right"
+
+            # Explicit overrides (including 'L'/'R' aliases and invalid value check)
+            assert rt._select_arm_for_target((0.45, 0.25, 0.85), requested_arm="R", action="pick") == "right"
+            assert rt._select_arm_for_target((0.45, -0.25, 0.85), requested_arm="left", action="pick") == "left"
+            with pytest.raises(ValueError, match="unknown arm"):
+                rt._select_arm_for_target((0.45, 0.0, 0.85), requested_arm="middle", action="pick")
+
+            # Holding bias: left holding -> pick prefers free right arm even for +Y target; place prefers left
+            rt.holding_left = "e:cube_l"
+            assert rt._select_arm_for_target((0.45, 0.30, 0.85), action="pick") == "right"
+            assert rt._select_arm_for_target((0.45, 0.30, 0.85), action="open") == "right"
+            assert rt._select_arm_for_target((0.45, 0.30, 0.85), action="press") == "right"
+            assert rt._select_arm_for_target((0.45, -0.30, 0.85), action="place") == "left"
+
+            # Right holding only -> pick prefers left; place prefers right
+            rt.holding_left = None
+            rt.holding_right = "e:cube_r"
+            assert rt._select_arm_for_target((0.45, -0.30, 0.85), action="pick") == "left"
+            assert rt._select_arm_for_target((0.45, 0.30, 0.85), action="place") == "right"
+
+            # Rotated base (yaw = +90 deg): robot-left is map -X, robot-right is map +X
+            rt.holding_right = None
+            odom_rot = {"x": 1.0, "y": 2.0, "yaw": math.pi / 2.0}
+            assert rt._select_arm_for_target((0.75, 2.45, 0.85), action="pick", base_odom=odom_rot) == "left"
+            assert rt._select_arm_for_target((1.25, 2.45, 0.85), action="pick", base_odom=odom_rot) == "right"
+        finally:
+            rt.stop()
+    finally:
+        port.stop()
+
+
+def test_dual_arm_tcp_dispatch_simultaneous_pick_place_press_move_tcp_delta_and_state(monkeypatch, tmp_path):
+    """End-to-end dual-arm HTTP workflow: auto dual-pick, independent release, press/open/move_tcp_delta, and ego/state."""
+    monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
+    from steward.ego.universal_runtime import _TrackedObject
+    from steward.scene.validate import validate_ego
+
+    port = _MockDualArmPort(
+        "robotwin-aloha-agilex",
+        mode="tcp",
+        close_holds_by_arm={"left": (0.45, 0.28, 0.82), "right": (0.45, 0.18, 0.82)},
+    )
+    url = port.start()
+    try:
+        from steward.cli import _start_ego
+        runtime, api = _start_ego(url, 0, tmp_path / "dual_tcp", body="robotwin-aloha-agilex")
+        try:
+            ident = call("GET", f"{api.url}/ego/identity")
+            assert ident["arms"] == ["L", "R"]
+
+            # Populate scene with 2 graspable cubes, 1 tray, 1 button, and 1 drawer
+            def _mk(oid, cat, xyz, size=(0.045, 0.045, 0.045), aff=("graspable",)):
+                cx, cy, cz = xyz
+                sx, sy, sz = size
+                pts, _ = _box_points_grid(xyz, size, step=0.01)
+                runtime.objects[oid] = _TrackedObject(
+                    id=oid, category=cat, categories={cat: 0.95}, prompts=[cat],
+                    prompt_scores={cat: 0.95}, center=np.array(xyz, float),
+                    size=np.array(size, float), yaw=0.0,
+                    top_z=cz + sz / 2.0, bottom_z=cz - sz / 2.0,
+                    interior_z=None, rim_z=None, color="red",
+                    affordances=list(aff), confidence=0.95, uncertainty_m=0.01,
+                    last_seen=0.0, points=pts,
+                )
+
+            _mk("e:cube_l", "cube", (0.45, 0.28, 0.82))
+            _mk("e:cube_r", "cube", (0.45, 0.18, 0.82))
+            _mk("e:cube_extra", "cube", (0.45, -0.25, 0.82))
+            _mk("e:tray", "tray", (0.46, 0.0, 0.78), size=(0.24, 0.22, 0.04), aff=("support-surface", "container"))
+            _mk("e:btn", "button", (0.44, -0.28, 0.84), size=(0.05, 0.05, 0.04), aff=("pressable",))
+            _mk("e:drawer", "drawer", (0.46, -0.18, 0.80), size=(0.22, 0.22, 0.10), aff=("pullable",))
+
+            # 1) Auto pick left-most cube -> chooses left, sends tcp_left + gripper_left
+            cmd_idx0 = len(port.commands)
+            rc1 = call("POST", f"{api.url}/ego/predict", {"skill": "pick", "params": {"target": "e:cube_l"}})
+            assert rc1["feasible"] is True and rc1["plan"]["arm"] == "left"
+            j1 = call("POST", f"{api.url}/skill/run", {"receipt": rc1["id"]})
+            res1 = call("POST", f"{api.url}/skill/wait", {"job": j1["id"], "timeoutS": 15.0})
+            assert res1["state"] == "succeeded"
+            assert res1["postcondition"]["arm"] == "left"
+            assert runtime.holding_left == "e:cube_l" and runtime.holding_right is None
+            c1 = port.commands[cmd_idx0:]
+            assert any("tcp_left" in c for c in c1) and any("gripper_left" in c for c in c1)
+            assert not any("tcp_right" in c or "gripper_right" in c for c in c1)
+
+            # 2) Auto pick 2nd cube (even at +0.18 Y!) -> auto picks free right arm simultaneously!
+            cmd_idx1 = len(port.commands)
+            rc2 = call("POST", f"{api.url}/ego/predict", {"skill": "pick", "params": {"target": "e:cube_r"}})
+            assert rc2["feasible"] is True and rc2["plan"]["arm"] == "right"
+            j2 = call("POST", f"{api.url}/skill/run", {"receipt": rc2["id"]})
+            res2 = call("POST", f"{api.url}/skill/wait", {"job": j2["id"], "timeoutS": 15.0})
+            assert res2["state"] == "succeeded"
+            assert res2["postcondition"]["arm"] == "right"
+            assert runtime.holding_left == "e:cube_l" and runtime.holding_right == "e:cube_r"
+            c2 = port.commands[cmd_idx1:]
+            assert any("tcp_right" in c for c in c2) and any("gripper_right" in c for c in c2)
+
+            # 3) Verify /ego/state dual-arm stateVars/relations & /ego/summary
+            st = call("GET", f"{api.url}/ego/state")
+            assert st["mode"] == "ego" and st["self"] == "e:self"
+            assert [e for e in validate_ego(st) if "stateVars" in e or "relations" in e] == []
+            me_vars = next(e for e in st["entities"] if e["id"] == "e:self")["stateVars"]
+            assert me_vars["holding"]["value"] is True
+            assert me_vars["left_holding"]["value"] is True
+            assert me_vars["right_holding"]["value"] is True
+            assert me_vars["gripper"]["value"] == {
+                "state": "closed",
+                "holding": True,
+                "left_holding": True,
+                "right_holding": True,
+                "left_held": "e:cube_l",
+                "right_held": "e:cube_r",
+            }
+            attached_links = {
+                r["a"]["entity"]: r["b"]["link"]
+                for r in st["relations"]
+                if r["type"] == "attached"
+            }
+            assert attached_links == {"e:cube_l": "fl_link6", "e:cube_r": "fr_link6"}
+
+            summ = call("GET", f"{api.url}/ego/summary")
+            assert summ["self"]["holdingLeft"] == "e:cube_l"
+            assert summ["self"]["holdingRight"] == "e:cube_r"
+            assert summ["self"]["holdingByGripper"] == {"fl_link6": "e:cube_l", "fr_link6": "e:cube_r"}
+            assert summ["self"]["gripper"] == {"holding": True, "left_holding": True, "right_holding": True}
+
+            # 4) 3rd pick while both grippers full fails feasibility cleanly
+            rc_full = call("POST", f"{api.url}/ego/predict", {"skill": "pick", "params": {"target": "e:cube_extra"}})
+            assert rc_full["feasible"] is False
+
+            # 5) Explicit arm='right' place releases ONLY e:cube_r while keeping e:cube_l held!
+            rc_pl_r = call("POST", f"{api.url}/ego/predict", {"skill": "place", "params": {"on": "e:tray", "arm": "right"}})
+            assert rc_pl_r["feasible"] is True and rc_pl_r["plan"]["arm"] == "right"
+            j_pl_r = call("POST", f"{api.url}/skill/run", {"receipt": rc_pl_r["id"]})
+            res_pl_r = call("POST", f"{api.url}/skill/wait", {"job": j_pl_r["id"], "timeoutS": 15.0})
+            assert res_pl_r["state"] == "succeeded"
+            assert runtime.holding_right is None and runtime.holding_left == "e:cube_l"
+
+            # 6) Free right arm runs press, close & move_tcp_delta; busy left arm rejects close
+            rc_oc_bad = call("POST", f"{api.url}/ego/predict", {"skill": "close", "params": {"target": "e:drawer", "arm": "left"}})
+            assert rc_oc_bad["feasible"] is False
+            rc_cl = call("POST", f"{api.url}/ego/predict", {"skill": "close", "params": {"target": "e:drawer"}})
+            assert rc_cl["feasible"] is True and rc_cl["plan"]["arm"] == "right"
+            j_cl = call("POST", f"{api.url}/skill/run", {"receipt": rc_cl["id"]})
+            res_cl = call("POST", f"{api.url}/skill/wait", {"job": j_cl["id"], "timeoutS": 15.0})
+            assert res_cl["state"] == "succeeded" and res_cl["postcondition"]["arm"] == "right"
+
+            rc_pr = call("POST", f"{api.url}/ego/predict", {"skill": "press", "params": {"target": "e:btn"}})
+            assert rc_pr["feasible"] is True and rc_pr["plan"]["arm"] == "right"
+            j_pr = call("POST", f"{api.url}/skill/run", {"receipt": rc_pr["id"]})
+            res_pr = call("POST", f"{api.url}/skill/wait", {"job": j_pr["id"], "timeoutS": 15.0})
+            assert res_pr["state"] == "succeeded" and res_pr["postcondition"]["arm"] == "right"
+
+            d_left = call("POST", f"{api.url}/ego/move-tcp-delta", {"dx": 0.0, "dy": 0.0, "dz": -0.04, "arm": "left"})
+            assert d_left["ok"] is True and d_left["arm"] == "left"
+            assert d_left["delta_achieved"][2] == pytest.approx(-0.04, abs=0.015)
+            d_right = call("POST", f"{api.url}/ego/move-tcp-delta", {"dx": 0.03, "dy": 0.0, "dz": 0.0, "arm": "R"})
+            assert d_right["ok"] is True and d_right["arm"] == "right"
+            assert d_right["delta_achieved"][0] == pytest.approx(0.03, abs=0.015)
+            with pytest.raises(Exception):
+                call("POST", f"{api.url}/ego/move-tcp-delta", {"dx": 0.01, "arm": "middle"})
+
+            # 7) Auto place with only left arm holding selects left and empties both hands
+            rc_pl_l = call("POST", f"{api.url}/ego/predict", {"skill": "place", "params": {"on": "e:tray"}})
+            assert rc_pl_l["feasible"] is True and rc_pl_l["plan"]["arm"] == "left"
+            j_pl_l = call("POST", f"{api.url}/skill/run", {"receipt": rc_pl_l["id"]})
+            res_pl_l = call("POST", f"{api.url}/skill/wait", {"job": j_pl_l["id"], "timeoutS": 15.0})
+            assert res_pl_l["state"] == "succeeded"
+            assert runtime.holding_left is None and runtime.holding_right is None
+
+            st_end = call("GET", f"{api.url}/ego/state")
+            me_end = next(e for e in st_end["entities"] if e["id"] == "e:self")["stateVars"]
+            assert me_end["holding"]["value"] is False
+            assert me_end["left_holding"]["value"] is False
+            assert me_end["right_holding"]["value"] is False
+        finally:
+            api.stop()
+            runtime.stop()
+    finally:
+        port.stop()
+
+
+def test_dual_arm_robotwin_and_aloha_joints_gripper_fallback(tmp_path):
+    """Verify joint IK + gripper-dict fallback dispatch against strict RoboTwin and ALOHA Robot Ports."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    # Part A: RoboTwin ALOHA-AgileX (only accepts joints + gripper {fl_link6|fr_link6|L_link6|R_link6})
+    rt_tgt = (0.42, 0.29, 0.85)
+    port_rt = _MockDualArmPort(
+        "robotwin-aloha-agilex",
+        mode="robotwin",
+        close_holds_by_arm={"left": rt_tgt},
+        identity_extra={
+            "action": "RoboTwin take_action(qpos, 14)",
+            "grippers": {"left": "fl_link6", "right": "fr_link6"},
+        },
+    )
+    url_rt = port_rt.start()
+    try:
+        rt = UniversalEgoRuntime(DirectRobotLink(url_rt), out_dir=tmp_path / "rt_joints", body="robotwin-aloha-agilex")
+        try:
+            rt.objects["e:cube"] = _TrackedObject(
+                id="e:cube", category="cube", categories={"cube": 0.95}, prompts=["cube"],
+                prompt_scores={"cube": 0.95}, center=np.array(rt_tgt, float),
+                size=np.array([0.05, 0.05, 0.05], float), yaw=0.0,
+                top_z=rt_tgt[2] + 0.025, bottom_z=rt_tgt[2] - 0.025,
+                interior_z=None, rim_z=None, color="blue", affordances=["graspable"],
+                confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+            )
+            rcpt = rt.predict("pick", {"target": "e:cube", "arm": "L"})
+            assert rcpt["feasible"] is True
+            job = rt.run(rcpt["id"])
+            res = rt.wait(job["id"], timeout=15.0)
+            assert res["state"] == "succeeded"
+            assert res["postcondition"]["arm"] == "left"
+            assert rt.holding_left == "e:cube"
+            assert port_rt.rejected_commands == []
+            assert any("joints" in c and "fl_joint1" in c["joints"] for c in port_rt.commands)
+            assert any(
+                isinstance(c.get("gripper"), dict) and any(k in c["gripper"] for k in ("fl_link6", "L_link6"))
+                for c in port_rt.commands
+            )
+            assert not any("tcp_left" in c or "gripper_left" in c for c in port_rt.commands)
+        finally:
+            rt.stop()
+    finally:
+        port_rt.stop()
+
+    # Part B: ALOHA ViperX (no YAML profile; dynamically promoted from vx300s_* joints + grippers {left, right})
+    aloha_tgt = (0.50, -0.35, 0.85)
+    port_al = _MockDualArmPort(
+        "aloha-vx300s",
+        mode="aloha",
+        close_holds_by_arm={"right": aloha_tgt},
+    )
+    url_al = port_al.start()
+    try:
+        rt_al = UniversalEgoRuntime(DirectRobotLink(url_al), out_dir=tmp_path / "aloha_joints", body="aloha-vx300s")
+        try:
+            assert rt_al.is_dual_arm is True
+            assert rt_al.selectable_arms == ("L", "R")
+            assert set(rt_al.arm_joints) == {"left", "right"}
+
+            rt_al.objects["e:peg"] = _TrackedObject(
+                id="e:peg", category="peg", categories={"peg": 0.95}, prompts=["peg"],
+                prompt_scores={"peg": 0.95}, center=np.array(aloha_tgt, float),
+                size=np.array([0.04, 0.04, 0.08], float), yaw=0.0,
+                top_z=aloha_tgt[2] + 0.04, bottom_z=aloha_tgt[2] - 0.04,
+                interior_z=None, rim_z=None, color="red", affordances=["graspable"],
+                confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+            )
+            rcpt_a = rt_al.predict("pick", {"target": "e:peg", "arm": "right"})
+            assert rcpt_a["feasible"] is True
+            job_a = rt_al.run(rcpt_a["id"])
+            res_a = rt_al.wait(job_a["id"], timeout=15.0)
+            assert res_a["state"] == "succeeded"
+            assert res_a["postcondition"]["arm"] == "right"
+            assert rt_al.holding_right == "e:peg"
+            assert port_al.clock_waits > 0  # Verified clock-stepped convergence for non-URDF joints_map!
+            assert any("joints" in c and "vx300s_right/waist" in c["joints"] for c in port_al.commands)
+            assert any(isinstance(c.get("gripper"), dict) and "right" in c["gripper"] for c in port_al.commands)
+        finally:
+            rt_al.stop()
+    finally:
+        port_al.stop()
+
+
+def test_dual_arm_mobile_bimanual_rby1m(tmp_path):
+    """Verify bimanual mobile RBY1M uses symmetric left/right lateral mounts and dual simultaneous holds."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    left_obj = (1.35, 0.22, 0.90)
+    right_obj = (1.35, -0.22, 0.90)
+    port_rby = _MockDualArmPort(
+        "molmospaces-rby1m",
+        mode="tcp",
+        close_holds_by_arm={"left": left_obj, "right": right_obj},
+        identity_extra={
+            "arms": {
+                "left": {"tool_offset": 0.0, "lateral": 0.22, "z": 1.0},
+                "right": {"tool_offset": 0.0, "lateral": -0.22, "z": 1.0},
+            },
+            "grippers": {"left": "left", "right": "right"},
+        },
+    )
+    url_rby = port_rby.start()
+    try:
+        rt = UniversalEgoRuntime(DirectRobotLink(url_rby), out_dir=tmp_path / "rby_bimanual", body="molmospaces-rby1m")
+        try:
+            assert rt.fixed_base is False
+            assert rt.is_dual_arm is True
+            assert rt._arm_lateral("left") == pytest.approx(0.22, abs=1e-4)
+            assert rt._arm_lateral("right") == pytest.approx(-0.22, abs=1e-4)
+
+            for oid, xyz in (("e:item_l", left_obj), ("e:item_r", right_obj)):
+                rt.objects[oid] = _TrackedObject(
+                    id=oid, category="cup", categories={"cup": 0.95}, prompts=["cup"],
+                    prompt_scores={"cup": 0.95}, center=np.array(xyz, float),
+                    size=np.array([0.07, 0.07, 0.09], float), yaw=0.0,
+                    top_z=xyz[2] + 0.045, bottom_z=xyz[2] - 0.045,
+                    interior_z=None, rim_z=None, color="white", affordances=["graspable"],
+                    confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+                )
+
+            r_l = rt.predict("pick", {"target": "e:item_l"})
+            assert r_l["feasible"] is True and r_l["plan"]["arm"] == "left"
+            res_l = rt.wait(rt.run(r_l["id"])["id"], timeout=15.0)
+            assert res_l["state"] == "succeeded" and rt.holding_left == "e:item_l"
+
+            r_r = rt.predict("pick", {"target": "e:item_r"})
+            assert r_r["feasible"] is True and r_r["plan"]["arm"] == "right"
+            res_r = rt.wait(rt.run(r_r["id"])["id"], timeout=15.0)
+            assert res_r["state"] == "succeeded"
+            assert rt.holding_left == "e:item_l" and rt.holding_right == "e:item_r"
+        finally:
+            rt.stop()
+    finally:
+        port_rby.stop()
+

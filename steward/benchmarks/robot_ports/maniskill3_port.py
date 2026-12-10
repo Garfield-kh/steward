@@ -48,8 +48,19 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import libero_port as lb  # noqa: E402
 
-DEFAULT_BODIES = {"panda": "maniskill3-panda", "fetch": "maniskill3-fetch"}
-DEFAULT_CAMERAS = {"panda": ("base_camera",), "fetch": ("fetch_head", "fetch_hand")}
+DEFAULT_BODIES = {"panda": "maniskill3-panda", "fetch": "maniskill3-fetch", "unitree_g1": "maniskill3-g1"}
+DEFAULT_CAMERAS = {"panda": ("base_camera",), "fetch": ("fetch_head", "fetch_hand"),
+                   "unitree_g1": ("base_camera", "head_camera")}
+G1_ROBOT_ALIASES = {
+    "unitree_g1": "unitree_g1_simplified_upper_body_with_head_camera",
+    "g1": "unitree_g1_simplified_upper_body_with_head_camera",
+    "maniskill3-g1": "unitree_g1_simplified_upper_body_with_head_camera",
+    "unitree_g1_simplified_upper_body_with_head_camera": "unitree_g1_simplified_upper_body_with_head_camera",
+    "unitree_g1_simplified_upper_body": "unitree_g1_simplified_upper_body",
+    "unitree_g1_simplified_legs": "unitree_g1_simplified_legs",
+}
+G1_ARM_JOINTS = ("shoulder_pitch_joint", "shoulder_roll_joint", "shoulder_yaw_joint", "elbow_pitch_joint", "elbow_roll_joint")
+G1_FINGER_EMPTY_TI_M = 0.0289  # measured thumb-to-index link distance when Unitree G1 fingers close empty
 BODY = os.environ.get("STEWARD_BODY", "maniskill3-panda")
 CAMERAS = tuple(c for c in os.environ.get("MS3_CAMERAS", "base_camera").split(",") if c)
 IMG = int(os.environ.get("MS3_IMG", "128"))
@@ -73,6 +84,9 @@ TASK_TEXT = {
     "PullCube-v1": "pull the cube onto the red-and-white target",
     "PegInsertionSide-v1": "pick up the peg and insert it into the hole in the box",
     "PlaceSphere-v1": "pick up the sphere and place it in the bin",
+    "UnitreeG1PlaceAppleInBowl-v1": "pick up the apple and place it into the bowl",
+    "UnitreeG1TransportBox-v1": "pick up the box and transport it to the target region",
+    "UnitreeG1Stand-v1": "stand upright",
 }
 
 
@@ -152,6 +166,75 @@ def _euler_xyz(R: np.ndarray) -> np.ndarray:
     return np.array([rx, ry, rz], dtype=float)
 
 
+def _is_finite_number(val) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def _mat_to_quat(R: np.ndarray) -> np.ndarray:
+    """Convert a 3x3 rotation matrix to unit quaternion [w, x, y, z]."""
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = 2.0 * math.sqrt(tr + 1.0)
+        q = np.array([0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s])
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2])
+        q = np.array([(R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s])
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2])
+        q = np.array([(R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s])
+    else:
+        s = 2.0 * math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
+        q = np.array([(R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s])
+    if q[0] < 0.0:
+        q = -q
+    return q
+
+
+def _quat_to_mat(q: np.ndarray) -> np.ndarray:
+    """Convert quaternion [w, x, y, z] to a 3x3 rotation matrix."""
+    w, x, y, z = [float(v) for v in (q / np.linalg.norm(q))]
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _parse_tcp_target(raw, key: str) -> tuple[np.ndarray, np.ndarray | None]:
+    if isinstance(raw, dict):
+        if "matrix" in raw:
+            return _parse_tcp_target(raw["matrix"], key)
+        p_raw = raw.get("p") if "p" in raw else (raw.get("pos") if "pos" in raw else raw.get("position"))
+        if not isinstance(p_raw, (list, tuple)) or len(p_raw) != 3 or not all(_is_finite_number(v) for v in p_raw):
+            raise lb.Unsupported(f"{key}.p must be a 3-element list of finite floats, got {p_raw!r}")
+        p_out = np.array([float(v) for v in p_raw], dtype=np.float64)
+        q_raw = raw.get("q")
+        if q_raw is None:
+            return p_out, None
+        if not isinstance(q_raw, (list, tuple)) or len(q_raw) != 4 or not all(_is_finite_number(v) for v in q_raw):
+            raise lb.Unsupported(f"{key}.q must be a 4-element quaternion [w, x, y, z], got {q_raw!r}")
+        q_arr = np.array([float(v) for v in q_raw], dtype=np.float64)
+        if float(np.linalg.norm(q_arr)) < 1e-8:
+            raise lb.Unsupported(f"{key}.q must have non-zero norm")
+        return p_out, _quat_to_mat(q_arr)
+    if isinstance(raw, (list, tuple)):
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise lb.Unsupported(f"{key} must be a 3-vector or 4x4 matrix: {exc}") from exc
+        if not np.all(np.isfinite(arr)):
+            raise lb.Unsupported(f"{key} contains non-finite values")
+        if arr.shape == (3,):
+            return arr.copy(), None
+        if arr.shape == (4, 4) or (arr.ndim == 1 and arr.size == 16):
+            T = arr.reshape(4, 4)
+            return T[:3, 3].copy(), T[:3, :3].copy()
+    raise lb.Unsupported(f"{key} must be a 4x4 matrix, [x, y, z], or {{'p': ..., 'q': ...}}; got {raw!r}")
+
+
 class EvalSink:
     """Evaluator channel: writes ``<out>/eval.json`` and streams updates to ``$STEWARD_EVAL_FD`` when unbridged."""
 
@@ -214,31 +297,64 @@ class ManiSkill3Port(lb.LiberoPort):
             lambda val: (val, None) if isinstance(val, str) and val.startswith("pci:") else orig_parse(val)
         )
         req_robot = (robot if robot is not None else os.environ.get("MS3_ROBOT_UID", "")).strip().lower()
-        if req_robot not in ("", "auto", "panda", "fetch"):
-            raise SystemExit(f"unsupported --robot / MS3_ROBOT_UID {req_robot!r}; expected 'panda', 'fetch', or 'auto'")
+        if not req_robot and os.environ.get("STEWARD_BODY", "").strip() == "maniskill3-g1":
+            req_robot = "unitree_g1"
+        allowed_robots = {"", "auto", "panda", "fetch", *G1_ROBOT_ALIASES}
+        if req_robot not in allowed_robots:
+            raise SystemExit(
+                f"unsupported --robot / MS3_ROBOT_UID {req_robot!r}; "
+                f"expected 'panda', 'fetch', 'unitree_g1', or 'auto'"
+            )
+        spec_entry = REGISTERED_ENVS.get(env_id)
+        env_cls = getattr(spec_entry, "cls", None) or getattr(spec_entry, "env_cls", None) if spec_entry is not None else None
+        init_params = inspect.signature(env_cls.__init__).parameters if env_cls is not None else {}
+        accepts_robot_uids = "robot_uids" in init_params
+        default_env_g1 = env_id.startswith("UnitreeG1") or (
+            accepts_robot_uids and str(init_params["robot_uids"].default).startswith("unitree_g1")
+        )
+        req_g1 = req_robot in G1_ROBOT_ALIASES or (req_robot in ("", "auto") and default_env_g1)
         sim_backend = os.environ.get("MS3_SIM_BACKEND", "cpu")
         render_backend = os.environ.get("MS3_RENDER_BACKEND") or str(sapien.render.RenderSystem().device)
         kw = {
             "obs_mode": "rgbd",
-            "control_mode": "pd_ee_delta_pose",
+            "control_mode": "pd_joint_pos" if req_g1 else "pd_ee_delta_pose",
             "num_envs": 1,
             "sim_backend": sim_backend,
             "render_backend": render_backend,
         }
         if req_robot in ("panda", "fetch"):
             kw["robot_uids"] = req_robot
+        elif req_robot in G1_ROBOT_ALIASES and accepts_robot_uids:
+            kw["robot_uids"] = G1_ROBOT_ALIASES[req_robot]
         if IMG > 0:
             kw["sensor_configs"] = {"width": IMG, "height": IMG}
         self.env = gym.make(env_id, **kw)
         self.obs, _ = self.env.reset(seed=seed)
         self.u = self.env.unwrapped
         self.robot_uid = str(getattr(self.u.agent, "uid", "panda")).lower()
-        if self.robot_uid not in DEFAULT_BODIES:
-            raise SystemExit(f"unsupported ManiSkill3 agent.uid {self.robot_uid!r}; expected one of {tuple(DEFAULT_BODIES)}")
         self.is_fetch = self.robot_uid == "fetch"
-        self.body = os.environ.get("STEWARD_BODY", "").strip() or DEFAULT_BODIES[self.robot_uid]
+        self.is_g1 = self.robot_uid.startswith("unitree_g1")
+        if not self.is_g1 and self.robot_uid not in ("panda", "fetch"):
+            raise SystemExit(
+                f"unsupported ManiSkill3 agent.uid {self.robot_uid!r}; "
+                f"expected 'panda', 'fetch', or a 'unitree_g1*' agent"
+            )
+        if req_robot in G1_ROBOT_ALIASES and not accepts_robot_uids:
+            expected = G1_ROBOT_ALIASES[req_robot]
+            if req_robot not in ("unitree_g1", "g1", "maniskill3-g1") and self.robot_uid != expected:
+                raise SystemExit(
+                    f"task {env_id} hardcodes robot_uids={self.robot_uid!r} and does not accept {req_robot!r}"
+                )
+        body_key = "unitree_g1" if self.is_g1 else self.robot_uid
+        self.body = os.environ.get("STEWARD_BODY", "").strip() or DEFAULT_BODIES[body_key]
         env_cams = tuple(c.strip() for c in os.environ.get("MS3_CAMERAS", "").split(",") if c.strip())
-        req_cams = env_cams or DEFAULT_CAMERAS[self.robot_uid]
+        sensor_data = self.obs["sensor_data"]
+        if env_cams:
+            req_cams = env_cams
+        elif self.is_g1:
+            req_cams = tuple(c for c in DEFAULT_CAMERAS["unitree_g1"] if c in sensor_data) or tuple(sensor_data)[:1]
+        else:
+            req_cams = DEFAULT_CAMERAS[self.robot_uid]
 
         spec_steps = self.env.spec.max_episode_steps if self.env.spec is not None else None
         if spec_steps is None:
@@ -247,7 +363,6 @@ class ManiSkill3Port(lb.LiberoPort):
             spec_steps = REGISTERED_ENVS[env_id].max_episode_steps
         self.max_steps = int(spec_steps)
         self.episode = f"maniskill3-{env_id}-s{seed}"
-        sensor_data = self.obs["sensor_data"]
         missing = [c for c in req_cams if c not in sensor_data]
         if missing:
             raise SystemExit(f"requested cameras {missing} absent from {env_id}; available: {list(sensor_data)}")
@@ -258,9 +373,7 @@ class ManiSkill3Port(lb.LiberoPort):
                 rgb = rgb[0]
             self.cameras[c] = (int(rgb.shape[1]), int(rgb.shape[0]))
         self.robot = self.u.agent.robot
-        self.tcp = self.u.agent.tcp
         self.links_map = {l.name: l for l in self.robot.get_links()}
-        self.root_link = self.links_map["base_link" if self.is_fetch else "panda_link0"]
         self.all_joint_names = [j.name for j in self.robot.get_active_joints()]
         self.qidx = {n: i for i, n in enumerate(self.all_joint_names)}
         self.qlim = {
@@ -270,20 +383,61 @@ class ManiSkill3Port(lb.LiberoPort):
         self.cc = self.u.agent.controller
         self.action_mapping = dict(getattr(self.cc, "action_mapping", None) or getattr(self.cc, "_action_mapping"))
         self.action_dim = int(self.env.action_space.shape[-1])
-        arm_ctrl = self.cc.controllers["arm"]
-        cfg = arm_ctrl.config
-        arm_root_name = str(getattr(cfg, "root_link_name", "") or self.root_link.name)
-        self.arm_root_link = self.links_map[arm_root_name]
-        self.arm_names = [j.name for j in arm_ctrl.joints] if self.is_fetch else [f"panda_joint{i}" for i in range(1, 8)]
-        grip_ctrl = self.cc.controllers["gripper"]
-        self.finger_names = (
-            [j.name for j in grip_ctrl.joints] if self.is_fetch else ["panda_finger_joint1", "panda_finger_joint2"]
-        )
-        self.pos_bound = float(np.asarray(cfg.pos_upper, float).reshape(-1)[0])
-        self.rot_bound = float(np.asarray(cfg.rot_upper, float).reshape(-1)[0])
-        # ManiSkill3 PDEEPoseController._clip_and_scale_action multiplies rot_action by cfg.rot_lower (negative).
-        self.rot_scale = float(np.asarray(cfg.rot_lower, float).reshape(-1)[0])
-        self.ctrl_frame = str(cfg.frame)
+        self._pm = None
+        if self.is_g1:
+            self.root_link = self.links_map["pelvis"]
+            self.g1_fixed_root = not any("hip_" in n or "knee_" in n or "ankle_" in n for n in self.all_joint_names)
+            self.arm_sides = ("left", "right") if "left_shoulder_pitch_joint" in self.qidx else ("right",)
+            self.g1_arm_names = {
+                s: [f"{s}_{suf}" for suf in G1_ARM_JOINTS] for s in self.arm_sides
+            }
+            self.tcp_links = {}
+            for s in self.arm_sides:
+                if f"{s}_tcp_link" in self.links_map:
+                    self.tcp_links[s] = self.links_map[f"{s}_tcp_link"]
+                elif hasattr(self.u.agent, f"{s}_palm_link"):
+                    self.tcp_links[s] = getattr(self.u.agent, f"{s}_palm_link")
+                else:
+                    self.tcp_links[s] = getattr(self.u.agent, "tcp", self.root_link)
+            self.tcp = self.tcp_links["right"]
+            self.arm_root_link = self.root_link
+            self.arm_names = [n for s in self.arm_sides for n in self.g1_arm_names[s]]
+            self.g1_finger_names = {
+                s: [str(n) for n in getattr(self.u.agent, f"{s}_finger_joints", []) if str(n) in self.qidx]
+                for s in self.arm_sides
+            }
+            self.finger_names = [n for s in self.arm_sides for n in self.g1_finger_names[s]]
+            body_ctrl = self.cc.controllers.get("body") or next(iter(self.cc.controllers.values()))
+            self.g1_ctrl_joints = [j.name for j in body_ctrl.joints]
+            self.g1_ctrl_norm = bool(getattr(body_ctrl.config, "normalize_action", False))
+            self.q_cmd = {n: self._q(n) for n in self.all_joint_names}
+            self.g1_closed = {s: None for s in self.arm_sides}
+            self.g1_grip_steps = {s: GRIP_SETTLE_STEPS for s in self.arm_sides}
+            self.g1_grip_prev = {s: self._g1_finger_sum(s) for s in self.arm_sides}
+            self.g1_finger_set = {n for n in self.all_joint_names if any(
+                n.startswith(f"{s}_{suf}") for s in ("left", "right")
+                for suf in ("zero", "one", "two", "three", "four", "five", "six")
+            )}
+            self._g1_stall_hist: list[float] = []
+            self._g1_stalled = False
+            self.pos_bound, self.rot_bound, self.rot_scale, self.ctrl_frame = 0.05, 0.25, -0.25, "root"
+        else:
+            self.tcp = self.u.agent.tcp
+            self.root_link = self.links_map["base_link" if self.is_fetch else "panda_link0"]
+            arm_ctrl = self.cc.controllers["arm"]
+            cfg = arm_ctrl.config
+            arm_root_name = str(getattr(cfg, "root_link_name", "") or self.root_link.name)
+            self.arm_root_link = self.links_map[arm_root_name]
+            self.arm_names = [j.name for j in arm_ctrl.joints] if self.is_fetch else [f"panda_joint{i}" for i in range(1, 8)]
+            grip_ctrl = self.cc.controllers["gripper"]
+            self.finger_names = (
+                [j.name for j in grip_ctrl.joints] if self.is_fetch else ["panda_finger_joint1", "panda_finger_joint2"]
+            )
+            self.pos_bound = float(np.asarray(cfg.pos_upper, float).reshape(-1)[0])
+            self.rot_bound = float(np.asarray(cfg.rot_upper, float).reshape(-1)[0])
+            # ManiSkill3 PDEEPoseController._clip_and_scale_action multiplies rot_action by cfg.rot_lower (negative).
+            self.rot_scale = float(np.asarray(cfg.rot_lower, float).reshape(-1)[0])
+            self.ctrl_frame = str(cfg.frame)
 
         self.tool_offset = FETCH_TOOL_OFFSET
         self.lateral = FETCH_LATERAL
@@ -297,7 +451,6 @@ class ManiSkill3Port(lb.LiberoPort):
         self.torso_explicit = False
         self.head_goal = [0.0, 0.0]
         self.shoulder_zero_z = 0.786
-        self._pm = None
         if self.is_fetch:
             body_ctrl = self.cc.controllers["body"]
             self.body_names = [j.name for j in body_ctrl.joints]
@@ -324,7 +477,7 @@ class ManiSkill3Port(lb.LiberoPort):
         self._torso_stalled = False
         self.closed = None
         self.grip_steps = GRIP_SETTLE_STEPS
-        self.gap_prev = self._gap()
+        self.gap_prev = self._gap() if not self.is_g1 else 0.0
         self.telemetry_frames = 0
         self.steps = 0
         self.t = 0.0
@@ -402,7 +555,9 @@ class ManiSkill3Port(lb.LiberoPort):
             host = cam.get("body")
             if cid not in self.cameras:
                 continue
-            if not self.is_fetch and host != "panda_link0":
+            if not self.is_fetch and not self.is_g1 and host != "panda_link0":
+                continue
+            if self.is_g1 and cid == "base_camera" and self.env_id != "UnitreeG1PlaceAppleInBowl-v1":
                 continue
             if host not in self.links_map:
                 continue
@@ -434,10 +589,10 @@ class ManiSkill3Port(lb.LiberoPort):
         return sum(abs(self._q(n)) for n in self.finger_names)
 
     def _sim_time(self) -> float:
-        return self.t + self._toff if self.is_fetch else self.t
+        return self.t + self._toff if (self.is_fetch or self.is_g1) else self.t
 
     def _odometry(self) -> dict:
-        if not self.is_fetch:
+        if not self.is_fetch and (not self.is_g1 or self.g1_fixed_root):
             return {"x": 0.0, "y": 0.0, "yaw": 0.0, "sigma": {"pos": 0.0, "yaw": 0.0}}
         p, R = self._root()
         return {"x": float(p[0]), "y": float(p[1]), "yaw": float(math.atan2(R[1, 0], R[0, 0])),
@@ -455,6 +610,8 @@ class ManiSkill3Port(lb.LiberoPort):
         }
 
     def joints(self) -> dict:
+        if self.is_g1:
+            return {n: self._q(n) for n in self.all_joint_names}
         if not self.is_fetch:
             return {n: self._q(n) for n in self.arm_names + self.finger_names}
         out = self.virtual_joints()
@@ -462,7 +619,58 @@ class ManiSkill3Port(lb.LiberoPort):
             out[n] = self._q(n)
         return out
 
+    def _g1_finger_sum(self, side: str) -> float:
+        return sum(abs(self._q(n)) for n in self.g1_finger_names[side])
+
+    def _g1_opening_m(self, side: str) -> float:
+        t_name, i_name = f"{side}_two_link", f"{side}_four_link"
+        if t_name not in self.links_map or i_name not in self.links_map:
+            return 0.0
+        pt, _ = self._mat(self.links_map[t_name].pose)
+        pi, _ = self._mat(self.links_map[i_name].pose)
+        return max(0.0, float(np.linalg.norm(pt - pi)) - G1_FINGER_EMPTY_TI_M)
+
+    def _g1_finger_settled(self, side: str) -> bool:
+        steps = self.g1_grip_steps[side]
+        return steps >= GRIP_SETTLE_STEPS or (
+            steps >= 5 and abs(self._g1_finger_sum(side) - self.g1_grip_prev[side]) < 0.02
+        )
+
+    def _g1_gripper_entry(self, side: str) -> dict:
+        fq = [self._q(n) for n in self.g1_finger_names[side]]
+        closed = self.g1_closed[side]
+        state = None if closed is None else ("closed" if closed else "open")
+        opening_m = self._g1_opening_m(side)
+        settled = self._g1_finger_settled(side)
+        if closed is None:
+            holding: bool | None = None
+        elif not closed:
+            holding = False
+        elif not settled:
+            holding = None
+        else:
+            # SAPIEN PD controllers settle empty fingers around thumb-index distance ~0.0385m (openingM ~0.0096m)
+            holding = bool(opening_m > 0.016)
+        return {"state": state, "holding": holding, "openingM": round(opening_m, 6), "fingerQpos": fq}
+
+    def _g1_tcp_pose_root(self, side: str) -> dict:
+        p0, R0 = self._root()
+        p, R = self._mat(self.tcp_links[side].pose)
+        p_r = R0.T @ (p - p0)
+        R_r = R0.T @ R
+        q_r = _mat_to_quat(R_r)
+        T = np.eye(4, dtype=np.float64)
+        T[:3, :3] = R_r
+        T[:3, 3] = p_r
+        return {
+            "p": [round(float(v), 6) for v in p_r],
+            "q": [round(float(v), 6) for v in q_r],
+            "matrix": [[round(float(T[r, c]), 6) for c in range(4)] for r in range(4)],
+        }
+
     def gripper(self) -> dict:
+        if self.is_g1:
+            return self._g1_gripper_entry("right")
         q = [self._q(n) for n in self.finger_names]
         state = None if self.closed is None else ("closed" if self.closed else "open")
         if not self.is_fetch:
@@ -475,12 +683,71 @@ class ManiSkill3Port(lb.LiberoPort):
         return self._mat(self.tcp.pose)
 
     def identity(self) -> dict:
-        return {"robotId": "robot-1", "embodiment": self.body}
+        if not self.is_g1:
+            return {"robotId": "robot-1", "embodiment": self.body}
+        p0, R0 = self._root()
+        mounts = {}
+        for s in self.arm_sides:
+            lname = f"{s}_shoulder_pitch_link"
+            if lname in self.links_map:
+                pm, _ = self._mat(self.links_map[lname].pose)
+                p_base = R0.T @ (pm - p0)
+                p_floor = [round(float(p_base[0]), 4), round(float(p_base[1]), 4), round(float(p_base[2] + p0[2]), 4)]
+                mounts[s] = {"link": lname, "p": p_floor}
+        return {
+            "robotId": "robot-1",
+            "embodiment": self.body,
+            "robot": self.robot_uid,
+            "fixedRoot": self.g1_fixed_root,
+            "fixedHeading": False,
+            "base": {
+                "footprint": [0.2025, 0.3318],
+                "centre": [0.0371, 0.0],
+                "pivot": [0.0, 0.0],
+                "height": 0.7609,
+                "groundClearance": 0.0014,
+            },
+            "mounts": mounts,
+            "grippers": {s: self.tcp_links[s].name for s in self.arm_sides},
+            "joints": list(self.g1_ctrl_joints),
+            "cameras": list(self.cameras),
+        }
 
     def proprioception(self) -> dict:
-        g = self.gripper()
-        return {"stamp": self._sim_time(), "episode": self.episode, "joints": self.joints(),
-                "grippers": {"gripper": g}, "gripper": g, "odometry": self._odometry()}
+        if not self.is_g1:
+            g = self.gripper()
+            return {"stamp": self._sim_time(), "episode": self.episode, "joints": self.joints(),
+                    "grippers": {"gripper": g}, "gripper": g, "odometry": self._odometry()}
+        grippers = {s: self._g1_gripper_entry(s) for s in self.arm_sides}
+        g_left = grippers.get("left", grippers["right"])
+        g_right = grippers["right"]
+        holds = [g["holding"] for g in grippers.values()]
+        if any(h is True for h in holds):
+            agg_holding: bool | None = True
+        elif all(h is False for h in holds):
+            agg_holding = False
+        else:
+            agg_holding = None
+        states = [g["state"] for g in grippers.values()]
+        agg_state = states[0] if all(s == states[0] for s in states) else next((s for s in states if s is not None), None)
+        out = {
+            "stamp": self._sim_time(),
+            "episode": self.episode,
+            "joints": self.joints(),
+            "grippers": grippers,
+            "gripper": {"state": agg_state, "holding": agg_holding, **grippers},
+            "odometry": self._odometry(),
+        }
+        if "left" in self.arm_sides:
+            left_tcp = self._g1_tcp_pose_root("left")
+            out["gripper_left"] = g_left
+            out["left_tcp"] = left_tcp
+            out["tcp_left"] = left_tcp
+        right_tcp = self._g1_tcp_pose_root("right")
+        out["gripper_right"] = g_right
+        out["right_tcp"] = right_tcp
+        out["tcp_right"] = right_tcp
+        return out
 
     def _cam_pose(self, cam):
         E = _np(self.obs["sensor_param"][cam]["extrinsic_cv"]).astype(float)  # world -> camera (OpenCV axes)
@@ -553,13 +820,17 @@ class ManiSkill3Port(lb.LiberoPort):
         return super().camera_png(cam or next(iter(self.cameras)), width, height)
 
     # ---- commands ------------------------------------------------------------------------------------------------
-    def _fk_tcp_root(self, q_overrides: dict[str, float]) -> np.ndarray:
-        """Forward kinematics of ``gripper_link`` in ``base_link`` frame for explicit arm-joint commands."""
+    def _ensure_pm(self):
         if self._pm is None:
             self._pm = self.robot._objs[0].create_pinocchio_model()
             lnames = [l.name for l in self.robot.get_links()]
-            self._pm_base_idx = lnames.index(self.root_link.name)
-            self._pm_tcp_idx = lnames.index(self.tcp.name)
+            self._pm_lidx = {n: i for i, n in enumerate(lnames)}
+            self._pm_base_idx = self._pm_lidx[self.root_link.name]
+            self._pm_tcp_idx = self._pm_lidx[self.tcp.name]
+
+    def _fk_tcp_root(self, q_overrides: dict[str, float]) -> np.ndarray:
+        """Forward kinematics of ``gripper_link`` in ``base_link`` frame for explicit arm-joint commands."""
+        self._ensure_pm()
         qv = _np(self.robot.get_qpos()).reshape(-1).astype(float).copy()
         for name, val in q_overrides.items():
             idx = self.qidx[name]
@@ -571,6 +842,184 @@ class ManiSkill3Port(lb.LiberoPort):
         Tb = _np(self._pm.get_link_pose(self._pm_base_idx).to_transformation_matrix())
         Tt = _np(self._pm.get_link_pose(self._pm_tcp_idx).to_transformation_matrix())
         return np.linalg.inv(Tb) @ Tt
+
+    def _solve_g1_arm_ik(
+        self, side: str, p_root: np.ndarray, R_root: np.ndarray | None, q_base: dict[str, float], *, iters: int = 120
+    ) -> dict[str, float]:
+        """Solve 5-DoF SAPIEN Pinocchio damped least-squares IK for ``side`` arm within joint limits."""
+        self._ensure_pm()
+        base_idx = self._pm_lidx[self.root_link.name]
+        tcp_idx = self._pm_lidx[self.tcp_links[side].name]
+        arm_names = self.g1_arm_names[side]
+        jidxs = [self.qidx[n] for n in arm_names]
+        rng = np.array([self.qlim[n] for n in arm_names], dtype=np.float64)
+
+        qv0 = np.array([q_base[n] for n in self.all_joint_names], dtype=np.float64)
+        q_cur = np.clip(qv0[jidxs], rng[:, 0], rng[:, 1])
+        s_in = 0.25 if side == "left" else -0.25
+        seeds = [
+            q_cur,
+            np.array([-0.4, s_in, 0.0, 1.0, 0.0], dtype=np.float64),
+            np.array([0.0, s_in, 0.0, 1.2, 0.0], dtype=np.float64),
+            np.array([-0.8, 0.0, 0.0, 0.8, 0.0], dtype=np.float64),
+        ]
+        eye3 = 1e-4 * np.eye(3, dtype=np.float64)
+        eye6 = 1e-4 * np.eye(6, dtype=np.float64)
+        w_rot = 0.25
+        best_dp = math.inf
+        best_score = math.inf
+        best_q = q_cur.copy()
+
+        for s_idx, q0 in enumerate(seeds):
+            qv = qv0.copy()
+            q = np.clip(q0, rng[:, 0], rng[:, 1])
+            for _ in range(iters):
+                qv[jidxs] = q
+                self._pm.compute_forward_kinematics(qv)
+                self._pm.compute_full_jacobian(qv)
+                Tb = _np(self._pm.get_link_pose(base_idx).to_transformation_matrix())
+                Tt = _np(self._pm.get_link_pose(tcp_idx).to_transformation_matrix())
+                pt_w = Tb[:3, 3] + Tb[:3, :3] @ p_root
+                ep = pt_w - Tt[:3, 3]
+                dp = float(np.linalg.norm(ep))
+                J_loc = _np(self._pm.get_link_jacobian(tcp_idx, local=True))[:, jidxs]
+                Jp = Tt[:3, :3] @ J_loc[:3, :]
+                if R_root is not None:
+                    Rt_w = Tb[:3, :3] @ R_root
+                    er = lb._rotvec(Rt_w @ Tt[:3, :3].T)
+                    dr = float(np.linalg.norm(er))
+                    if dp < 0.001 and dr < 0.01:
+                        break
+                    Jr = Tt[:3, :3] @ J_loc[3:, :]
+                    J = np.vstack([Jp, w_rot * Jr])
+                    dq = J.T @ np.linalg.solve(J @ J.T + eye6, np.concatenate([ep, w_rot * er]))
+                else:
+                    if dp < 0.001:
+                        break
+                    dq = Jp.T @ np.linalg.solve(Jp @ Jp.T + eye3, ep)
+                mx = float(np.abs(dq).max())
+                if mx > 0.35:
+                    dq *= 0.35 / mx
+                q_next = np.clip(q + dq, rng[:, 0], rng[:, 1])
+                if float(np.abs(q_next - q).max()) < 1e-6:
+                    break
+                q = q_next
+
+            qv[jidxs] = q
+            self._pm.compute_forward_kinematics(qv)
+            Tb = _np(self._pm.get_link_pose(base_idx).to_transformation_matrix())
+            Tt = _np(self._pm.get_link_pose(tcp_idx).to_transformation_matrix())
+            dp = float(np.linalg.norm(Tb[:3, 3] + Tb[:3, :3] @ p_root - Tt[:3, 3]))
+            dr = float(np.linalg.norm(lb._rotvec((Tb[:3, :3] @ R_root) @ Tt[:3, :3].T))) if R_root is not None else 0.0
+            score = dp + 0.05 * dr + 0.002 * float(np.linalg.norm(q - q_cur))
+            if score < best_score:
+                best_score, best_dp, best_q = score, dp, q.copy()
+            if s_idx == 0 and dp < 0.002 and dr < 0.02:
+                break
+
+        if best_dp > 0.06:
+            raise lb.Unsupported(f"{side} TCP target {p_root.tolist()} unreachable (residual {best_dp:.3f} m)")
+        return {n: float(val) for n, val in zip(arm_names, best_q)}
+
+    def _parse_g1_grip_val(self, val, key: str) -> bool:
+        if val == "open":
+            return False
+        if val == "close":
+            return True
+        raise lb.Unsupported(f"{key}: expected 'open' or 'close', got {val!r}")
+
+    def _g1_command(self, cmd: dict) -> dict:
+        if not isinstance(cmd, dict):
+            raise lb.Unsupported("command body must be a JSON object")
+        allowed = {"tcp_left", "tcp_right", "joints", "gripper", "gripper_left", "gripper_right"}
+        unknown = sorted(set(cmd) - allowed)
+        if unknown:
+            if "base" in unknown and self.g1_fixed_root:
+                raise lb.Unsupported("base motion unsupported on fixed-root Unitree G1 upper-body (fixedRoot=True)")
+            raise lb.Unsupported(f"not translatable to ManiSkill3 Unitree G1 pd_joint_pos action: {unknown}")
+
+        new_q = dict(self.q_cmd)
+        if "joints" in cmd:
+            jdict = cmd["joints"]
+            if not isinstance(jdict, dict):
+                raise lb.Unsupported("joints must be a mapping")
+            bad = sorted(set(jdict) - set(self.qidx))
+            if bad:
+                raise lb.Unsupported(f"unknown joint(s) for {self.body}: {bad}")
+            for name, raw in jdict.items():
+                if name in self.g1_finger_set:
+                    raise lb.Unsupported(f"use 'gripper'/'gripper_left'/'gripper_right' instead of finger joint {name!r}")
+                if not _is_finite_number(raw):
+                    raise lb.Unsupported(f"non-finite target for joint {name!r}: {raw!r}")
+                val = float(raw)
+                lo, hi = self.qlim[name]
+                new_q[name] = min(max(val, lo), hi) if math.isfinite(lo) and math.isfinite(hi) else val
+
+        for side in self.arm_sides:
+            key = f"tcp_{side}"
+            if key in cmd:
+                if "joints" in cmd and any(n in cmd["joints"] for n in self.g1_arm_names[side]):
+                    raise lb.Unsupported(f"cannot combine '{key}' with {side}-arm joint targets")
+                p_root, R_root = _parse_tcp_target(cmd[key], key)
+                solved = self._solve_g1_arm_ik(side, p_root, R_root, new_q)
+                new_q.update(solved)
+
+        grip_updates: dict[str, bool] = {}
+        if "gripper" in cmd:
+            grip = cmd["gripper"]
+            if isinstance(grip, dict):
+                for gk, gv in grip.items():
+                    low = str(gk).lower()
+                    if low in ("left", "l", "gripper_left", "left_gripper", "left_palm_link", "left_tcp_link"):
+                        side = "left"
+                    elif low in ("right", "r", "gripper_right", "right_gripper", "right_palm_link", "right_tcp_link"):
+                        side = "right"
+                    else:
+                        raise lb.Unsupported(f"unknown gripper side {gk!r}")
+                    if side not in self.arm_sides:
+                        raise lb.Unsupported(f"robot {self.robot_uid} has no {side} gripper")
+                    grip_updates[side] = self._parse_g1_grip_val(gv, f"gripper.{gk}")
+            else:
+                closed = self._parse_g1_grip_val(grip, "gripper")
+                for side in self.arm_sides:
+                    grip_updates[side] = closed
+        for side in ("left", "right"):
+            key = f"gripper_{side}"
+            if key in cmd:
+                if side not in self.arm_sides:
+                    raise lb.Unsupported(f"robot {self.robot_uid} has no {side} gripper")
+                val = next(iter(cmd[key].values())) if isinstance(cmd[key], dict) else cmd[key]
+                grip_updates[side] = self._parse_g1_grip_val(val, key)
+
+        changed_sides = []
+        for side, closed in grip_updates.items():
+            if closed != self.g1_closed[side]:
+                changed_sides.append(side)
+            self.g1_closed[side] = closed
+            zero_j = f"{side}_zero_joint"
+            if zero_j in new_q:
+                new_q[zero_j] = 0.0
+            for jn in self.g1_finger_names[side]:
+                if not closed:
+                    new_q[jn] = 0.0
+                else:
+                    lo, hi = self.qlim[jn]
+                    new_q[jn] = hi if abs(hi) >= abs(lo) else lo
+
+        self.q_cmd = new_q
+        self._g1_stall_hist.clear()
+        self._g1_stalled = False
+
+        if changed_sides:
+            dt = 1.0 / float(self.u.control_freq)
+            for s in changed_sides:
+                self.g1_grip_steps[s] = 0
+                self.g1_grip_prev[s] = self._g1_finger_sum(s)
+            for _ in range(GRIP_SETTLE_STEPS):
+                self.wait_until(None, dt, 600.0)
+                if all(self._g1_finger_settled(s) for s in changed_sides):
+                    break
+        return {"ok": True, "t": self._sim_time()}
 
     def _apply_fetch_joints(self, joints: dict) -> dict[str, float]:
         unknown = sorted(set(joints) - set(PLANAR) - set(self.qidx))
@@ -613,6 +1062,8 @@ class ManiSkill3Port(lb.LiberoPort):
         return planar
 
     def command(self, cmd: dict) -> dict:
+        if self.is_g1:
+            return self._g1_command(cmd)
         if not self.is_fetch:
             unknown = sorted(set(cmd) - {"tcp", "gripper"})
             if unknown:
@@ -780,6 +1231,14 @@ class ManiSkill3Port(lb.LiberoPort):
         return np.zeros(2, dtype=float)
 
     def _action(self) -> np.ndarray:
+        if self.is_g1:
+            vals = np.array([self.q_cmd[n] for n in self.g1_ctrl_joints], dtype=float)
+            if self.g1_ctrl_norm:
+                lo = np.array([self.qlim[n][0] for n in self.g1_ctrl_joints], dtype=float)
+                hi = np.array([self.qlim[n][1] for n in self.g1_ctrl_joints], dtype=float)
+                span = np.where(hi > lo, hi - lo, 1.0)
+                vals = np.clip(2.0 * (vals - lo) / span - 1.0, -1.0, 1.0)
+            return vals.astype(np.float32)
         arm = self._arm_action()
         grip = 1.0 if self.closed is None else (-1.0 if self.closed else 1.0)
         if not self.is_fetch:
@@ -789,6 +1248,12 @@ class ManiSkill3Port(lb.LiberoPort):
         for key, (lo, hi) in self.action_mapping.items():
             act[lo:hi] = parts[key]
         return np.clip(act, -1.0, 1.0).astype(np.float32)
+
+    def _g1_max_err(self) -> float:
+        return max(
+            (abs(self.q_cmd[n] - self._q(n)) for n in self.g1_ctrl_joints if n not in self.g1_finger_set),
+            default=0.0,
+        )
 
     def _arm_error(self) -> tuple[float, float]:
         if self.arm_goal is None:
@@ -800,6 +1265,12 @@ class ManiSkill3Port(lb.LiberoPort):
         return dp, dang
 
     def _moving(self) -> bool:
+        if self.is_g1:
+            if any(not self._g1_finger_settled(s) for s in self.arm_sides):
+                return True
+            if self._g1_stalled:
+                return False
+            return self._g1_max_err() > 0.008
         if not self.is_fetch:
             return True
         if self.grip_steps < 3:
@@ -820,10 +1291,18 @@ class ManiSkill3Port(lb.LiberoPort):
         return False
 
     def _step_once(self, dt: float) -> None:
-        self.gap_prev = self._gap()
+        if self.is_g1:
+            for s in self.arm_sides:
+                self.g1_grip_prev[s] = self._g1_finger_sum(s)
+        else:
+            self.gap_prev = self._gap()
         self.obs, _rew, _term, _trunc, info = self.env.step(self._action())
         self.steps += 1
-        self.grip_steps += 1
+        if self.is_g1:
+            for s in self.arm_sides:
+                self.g1_grip_steps[s] += 1
+        else:
+            self.grip_steps += 1
         self.t = self.steps * dt
         parsed = {}
         for k, v in info.items():
@@ -836,6 +1315,11 @@ class ManiSkill3Port(lb.LiberoPort):
         if ok and self.success_step is None:
             self.success_step = self.steps
             self._dump()
+        if self.is_g1 and not self._g1_stalled:
+            self._g1_stall_hist.append(self._g1_max_err())
+            del self._g1_stall_hist[:-STALL_WINDOW]
+            if len(self._g1_stall_hist) >= STALL_WINDOW and self._g1_stall_hist[0] - self._g1_stall_hist[-1] < 0.003:
+                self._g1_stalled = True
         if self.is_fetch:
             if self.base_goal is not None and not self._base_stalled:
                 odom = self._odometry()
@@ -870,7 +1354,7 @@ class ManiSkill3Port(lb.LiberoPort):
         deadline = time.monotonic() + float(wall_timeout)
         dt = 1.0 / float(self.u.control_freq)
         while now < target - 1e-9:
-            if self.is_fetch and not self._moving():
+            if (self.is_fetch or self.is_g1) and not self._moving():
                 self._toff += target - now
                 self._dump()
                 return target
@@ -918,7 +1402,16 @@ class ManiSkill3Port(lb.LiberoPort):
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--env", required=True)
-    ap.add_argument("--robot", choices=["auto", "panda", "fetch"], default=None)
+    ap.add_argument(
+        "--robot",
+        choices=[
+            "auto", "panda", "fetch", "unitree_g1", "g1",
+            "unitree_g1_simplified_upper_body_with_head_camera",
+            "unitree_g1_simplified_upper_body",
+            "unitree_g1_simplified_legs",
+        ],
+        default=None,
+    )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=21831)

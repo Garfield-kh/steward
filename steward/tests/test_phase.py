@@ -68,22 +68,32 @@ def test_every_phase_level_names_its_module_choices():
 def test_switching_the_phase_level_changes_the_sensors_and_the_robot_follows(kitchen_root, tmp_path):
     host = StewardHost(kitchen_root, scenario="phase0-chores", speed=4.0, seed=3, run_dir=tmp_path).start()
     runtime = EgoRuntime(RobotLink(host.robot_servers["w:robot-1"].url), steward_bot().to_dict())
+
+    def in_phase(mode: str, min_tracks: int = 0) -> bool:
+        # Perception updates the tracks and fuses their clouds under this same lock.
+        with runtime._lock:
+            tracks = runtime.estimator.tracks
+            if runtime.perception_mode != mode or len(tracks) < min_tracks:
+                return False
+            if mode == "rgbd":
+                assert all(t.voxels is not None for t in tracks.values()), (
+                    "after the switch every object comes from the RGB-D pipeline"
+                )
+            return True
+
     runtime.start()
     try:
         assert "detections" in host.sim.sensors("w:robot-1")
-        _pump_until(host, lambda: runtime.perception_mode == "detections" and len(runtime.estimator.tracks) > 3)
+        _pump_until(host, lambda: in_phase("detections", min_tracks=4))
         assert console_state(host)["phase"]["level"] == "phase0"
         with pytest.raises(ValueError):
             host.set_phase("phase9")
         state = host.set_phase("phase1")
         assert state["level"] == "phase1" and host.sim.events[-1]["type"] == "phase/switch"
         assert host.sim.sensors("w:robot-1").get("imaging") == "rgbd"
-        _pump_until(host, lambda: runtime.perception_mode == "rgbd")
-        _pump_until(host, lambda: len(runtime.estimator.tracks) > 3)
-        assert all(t.voxels is not None for t in runtime.estimator.tracks.values()), \
-            "after the switch every object comes from the RGB-D pipeline"
+        _pump_until(host, lambda: in_phase("rgbd", min_tracks=4))
         host.set_phase("phase0")
-        _pump_until(host, lambda: runtime.perception_mode == "detections")
+        _pump_until(host, lambda: in_phase("detections"))
     finally:
         runtime.stop()
         host.stop()

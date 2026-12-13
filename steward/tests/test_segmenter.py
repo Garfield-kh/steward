@@ -555,3 +555,291 @@ def test_a_pink_bottle_farther_than_the_drawer_front_becomes_its_own_instance():
     assert set(np.unique(peeled.mask[bottle])) == {2}
     assert int(peeled.mask[handle].max()) == 1
     assert 2 not in peeled.labels
+
+
+def test_url_probe_starts_from_the_url_that_answers_first(monkeypatch):
+    """Opt-in, STEWARD_SAM_URL_PROBE=1: the client times one
+    tiny request on every configured URL and keeps the fastest, though the first one is healthy."""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from steward.ego.segmenter import Sam3Client, _png
+    from steward.perception_services import Endpoint, Service
+
+    asked: list[tuple[int, float]] = []
+
+    def server(delay: float):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - http.server's name
+                self.rfile.read(int(self.headers["Content-Length"]))
+                asked.append((self.server.server_port, delay))
+                time.sleep(delay)
+                data = _json.dumps({"results": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    slow, fast = server(2.0), server(0.0)
+    try:
+        urls = (f"http://127.0.0.1:{slow.server_port}", f"http://127.0.0.1:{fast.server_port}")
+        service = Service("sam3", "t", "segmentation", urls, "", "/api/health", 10.0,
+                          {"segment": Endpoint("POST", "/api/segment")})
+        monkeypatch.delenv("STEWARD_SAM_URL_PROBE", raising=False)
+        assert Sam3Client(service)._probe_pending is False  # off by default: the configured order
+        monkeypatch.setenv("STEWARD_SAM_URL_PROBE", "1")
+        client = Sam3Client(service)
+        png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+        started = time.monotonic()
+        assert client.segment(png, ["cup"], 0.4) == []
+        assert client._base == urls[1]
+        assert time.monotonic() - started < 1.5  # the slow URL's answer was not waited for
+        assert sum(1 for port, _d in asked if port == fast.server_port) == 2  # the probe, then the request
+    finally:
+        slow.shutdown()
+        fast.shutdown()
+
+
+def test_keyframe_throttle_spares_driving_and_idle_frames_but_not_a_look(monkeypatch):
+    """STEWARD_SAM_KEYFRAME_THROTTLE=min_s,max_s keeps
+    every look-around period a keyframe, spaces driving keyframes by min_s, still takes the view
+    on coming to rest, and re-segments an unmoved robot only every max_s."""
+    from types import SimpleNamespace
+
+    from steward.ego.runtime import RuntimeConfig
+
+    def frame(t, x=0.0, yaw=0.0):
+        return {"stamp": t, "odometry": {"x": x, "y": 0.0, "yaw": yaw}, "gripper": {"state": "open"}, "joints": {}}
+
+    rt = EgoRuntime.__new__(EgoRuntime)
+    rt.config = RuntimeConfig(perception_hz=2.5)
+    rt.executor = SimpleNamespace(_look=False, config=SimpleNamespace(inspect_closed_drawers=False))
+    rt.near_camera, rt._arm_joints = None, {}
+    rt._keyframe, rt._pose_sample, rt._still_since = {}, None, None
+
+    def due(f):
+        ok = rt._keyframe_due(f, "head")
+        if ok:
+            rt._keyframe["head"] = f
+        return ok
+
+    monkeypatch.delenv("STEWARD_SAM_KEYFRAME_THROTTLE", raising=False)
+    assert due(frame(0.0))
+    assert due(frame(0.4, x=0.5))  # Steward's own rule: every driving period is a keyframe
+    monkeypatch.setenv("STEWARD_SAM_KEYFRAME_THROTTLE", "1.0,20")
+    assert not due(frame(0.8, x=1.0))  # driving: only min_s after the last keyframe
+    assert not due(frame(1.2, x=1.5))
+    assert due(frame(1.6, x=2.0))
+    assert not due(frame(2.0, x=2.1))  # stopped, not yet still for keyframe_still_s
+    assert due(frame(2.45, x=2.1))  # come to rest somewhere new: the view at once
+    assert not due(frame(10.0, x=2.1))  # unmoved: not every keyframe_max_s (4 s) ...
+    assert due(frame(22.5, x=2.1))  # ... but every max_s
+    rt.executor._look = True
+    assert due(frame(22.9, x=2.1, yaw=0.2)) and due(frame(23.3, x=2.1, yaw=0.4))  # a look keeps every period
+
+
+def test_a_stalled_request_is_also_asked_of_the_next_url(monkeypatch):
+    """Opt-in, STEWARD_SAM_URL_PROBE=1: a request the current
+    URL has not answered within STEWARD_SAM_HEDGE_S goes to the next URL too; the first answer wins."""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from steward.ego.segmenter import Sam3Client, _png
+    from steward.perception_services import Endpoint, Service
+
+    delays = {}
+
+    def server():
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - http.server's name
+                self.rfile.read(int(self.headers["Content-Length"]))
+                time.sleep(delays[self.server.server_port])
+                data = _json.dumps({"results": []}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    a, b = server(), server()
+    try:
+        urls = (f"http://127.0.0.1:{a.server_port}", f"http://127.0.0.1:{b.server_port}")
+        service = Service("sam3", "t", "segmentation", urls, "", "/api/health", 10.0,
+                          {"segment": Endpoint("POST", "/api/segment")})
+        monkeypatch.setenv("STEWARD_SAM_URL_PROBE", "1")
+        monkeypatch.setenv("STEWARD_SAM_HEDGE_S", "0.3")
+        delays[a.server_port], delays[b.server_port] = 0.0, 0.0
+        client = Sam3Client(service)
+        png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+        assert client.segment(png, ["cup"], 0.4) == [] and client.hedged == 0
+        stalled = client._base
+        other = urls[1] if stalled == urls[0] else urls[0]
+        delays[int(stalled.rsplit(":", 1)[1])] = 3.0  # the chosen URL starts to stall
+        started = time.monotonic()
+        assert client.segment(png, ["cup"], 0.4) == []
+        assert time.monotonic() - started < 1.5 and client.hedged == 1 and client._base == other
+    finally:
+        a.shutdown()
+        b.shutdown()
+
+
+def test_outputs_fix_asks_for_scores_of_a_masks_only_service(monkeypatch):
+    """The service now answers with only the masks unless
+    ``options.outputs`` names more; STEWARD_SAM_OUTPUTS_FIX=1 asks for scores and prompt, and
+    without the flag the request is unchanged (and such a reply is still a malformed one)."""
+    import base64
+    import io
+    import json as _json
+    import re
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from PIL import Image
+
+    from steward.ego.segmenter import Sam3Client, _png
+    from steward.perception_services import Endpoint, Service
+
+    seen: list[dict] = []
+    buf = io.BytesIO()
+    Image.fromarray(np.full((8, 8), 255, dtype=np.uint8)).save(buf, format="PNG")
+    mask = base64.b64encode(buf.getvalue()).decode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server's name
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode("latin-1")
+            options = _json.loads(re.search(r'name="options"\r\n\r\n(.*?)\r\n--', body, re.S).group(1))
+            seen.append(options)
+            outputs = options.get("outputs", [])
+            results = []
+            for prompt in options["prompts"]:
+                r = {"masks": [mask]}
+                if "scores" in outputs:
+                    r["scores"] = [0.9]
+                if "prompt" in outputs:
+                    r["prompt"] = prompt
+                results.append(r)
+            data = _json.dumps({"results": results}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        service = Service("sam3", "t", "segmentation", (f"http://127.0.0.1:{httpd.server_port}",), "", "/api/health",
+                          10.0, {"segment": Endpoint("POST", "/api/segment")})
+        png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+        monkeypatch.delenv("STEWARD_SAM_URL_PROBE", raising=False)
+        monkeypatch.delenv("STEWARD_SAM_OUTPUTS_FIX", raising=False)
+        found = Sam3Client(service).segment(png, ["cup", "table"], 0.4)
+        assert set(seen[-1]["outputs"]) == {"scores", "prompt"}
+        assert [(p, s, m.all()) for p, s, m in found] == [("cup", 0.9, True), ("table", 0.9, True)]
+        monkeypatch.setenv("STEWARD_SAM_OUTPUTS_FIX", "1")
+        found = Sam3Client(service).segment(png, ["cup", "table"], 0.4)
+        assert set(seen[-1]["outputs"]) == {"scores", "prompt"}
+        assert [(p, s, m.all()) for p, s, m in found] == [("cup", 0.9, True), ("table", 0.9, True)]
+    finally:
+        httpd.shutdown()
+
+
+def test_local_url_comes_before_the_configured_sam_urls(monkeypatch):
+    """Opt-in, STEWARD_SAM_LOCAL_URL: puts a local SAM 3 server in
+    front of the configured URLs, which stay as the fallback; unset, the configuration is kept."""
+    monkeypatch.delenv("STEWARD_SAM_LOCAL_URL", raising=False)
+    configured = Segmenter.from_files().client.service.urls
+    monkeypatch.setenv("STEWARD_SAM_LOCAL_URL", "http://127.0.0.1:18200/")
+    assert Segmenter.from_files().client.service.urls == ("http://127.0.0.1:18200", *configured)
+    monkeypatch.setenv("STEWARD_SAM_URL_PROBE", "1")
+    client = Segmenter.from_files().client
+    assert client.pinned == "http://127.0.0.1:18200", "the local URL is not probed away"
+
+
+def test_retry_fix_asks_a_transiently_failed_request_again(monkeypatch):
+    """Opt-in, STEWARD_SAM_RETRY_FIX=1: an unreachable URL or a
+    reply missing its keys is asked again after 2 s and 5 s (then 10 s); without the flag the first
+    failure is raised at once, and a request that fails every try raises the last error."""
+    import base64
+    import io
+    import json as _json
+    import urllib.error
+
+    from PIL import Image
+
+    from steward.ego import segmenter as seg_mod
+    from steward.ego.segmenter import Sam3Client, _png
+    from steward.perception_services import Endpoint, Service
+
+    buf = io.BytesIO()
+    Image.fromarray(np.full((8, 8), 255, dtype=np.uint8)).save(buf, format="PNG")
+    good = {"results": [{"prompt": {"text": "cup"}, "scores": [0.9], "masks": [base64.b64encode(buf.getvalue()).decode()]}]}
+
+    class Reply:
+        def __init__(self, payload):
+            self.data, self.headers = _json.dumps(payload).encode(), {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.data
+
+    def unreachable():
+        raise urllib.error.URLError("timed out")
+
+    def masks_only():
+        return Reply({"results": [{"masks": []}]})  # KeyError: 'scores'
+
+    script: list = []
+    calls: list[int] = []
+    sleeps: list[float] = []
+
+    def fake_urlopen(request, timeout=None):
+        calls.append(1)
+        return script.pop(0)() if script else Reply(good)
+
+    monkeypatch.setattr(seg_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(seg_mod.time, "sleep", sleeps.append)
+    for name in ("STEWARD_SAM_URL_PROBE", "STEWARD_SAM_LOCAL_URL", "STEWARD_SAM_RETRY_FIX"):
+        monkeypatch.delenv(name, raising=False)
+    service = Service("sam3", "t", "segmentation", ("http://sam.invalid",), "", "/api/health", 10.0,
+                      {"segment": Endpoint("POST", "/api/segment")})
+    png = _png(np.zeros((8, 8, 3), dtype=np.uint8))
+
+    script[:] = [unreachable, masks_only]
+    with pytest.raises(SegmenterError, match="no reachable URL"):
+        Sam3Client(service).segment(png, ["cup"], 0.4)
+    assert (len(calls), sleeps) == (1, [])  # off by default: fails at once
+
+    monkeypatch.setenv("STEWARD_SAM_RETRY_FIX", "1")
+    script[:], calls[:] = [unreachable, masks_only], []
+    found = Sam3Client(service).segment(png, ["cup"], 0.4)
+    assert [(p, s, m.all()) for p, s, m in found] == [("cup", 0.9, True)]
+    assert (len(calls), sleeps) == (3, [2.0, 5.0])
+
+    script[:], calls[:], sleeps[:] = [unreachable, unreachable, unreachable, masks_only], [], []
+    with pytest.raises(SegmenterError, match="scores"):
+        Sam3Client(service).segment(png, ["cup"], 0.4)
+    assert (len(calls), sleeps) == (4, [2.0, 5.0, 10.0])

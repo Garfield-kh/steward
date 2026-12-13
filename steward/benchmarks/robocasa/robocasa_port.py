@@ -410,6 +410,20 @@ class RoboCasaPort:
         self.arm_sides = ("right", "left") if self.is_gr1 else ("right",)
         self.arm_ctrls = {s: rob.part_controllers[s] for s in self.arm_sides}
         self.arm_ctrl = self.arm_ctrls["right"]
+        if self.is_gr1:
+            # GR1's default OSC_POSE position delta cap (±0.05m) yields ~0.007m/step under gravity/arm inertia;
+            # scaling the linear delta cap cleanly by 1.8x (capped at ±0.10m) restores responsive, critically damped tracking.
+            for c in self.arm_ctrls.values():
+                if hasattr(c, "output_max") and hasattr(c, "output_min"):
+                    omax = np.asarray(c.output_max, dtype=float).copy()
+                    omin = np.asarray(c.output_min, dtype=float).copy()
+                    if omax.shape[0] >= 3 and omin.shape[0] >= 3:
+                        omax[:3] = np.clip(omax[:3] * 1.8, 0.0, 0.10)
+                        omin[:3] = np.clip(omin[:3] * 1.8, -0.10, 0.0)
+                        c.output_max = omax
+                        c.output_min = omin
+                        if hasattr(c, "action_scale"):
+                            c.action_scale = None
         self.arm_scales = {
             s: np.asarray(c.input_max, float) / np.asarray(c.output_max, float)
             for s, c in self.arm_ctrls.items()
@@ -434,7 +448,7 @@ class RoboCasaPort:
             for s in self.arm_sides
         }
         self.site = self.sites["right"]
-        self.floor_z = float(self.d.xpos[self.base_body][2])
+        self.floor_z = 0.0 if self.is_gr1 else float(self.d.xpos[self.base_body][2])
         self.arm_goal = None  # (p_world, R_world) of the right grip site (PandaOmron compat)
         self.arm_goals: dict[str, tuple[np.ndarray, np.ndarray] | None] = {s: None for s in self.arm_sides}
         self.base_goal = None  # (x, y, yaw) of the profile pivot
@@ -630,7 +644,9 @@ class RoboCasaPort:
         p_w = np.asarray(self.d.site_xpos[sid], dtype=np.float64)
         R_w = np.asarray(self.d.site_xmat[sid], dtype=np.float64).reshape(3, 3)
         p0, R0 = self._base_frame()
-        p_r = R0.T @ (p_w - p0)
+        bx, by, _byaw = self.base_pose()
+        p0_f = np.array([bx, by, self.floor_z], dtype=np.float64)
+        p_r = R0.T @ (p_w - p0_f)
         R_r = R0.T @ R_w
         q_r = np.zeros(4, dtype=np.float64)
         mujoco.mju_mat2Quat(q_r, np.ascontiguousarray(R_r, dtype=np.float64).flatten())
@@ -840,19 +856,68 @@ class RoboCasaPort:
                     self.arm_goals[side] = self._fk_gr1_site(side, per_side[side])
 
         p0, R0 = self._base_frame()
+        bx, by, _byaw = self.base_pose()
+        p0_f = np.array([bx, by, self.floor_z], dtype=np.float64)
+        cmd_p_locs: list[np.ndarray] = []
         for side in ("left", "right"):
             key = f"tcp_{side}"
             if key in cmd:
                 p_loc, R_loc = _parse_tcp_target(cmd[key], key)
-                p_w = p0 + R0 @ p_loc
-                R_w = (R0 @ R_loc) if R_loc is not None else self.d.site_xmat[self.sites[side]].reshape(3, 3).copy()
+                cmd_p_locs.append(p_loc)
+                # Preserve GR1's natural forward hand orientation instead of flipping upside-down via tool_down (R[2,2] < 0)
+                if R_loc is not None and float(R_loc[2, 2]) < 0.0:
+                    R_loc = None
+                p_w = p0_f + R0 @ p_loc
+                if float(p_w[2]) > self.floor_z + 1.18:
+                    # Above waist height, fixed wrist orientation conflicts with shoulder/wrist joint limits;
+                    # let OSC_POSE track XYZ freely so the arm lifts cleanly to upper-cabinet/microwave height.
+                    R_w = None
+                elif R_loc is not None:
+                    R_w = R0 @ R_loc
+                else:
+                    R_w = self.d.site_xmat[self.sites[side]].reshape(3, 3).copy()
                 self.arm_goals[side] = (p_w, R_w)
+
+        pitch_idx = next(
+            (i for i, jn in enumerate(self.torso_joints) if "waist_pitch" in jn or "torso_pitch" in jn),
+            None,
+        )
+        explicit_pitch = (
+            pitch_idx is not None
+            and isinstance(cmd.get("joints"), dict)
+            and self.torso_joints[pitch_idx] in cmd["joints"]
+        )
+        if pitch_idx is not None and not explicit_pitch and cmd_p_locs:
+            # Universal whole-body reach extension: lean torso forward when a TCP target extends past
+            # upright shoulder reach (e.g. over a lower countertop) or dips below waist height.
+            max_fwd = max(float(p[0]) for p in cmd_p_locs)
+            min_z = min(float(p[2]) for p in cmd_p_locs)
+            pitch_des = 0.0
+            if max_fwd > 0.46:
+                extra_x = max_fwd - 0.44
+                pitch_des = max(pitch_des, math.asin(min(0.95, max(0.0, extra_x / 0.44))))
+            if min_z < 0.86:
+                pitch_des = max(pitch_des, min(0.38, (0.88 - min_z) * 1.4))
+            jn = self.torso_joints[pitch_idx]
+            lo, hi = self.jnt_lim.get(jn, (-0.5, 0.8))
+            if pitch_des > 0.0:
+                self.torso_goal[pitch_idx] = min(max(min(pitch_des, 0.78), lo), hi)
+            elif max_fwd <= 0.34 and min_z >= 0.90:
+                self.torso_goal[pitch_idx] = 0.0
 
         if "base" in cmd:
             b = cmd["base"]
             if not isinstance(b, (list, tuple)) or len(b) != 3 or not all(_is_finite_number(x) for x in b):
                 raise Unsupported("base must be [x, y, yaw] of finite floats")
             self.base_goal = (float(b[0]), float(b[1]), float(b[2]))
+            if "tcp_left" not in cmd and "tcp_right" not in cmd and "joints" not in cmd:
+                # Pure base move: drop stale world-frame arm goals so raised arms ride with the torso instead of lagging behind.
+                self.arm_goals = {s: None for s in self.arm_sides}
+                if pitch_idx is not None:
+                    self.torso_goal[pitch_idx] = 0.0
+        elif "tcp_left" in cmd or "tcp_right" in cmd:
+            # Pure arm command: clear any residual base_goal so HYBRID_MOBILE_BASE switches to arm mode (base_mode=-1.0)
+            self.base_goal = None
 
         grip_updates: dict[str, bool] = {}
         if "gripper" in cmd:
@@ -932,6 +997,9 @@ class RoboCasaPort:
         x, y, yaw = self.base_pose()
         ex, ey = self.base_goal[0] - x, self.base_goal[1] - y
         eyaw = (self.base_goal[2] - yaw + math.pi) % (2 * math.pi) - math.pi
+        if math.hypot(ex, ey) <= BASE_AT_TARGET_M and abs(eyaw) <= BASE_AT_TARGET_RAD:
+            self.base_goal = None
+            return np.zeros(3)
         c, s = math.cos(yaw), math.sin(yaw)
         return np.array([c * ex + s * ey, -s * ex + c * ey, eyaw]) / self.dt * self.base_scale
 
@@ -947,7 +1015,8 @@ class RoboCasaPort:
             pc, Rc = po + Ro @ ctrl.goal_pos, Ro @ ctrl.goal_ori
         else:  # "achieved": deltas apply to the achieved pose
             pc, Rc = self.d.site_xpos[site], self.d.site_xmat[site].reshape(3, 3)
-        return np.concatenate([Ro.T @ (p_t - pc), Ro.T @ _rotvec(R_t @ Rc.T)]) * self.arm_scales[side]
+        rot_err = np.zeros(3) if R_t is None else (Ro.T @ _rotvec(R_t @ Rc.T))
+        return np.concatenate([Ro.T @ (p_t - pc), rot_err]) * self.arm_scales[side]
 
     def _action(self) -> np.ndarray:
         """One official RoboCasa HYBRID_MOBILE_BASE action built with composite_controller.create_action_vector."""
@@ -1000,7 +1069,7 @@ class RoboCasaPort:
                 continue
             p_t, R_t = goal
             pc, Rc = self.d.site_xpos[self.sites[s]], self.d.site_xmat[self.sites[s]].reshape(3, 3)
-            if np.linalg.norm(p_t - pc) > ARM_AT_TARGET_M or np.linalg.norm(_rotvec(R_t @ Rc.T)) > ARM_AT_TARGET_RAD:
+            if np.linalg.norm(p_t - pc) > ARM_AT_TARGET_M or (R_t is not None and np.linalg.norm(_rotvec(R_t @ Rc.T)) > ARM_AT_TARGET_RAD):
                 return True
         for jnames, goal in ((self.torso_joints, self.torso_goal), (self.head_joints, self.head_goal)):
             for i, n in enumerate(jnames):

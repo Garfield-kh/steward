@@ -2001,7 +2001,7 @@ def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_
                 runtime.observe({"prompts": ["cup"]})
             assert len(observed_budgets) >= 1
             b_timeout, b_max_tok = observed_budgets[0]
-            assert b_timeout is not None and 33.5 <= b_timeout <= 34.5
+            assert b_timeout is not None and 11.5 <= b_timeout <= 12.5
             assert b_max_tok == 8192
 
             # Case 4: VlmGrounder.ground respects explicit timeout_s retry deadline without hanging 10 retries
@@ -2036,3 +2036,93 @@ def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_
         vlm.stop()
         port.stop()
         sam.stop()
+
+
+def test_round9_vlm_max_boxes_8_crop_cap_4_and_fast_timeout_fallback(monkeypatch):
+    """Round-9: cap VLM SoM requests to <=8 boxes & <=4 zoom crops, with fast <=5-box 0-crop timeout fallback."""
+    import base64
+    from steward.ego.vlm_grounder import (
+        DEFAULT_MAX_BOXES,
+        DEFAULT_MAX_CROPS,
+        FALLBACK_MAX_BOXES,
+        FALLBACK_TIMEOUT_S,
+    )
+
+    assert DEFAULT_MAX_BOXES == 8
+    assert DEFAULT_MAX_CROPS == 4
+    assert FALLBACK_MAX_BOXES == 5
+    assert FALLBACK_TIMEOUT_S == 8.0
+
+    monkeypatch.delenv("STEWARD_VLM_TIMEOUT_S", raising=False)
+    assert VlmConfig.from_env().timeout_s == 12.0
+
+    rgb = np.full((256, 256, 3), 180, dtype=np.uint8)
+    # 12 small boxes (<48px each): default render_som_image must cap zoom crops to <=4 (2 rows of 3 -> <=2 rows)
+    boxes_12 = [
+        SomBox(
+            index=i + 1,
+            entity_id=f"e:{i + 1}",
+            bbox=(10 + (i % 4) * 50, 10 + (i // 4) * 50, 34 + (i % 4) * 50, 34 + (i // 4) * 50),
+            category="object" if i % 2 == 0 else "drawer",
+            color="gray",
+            size_m=(0.08, 0.08, 0.08),
+            confidence=0.45 if i % 2 == 0 else 0.85,
+        )
+        for i in range(12)
+    ]
+    # 4 crops fit in 2 rows (cols=3 -> ceil(4/3)=2), whereas 12 crops would need 4 rows (>1000px tall)
+    img_default = Image.open(io.BytesIO(render_som_image(rgb, boxes_12)))
+    img_nocrop = Image.open(io.BytesIO(render_som_image(rgb, boxes_12, max_crops=0)))
+    assert img_default.size[1] > img_nocrop.size[1]
+    assert img_default.size[1] < img_nocrop.size[1] + 320  # <=2 rows of 120px tiles + header
+
+    # Grounding 12 boxes caps primary request to <=8 boxes; on TimeoutError, retries once with <=5 boxes, 0 crops, timeout <=20s
+    calls: list[dict] = []
+
+    def _timeout_then_ok(url, headers, body_bytes, t_s):
+        body = json.loads(body_bytes.decode("utf-8"))
+        prompt_text = body["messages"][1]["content"][0]["text"]
+        img_b64 = body["messages"][1]["content"][1]["image_url"]["url"].split(",", 1)[1]
+        dec_img = Image.open(io.BytesIO(base64.b64decode(img_b64)))
+        box_lines = [ln for ln in prompt_text.splitlines() if ln.startswith("[") and "size_m=" in ln]
+        calls.append({
+            "n_boxes": len(box_lines),
+            "img_h": dec_img.size[1],
+            "timeout_s": t_s,
+            "prompt_text": prompt_text,
+        })
+        if len(calls) == 1:
+            raise TimeoutError("timed out")
+        return json.dumps({
+            "usage": {"prompt_tokens": 1850},
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "boxes": {
+                            "1": {"label": "mug", "color": "blue", "note": "small blue mug"},
+                            "2": {"label": "bowl", "color": "white", "note": "ceramic bowl"},
+                        },
+                        "_missing_prompts": [],
+                    })
+                }
+            }],
+        }).encode("utf-8")
+
+    cfg = VlmConfig(base_url="http://127.0.0.1:9999/v1", timeout_s=30.0)
+    g = VlmGrounder(transport=_timeout_then_ok)
+    res = g.ground(rgb, boxes_12, ["mug", "bowl"], cfg=cfg)
+    assert len(calls) == 2
+    # Primary request capped to 8 boxes with crop strip and 30s timeout
+    assert calls[0]["n_boxes"] == 8
+    assert calls[0]["timeout_s"] == 30.0
+    assert calls[0]["img_h"] > img_nocrop.size[1]
+    # Fast fallback retry: <=5 boxes, 0 crop tiles (exact overview height), timeout <=8s
+    assert calls[1]["n_boxes"] == 5
+    assert calls[1]["timeout_s"] == 8.0
+    assert calls[1]["img_h"] == img_nocrop.size[1]
+    assert "directly from the overview image" in calls[1]["prompt_text"]
+    # Result succeeds cleanly with annotations from fallback
+    assert res.error is None
+    assert res.attempts == 2
+    assert res.annotations["e:1"].label == "mug"
+    assert res.annotations["e:2"].label == "bowl"

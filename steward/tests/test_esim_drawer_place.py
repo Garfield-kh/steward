@@ -11,6 +11,7 @@ from steward.assets.generators import steward_bot
 from steward.ego.esim import Esim
 from steward.ego.estimator import EgoEstimator, Track
 from steward.ego.planner import entity_box
+from steward.scene.schema import Est
 
 
 def _track(est: EgoEstimator, eid: str, category: str, pos: list[float], size: list[float],
@@ -78,6 +79,16 @@ def test_close_keeps_handle_on_open_drawer_front():
     end_along = end[0] * n[0] + end[1] * n[1]
     # End stays outside the host slab (half-extent along the outward axis).
     assert end_along > hbox.cx * n[0] + hbox.cy * n[1] + hbox.hx
+
+
+def test_close_uses_the_observed_panel_when_the_drawer_box_is_displaced():
+    model, scene = _drawer_place_scene(held=False)
+    drawer = scene.find("e:21")
+    drawer.state_vars["drawerOpening"] = Est(
+        value={"openingM": 0.25, "panelAlongM": 0.45, "axisYaw": 0.0}, src="observed")
+    receipt = Esim(model).predict(scene, "close", {"target": drawer.id})
+    assert receipt["feasible"], receipt["issues"]
+    assert receipt["plan"]["handle"][0] == pytest.approx(0.46)
 
 
 def test_open_still_clamps_handle_to_host_face_when_drawer_is_swollen():

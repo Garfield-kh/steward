@@ -210,14 +210,52 @@ def test_piper_can_turn_nearer_the_drawer_when_the_table_blocks_the_normal_turn(
         return blocked(obstacles, xy, radius)
 
     monkeypatch.setattr(planner, "_turn_blocked", table)
+    navigate = planner._navigation_path
+
+    def route(es, obstacles, goal, carry, grid):
+        if math.dist(goal, original["dock"]) < 0.09:
+            return None
+        return navigate(es, obstacles, goal, carry, grid)
+
+    monkeypatch.setattr(planner, "_navigation_path", route)
     receipt = planner.predict(scene, "place", params)
     assert receipt["feasible"], receipt["issues"]
     plan = receipt["plan"]
     assert plan["dock"] == pytest.approx(original["dock"])
-    assert math.dist(plan["predock"], plan["dock"]) < planner.config.predock_backoff
+    assert 0.09 <= math.dist(plan["predock"], plan["dock"]) < planner.config.predock_backoff
     assert plan["path"][-1] == pytest.approx(plan["predock"])
     monkeypatch.setattr(planner, "_turn_blocked", lambda *args: "table")
     assert not planner.predict(scene, "place", params)["feasible"]
+
+
+def test_piper_can_approach_an_open_drawer_straight_only_with_a_clear_footprint(monkeypatch):
+    from steward.ego.esim import PredictionError
+    from steward.ego.piper_arm import PiperArmConfig
+
+    model, scene = _drawer_place_scene(held=False)
+    planner = Esim(model)
+    drawer = scene.find("e:21")
+    start = (1.85, 0.0)
+    monkeypatch.setattr(planner, "_robot_xy_yaw", lambda es: (*start, math.pi))
+    monkeypatch.setattr(planner, "_navigation_path", lambda *args: None)
+
+    def approach():
+        return planner._approach(scene, drawer, (0.35, 0.0), 0.70, set(),
+                                 dock_clear=planner._drawer_mouth_clear(scene, drawer),
+                                 mouth_only=True, require_tilt=True)
+
+    with pytest.raises(PredictionError):
+        approach()
+    planner.piper_detections = PiperArmConfig()
+    plan = approach()
+    assert plan["predock"] == list(start)
+    assert plan["path"] == [list(start)]
+    assert math.dist(plan["dock"], start) > planner.config.predock_backoff
+    blocked = planner._footprint_blocked
+    monkeypatch.setattr(planner, "_footprint_blocked", lambda obstacles, xy, yaw, carry:
+                        "table" if 1.55 < xy[0] < 1.65 else blocked(obstacles, xy, yaw, carry))
+    with pytest.raises(PredictionError):
+        approach()
 
 
 def test_mouth_only_dock_uses_room_front_when_drawer_yaw_is_wrong():

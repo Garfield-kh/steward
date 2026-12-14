@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from steward.math3d import wrap_angle
+from steward.ego.arm import pour_lift
 from steward.ego.motion_errors import OutOfReach, SkillFailed, SkillStopped
 from steward.ego.motion_policy import MotionPolicy, PlanarMotionPolicy
 
@@ -2130,15 +2131,20 @@ class SkillExecutor:
         def aimed(entity: dict) -> dict:
             return {"p": [entity["p"][0] + ox, entity["p"][1] + oy, entity["p"][2] + dz]}
 
+        if plan.get("piperRim"):
+            target = {"p": list(plan["targetP"])}
         target = aimed(target)
         self._align_lateral(target["p"][:2])
         # Match the planned dock reach before the arm moves. A long live reach (base stopped short)
         # asks 0.55 m at the close height with approach tilt — no USD IK (needs ~0.70 m+ at that pitch).
-        if float(plan.get("wristPitch") or 0.0) > 0.2 or float(plan.get("closePitch") or 0.0) > 0.2:
+        tilted = float(plan.get("wristPitch") or 0.0) > 0.2 or float(plan.get("closePitch") or 0.0) > 0.2
+        # A refined lid position can put the near edge inside the arm's minimum reach.
+        if tilted or plan.get("piperFlatEdge"):
             self._restore_planned_reach(plan, target["p"][:2])
+        if tilted:
             # Hard cap: deep-drawer approaches were sized ≤0.50 m; never extend past that while tilted. A fixed root
             # cannot shorten its reach by moving: its tilted reach is the one the plan checked on the arm's table.
-            for _ in range(0 if self.config.fixed_root else 8):
+            for _ in range(0 if self.config.fixed_root or plan.get("piperRim") else 8):
                 if self._reach_to(target["p"][:2]) <= 0.50:
                     break
                 o = self._state()["odometry"]
@@ -2168,6 +2174,11 @@ class SkillExecutor:
             supply_check = getattr(self, '_supply_pregrasp_before_pick', None)
             if supply_check is not None:
                 supply_check(plan)
+        if plan.get("piperRim"):
+            # A shallow pitch limits the pour angle. The normal reach tolerance is wider than the rim.
+            self._set_joint("wrist_pitch", plan["wristPitch"], tol=0.02, ramp=False)
+            self._set_joint("reach", self._reach_to(target["p"][:2]), tol=self.config.release_joint_tol, ramp=False)
+            self._wait(self.config.grasp_wait_s)
         miss = float(np.linalg.norm(self._gripper_xy() - np.array(target["p"][:2])))
         # Tool-down drawer closes creep under a short reach cap; allow a centimetre more than the
         # plan's capture so TCP settle noise does not refuse a grasp that probes would find.
@@ -3181,12 +3192,13 @@ class SkillExecutor:
                 self._set_joint("wrist_pitch", float(pitch))
             except OutOfReach:
                 pass
-        self._tip(plan["lift"], plan["pivot"], 0.0, plan["roll"])
+        forward_drop = plan.get("forwardDrop", 0.0)
+        self._tip(plan["lift"], plan["pivot"], 0.0, plan["roll"], forward_drop)
         self._wait(plan["pourS"])
         job.log.append(f"poured {plan['object']} over {plan['support']}")
         raised = plan["lift"] + plan["rise"]
-        self._set_joint("lift", raised + plan["pivot"] * abs(math.sin(plan["roll"])))
-        self._tip(raised, plan["pivot"], plan["roll"], 0.0)
+        self._set_joint("lift", raised + pour_lift(plan["pivot"], plan["roll"], forward_drop))
+        self._tip(raised, plan["pivot"], plan["roll"], 0.0, forward_drop)
         # A rim-tilted pour still sits past the tool-down envelope; exit like place.
         if pitch is not None and "wristPitch" not in plan:
             plan = {**plan, "wristPitch": pitch}
@@ -3195,10 +3207,8 @@ class SkillExecutor:
         self._backoff(plan)
         job.message = f"poured {plan['object']} over {plan['support']}"
 
-    def _tip(self, lift0: float, pivot: float, roll0: float, roll1: float) -> None:
-        """Turn the wrist roll from ``roll0`` to ``roll1`` about the held container's lower edge, ``pivot``
-        metres from the gripper: the lift rises by pivot * |sin roll|, so that edge stays just above
-        the surface and the contents slide out from low down instead of dropping."""
+    def _tip(self, lift0: float, pivot: float, roll0: float, roll1: float, forward_drop: float = 0.0) -> None:
+        """Roll the container while following the same edge clearances the planner checked."""
         # Hold the pour dock's pitch in setpoints while tipping: omitting pitch can let the next
         # whole-body solve drift tool-down and leave rim-held contents in the box.
         pitch = float(self._setpoints.get("wrist_pitch",
@@ -3210,7 +3220,7 @@ class SkillExecutor:
             st = self._tick()
             frac = min(1.0, (st["stamp"] - t0) / self.config.pour_tip_s)
             roll = roll0 + (roll1 - roll0) * frac * frac * (3.0 - 2.0 * frac)
-            cmd = {"wrist_roll": roll, "lift": lift0 + pivot * abs(math.sin(roll))}
+            cmd = {"wrist_roll": roll, "lift": lift0 + pour_lift(pivot, roll, forward_drop)}
             if abs(pitch) >= self.config.joint_tol:
                 cmd["wrist_pitch"] = pitch
             self._command(cmd)

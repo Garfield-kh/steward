@@ -3543,10 +3543,14 @@ class EgoRuntime:
         target, before = plan.get("target"), plan.get("targetP")
         if not target or before is None:
             return
-        if not self._fresh_look_once(target):
+        # An anonymous detection near the centre of a box can be one of its contents.
+        # A precise Piper rim grasp uses the fused track and still checks for displacement.
+        if not plan.get("piperRim") and not self._fresh_look_once(target):
             return  # no new observation, so the plan is still as good as the belief
         track = self.estimator.tracks.get(target)
         if track is None:
+            if plan.get("piperRim"):
+                raise SkillFailed(f"lost rim target {target} before docking; re-plan")
             return
         moved = float(np.linalg.norm(track.pos[:2] - np.asarray(before[:2])))
         if moved <= 0.02:

@@ -188,6 +188,8 @@ PICK_PROMPTS: dict[str, tuple[str, ...]] = {
     "mug": ("mug", "cup"),
     "wine_glass": ("wine glass", "glass"),
     "bowl": ("bowl", "dish"),
+    "pot": ("pot", "saucepan"),
+    "plate": ("plate", "dish"),
 }
 
 

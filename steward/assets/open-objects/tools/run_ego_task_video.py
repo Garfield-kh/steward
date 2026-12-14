@@ -91,22 +91,25 @@ class OverviewRecorder:
         self.cam.elevation = -28
         self._gs_entity_ids: list[str] = []
         self._asset_by_entity: dict[str, str] = {}
+        self._scene_template: dict | None = None
+        self._pose_trail: list[dict] = []
+        scenario = getattr(host, "scenario", None) or {}
+        entities = []
+        if isinstance(scenario, dict):
+            self._scene_template = scenario.get("sceneState")
+            entities = (self._scene_template or {}).get("entities") or []
+        for e in entities:
+            eid = e.get("id")
+            asset = e.get("asset")
+            aid = asset.get("id") if isinstance(asset, dict) else asset
+            if not eid or not aid:
+                continue
+            self._asset_by_entity[str(eid)] = str(aid)
+            if resolve_object_dir(str(aid)) is not None:
+                self._gs_entity_ids.append(str(eid))
         if hybrid_dump:
-            entities = []
-            scenario = getattr(host, "scenario", None) or {}
-            if isinstance(scenario, dict):
-                entities = (scenario.get("sceneState") or {}).get("entities") or []
-            for e in entities:
-                eid = e.get("id")
-                asset = e.get("asset")
-                aid = asset.get("id") if isinstance(asset, dict) else asset
-                if not eid or not aid:
-                    continue
-                self._asset_by_entity[str(eid)] = str(aid)
-                if resolve_object_dir(str(aid)) is not None:
-                    self._gs_entity_ids.append(str(eid))
             print(
-                f"[hybrid-dump] gs props={len(self._gs_entity_ids)} "
+                f"[hybrid-dump] trail+offline gs props={len(self._gs_entity_ids)} "
                 f"{self._gs_entity_ids}",
                 flush=True,
             )
@@ -128,13 +131,12 @@ class OverviewRecorder:
             ev = {"t": round(self.host.sim.time, 3), "frame": self.n, "phase": phase, **extra}
             self.events.append(ev)
             self.label = f"{phase}"
-            self.burst = max(self.burst, 3)
+            self.burst = max(self.burst, 1)  # request a lightweight pose snapshot
         print(f"[phase] {phase}", flush=True)
 
     def set_label(self, text: str):
         with self.lock:
             self.label = text
-            self.burst = max(self.burst, 2)
 
     def _track_robot(self):
         """Gently bias the overview toward the robot without clipping room walls."""
@@ -151,11 +153,11 @@ class OverviewRecorder:
         except Exception:
             pass  # keep previous framing if an entity is briefly unavailable
 
-    def _hide_gs_geoms(self, model) -> list[tuple[int, int]]:
+    def _hide_gs_geoms(self, sim) -> list[tuple[int, int]]:
         """Temporarily mark GS-prop geoms hidden; return (gid, old_group) to restore."""
         if not self._gs_entity_ids:
             return []
-        sim = self.host.sim
+        model = sim.model
         body_ids: set[int] = set()
         for eid in self._gs_entity_ids:
             try:
@@ -170,23 +172,13 @@ class OverviewRecorder:
                 model.geom_group[gid] = HIDDEN_GROUP
         return saved
 
-    def capture_once(self):
+    def snapshot_trail(self) -> None:
+        """Record camera + entity poses only (no EGL). Safe during live Ego pumping."""
         sim = self.host.sim
-        # Copy state under the sim lock; softpipe render must NOT hold it or the
-        # world clock / Ego explore waits time out.
         with sim.lock:
             self._track_robot()
-            model = sim.model
             stamp = float(sim.time)
             label = self.label
-            data = mujoco.MjData(model)
-            mujoco.mj_copyData(data, model, sim.data)
-            cam = MjvCamera()
-            cam.type = self.cam.type
-            cam.lookat[:] = self.cam.lookat
-            cam.distance = self.cam.distance
-            cam.azimuth = self.cam.azimuth
-            cam.elevation = self.cam.elevation
             lookat = [float(v) for v in self.cam.lookat]
             distance = float(self.cam.distance)
             azimuth = float(self.cam.azimuth)
@@ -203,41 +195,137 @@ class OverviewRecorder:
                 entity_poses.append(
                     {"entity": eid, "asset": asset, "p": pose["p"], "q": pose["q"]}
                 )
-        r = mujoco.Renderer(model, HEIGHT, WIDTH)
-        try:
-            r.update_scene(data, camera=cam)
-            rgb = r.render().copy()
-            mesh_rgb = mesh_depth = None
-            if self.hybrid_dump:
-                saved = self._hide_gs_geoms(model)
+            # Always include the robot for overview framing.
+            if "w:robot-1" not in self._asset_by_entity:
                 try:
-                    r.update_scene(data, camera=cam)
-                    mesh_rgb = r.render().copy()
-                    r.enable_depth_rendering()
-                    try:
-                        mesh_depth = r.render().copy().astype("float32")
-                    finally:
-                        r.disable_depth_rendering()
-                finally:
-                    for gid, group in saved:
-                        model.geom_group[gid] = group
+                    pose = sim._entity_pose("w:robot-1")
+                    entity_poses.append(
+                        {"entity": "w:robot-1", "asset": "steward-bot",
+                         "p": pose["p"], "q": pose["q"]}
+                    )
+                except Exception:
+                    pass
+        trail = {
+            "frame": self.n,
+            "t": round(stamp, 3),
+            "label": label,
+            "lookat": lookat,
+            "distance": distance,
+            "azimuth": azimuth,
+            "elevation": elevation,
+            "fovy": fovy,
+            "entity_poses": entity_poses,
+        }
+        with self.lock:
+            self._pose_trail.append(trail)
+            self.index.append({"frame": self.n, "t": trail["t"], "label": label, "trail": True})
+            self.n += 1
+
+    def capture_once(self):
+        """Legacy EGL overview capture — only call after Ego has finished."""
+        self.snapshot_trail()
+        # Render the latest trail row immediately for a mesh overview PNG.
+        row = self._pose_trail[-1]
+        self._render_overview_row(row)
+
+    def _render_overview_row(self, row: dict) -> Path:
+        import copy
+
+        from steward.world.sim import WorldSim
+
+        scene = copy.deepcopy(self._scene_template or {"entities": []})
+        by_id = {e["id"]: e for e in scene.get("entities") or []}
+        for pose in row["entity_poses"]:
+            ent = by_id.get(pose["entity"])
+            if ent is None:
+                continue
+            ent["pose"] = {"value": {"p": pose["p"], "q": pose["q"]}}
+        sim = WorldSim(scene, speed=0.0, seed=0, appearance="textured")
+        mujoco.mj_forward(sim.model, sim.data)
+        cam = MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.lookat[:] = row["lookat"]
+        cam.distance = float(row["distance"])
+        cam.azimuth = float(row["azimuth"])
+        cam.elevation = float(row["elevation"])
+        sim.model.vis.global_.fovy = float(row["fovy"])
+        r = mujoco.Renderer(sim.model, HEIGHT, WIDTH)
+        try:
+            r.update_scene(sim.data, camera=cam)
+            rgb = r.render().copy()
         finally:
             r.close()
+            try:
+                sim.stop()
+            except Exception:
+                pass
         img = Image.fromarray(rgb)
         draw = ImageDraw.Draw(img)
         draw.rectangle((0, 0, WIDTH, 26), fill=(18, 18, 18))
-        draw.text((8, 5), f"{label}  t={stamp:.1f}s"[:110], fill=(255, 255, 255))
-        path = self.frames_dir / f"frame_{self.n:05d}.png"
+        draw.text(
+            (8, 5),
+            f"{row['label']}  t={row['t']:.1f}s"[:110],
+            fill=(255, 255, 255),
+        )
+        path = self.frames_dir / f"frame_{row['frame']:05d}.png"
         img.save(path)
+        return path
 
-        frame_meta = {
-            "frame": self.n,
-            "t": round(stamp, 3),
-            "file": path.name,
-            "label": label,
-        }
-        if self.hybrid_dump and mesh_rgb is not None and mesh_depth is not None:
-            frame_dir = self.hybrid_dir / f"frame_{self.n:05d}"
+    def export_hybrid_dump_offline(self) -> int:
+        """Replay the pose trail into fresh WorldSims and write hybrid_dump RGB-D frames."""
+        import copy
+
+        from steward.world.sim import WorldSim
+
+        if not self.hybrid_dump or not self._pose_trail or self._scene_template is None:
+            return 0
+        trail_path = self.hybrid_dir / "pose_trail.json"
+        trail_path.write_text(
+            json.dumps(self._pose_trail, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        written = 0
+        for row in self._pose_trail:
+            scene = copy.deepcopy(self._scene_template)
+            by_id = {e["id"]: e for e in scene.get("entities") or []}
+            for pose in row["entity_poses"]:
+                ent = by_id.get(pose["entity"])
+                if ent is None:
+                    continue
+                ent["pose"] = {"value": {"p": pose["p"], "q": pose["q"]}}
+            sim = WorldSim(scene, speed=0.0, seed=0)
+            mujoco.mj_forward(sim.model, sim.data)
+            lookat = row["lookat"]
+            distance = float(row["distance"])
+            azimuth = float(row["azimuth"])
+            elevation = float(row["elevation"])
+            fovy = float(row["fovy"])
+            sim.model.vis.global_.fovy = fovy
+            cam = MjvCamera()
+            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            cam.lookat[:] = lookat
+            cam.distance = distance
+            cam.azimuth = azimuth
+            cam.elevation = elevation
+            saved = self._hide_gs_geoms(sim)
+            r = mujoco.Renderer(sim.model, HEIGHT, WIDTH)
+            try:
+                r.update_scene(sim.data, camera=cam)
+                mesh_rgb = r.render().copy()
+                r.enable_depth_rendering()
+                try:
+                    mesh_depth = r.render().copy().astype(np.float32)
+                finally:
+                    r.disable_depth_rendering()
+            finally:
+                r.close()
+                for gid, group in saved:
+                    sim.model.geom_group[gid] = group
+            try:
+                sim.stop()
+            except Exception:
+                pass
+            frame_dir = self.hybrid_dir / f"frame_{row['frame']:05d}"
             frame_dir.mkdir(parents=True, exist_ok=True)
             c2w, eye, forward, up, right = free_camera_c2w(
                 lookat, distance, azimuth, elevation
@@ -255,23 +343,21 @@ class OverviewRecorder:
                 "forward": np.asarray(forward, float).tolist(),
                 "up": np.asarray(up, float).tolist(),
                 "right": np.asarray(right, float).tolist(),
-                "label": label,
-                "t": round(stamp, 3),
+                "label": row["label"],
+                "t": row["t"],
             }
             (frame_dir / "pose.json").write_text(
                 json.dumps(pose_payload, indent=2) + "\n", encoding="utf-8"
             )
             (frame_dir / "entity_poses.json").write_text(
-                json.dumps(entity_poses, indent=2) + "\n", encoding="utf-8"
+                json.dumps(row["entity_poses"], indent=2) + "\n", encoding="utf-8"
             )
             np.save(frame_dir / "mesh_head_camera_rgb.npy", mesh_rgb)
             np.save(frame_dir / "mesh_head_camera_depth.npy", mesh_depth)
             Image.fromarray(mesh_rgb).save(frame_dir / "mesh_layer_rgb.png")
-            frame_meta["hybrid_dump"] = frame_dir.name
-
-        with self.lock:
-            self.index.append(frame_meta)
-            self.n += 1
+            written += 1
+            print(f"[hybrid-dump] offline {frame_dir.name}", flush=True)
+        return written
 
 def _find_all(summary: dict, category: str, min_probability: float = 0.25) -> list[dict]:
     cands = [o for o in summary["objects"]
@@ -453,9 +539,9 @@ def main() -> int:
 
         worker = threading.Thread(target=work, name="oo-mission", daemon=True)
         worker.start()
-        # EGL render is multi-second here; only capture on phase bursts / sparse live ticks
-        # so host.pump keeps the Ego skills alive.
-        next_live = time.monotonic() + LIVE_CAPTURE_EVERY_S
+        # Pose snapshots only while Ego runs (no EGL). Softpipe overview / hybrid RGB-D
+        # are rendered offline after the mission so the world clock stays alive.
+        next_snap = time.monotonic() + 4.0
         while worker.is_alive():
             host.pump(0.05)
             take = False
@@ -464,33 +550,38 @@ def main() -> int:
                     rec.burst -= 1
                     take = True
             now = time.monotonic()
-            if not take and now >= next_live:
+            if not take and now >= next_snap:
                 take = True
-                next_live = now + LIVE_CAPTURE_EVERY_S
+                next_snap = now + 4.0
             if take:
                 try:
-                    rec.capture_once()
+                    rec.snapshot_trail()
                 except Exception as exc:
-                    print(f"[record] skip frame: {exc}", flush=True)
+                    print(f"[trail] skip: {exc}", flush=True)
         worker.join(timeout=1)
         with rec.lock:
-            rec.burst = 6
             rec.label = "完成 · 终态"
-        while True:
-            with rec.lock:
-                left = rec.burst
-                if left <= 0:
-                    break
-                rec.burst -= 1
+        for _ in range(4):
             host.pump(0.05)
             try:
-                rec.capture_once()
+                rec.snapshot_trail()
             except Exception:
                 pass
-            time.sleep(0.15)
+            time.sleep(0.05)
         stop_rec.set()
-        if rec.n == 0:
-            rec.capture_once()
+        if not rec._pose_trail:
+            rec.snapshot_trail()
+
+        print(f"[record] offline overview from {len(rec._pose_trail)} pose snapshots ...", flush=True)
+        for row in rec._pose_trail:
+            try:
+                rec._render_overview_row(row)
+            except Exception as exc:
+                print(f"[record] overview skip frame_{row['frame']:05d}: {exc}", flush=True)
+        if args.hybrid_dump:
+            print("[hybrid-dump] offline mesh RGB-D from pose trail ...", flush=True)
+            n_hy = rec.export_hybrid_dump_offline()
+            print(f"[hybrid-dump] wrote {n_hy} frames under {rec.hybrid_dir}", flush=True)
 
         meta = {
             "scenario": args.scenario,

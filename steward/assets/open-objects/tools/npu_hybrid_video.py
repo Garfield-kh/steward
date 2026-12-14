@@ -72,6 +72,11 @@ def main() -> int:
     ap.add_argument("--skip-mismatched", action="store_true")
     ap.add_argument("--alpha-thr", type=float, default=0.08)
     ap.add_argument("--depth-eps", type=float, default=0.35)
+    ap.add_argument(
+        "--alpha-over",
+        action="store_true",
+        help="skip depth z-test (useful when free-camera GS depth is misaligned)",
+    )
     args = ap.parse_args()
 
     frames = sorted(args.dump.glob("frame_*"))
@@ -144,18 +149,29 @@ def main() -> int:
             gs_depth = _depth_from_means(
                 points["xyz"], c2w, fx, fy, cx, cy, width, height, alpha_m
             )
-            calib = _calibrate_depth(mesh_depth, gs_depth, alpha_m, args.alpha_thr)
-            gs_depth_aligned = (calib["scale"] * gs_depth + calib["bias"]).astype(np.float32)
-            gs_depth_aligned[gs_depth <= 0] = 0
-            hybrid, mask = _composite(
-                mesh_rgb,
-                mesh_depth,
-                gs_rgb,
-                alpha_m,
-                gs_depth_aligned,
-                alpha_thr=args.alpha_thr,
-                depth_eps=args.depth_eps,
-            )
+            if args.alpha_over:
+                a = np.clip(alpha_m, 0, 1)
+                w = np.where(a > args.alpha_thr, np.clip(a * 1.2, 0, 1), 0.0)[..., None]
+                hybrid = (
+                    (mesh_rgb.astype(np.float32) / 255) * (1 - w) + gs_rgb * w
+                )
+                hybrid = (np.clip(hybrid, 0, 1) * 255).astype(np.uint8)
+                mask = (a > args.alpha_thr).astype(np.float32)
+            else:
+                calib = _calibrate_depth(mesh_depth, gs_depth, alpha_m, args.alpha_thr)
+                gs_depth_aligned = (calib["scale"] * gs_depth + calib["bias"]).astype(
+                    np.float32
+                )
+                gs_depth_aligned[gs_depth <= 0] = 0
+                hybrid, mask = _composite(
+                    mesh_rgb,
+                    mesh_depth,
+                    gs_rgb,
+                    alpha_m,
+                    gs_depth_aligned,
+                    alpha_thr=args.alpha_thr,
+                    depth_eps=args.depth_eps,
+                )
             cover = float(mask.mean())
 
         img = Image.fromarray(hybrid)

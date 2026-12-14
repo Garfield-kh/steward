@@ -120,7 +120,8 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
     else:
         srv = JsonServer(handlers, port=port, name="ego-api",
                          bind_wait_s=bind_wait_s)
-    setattr(runtime, "_ego_api_url", srv.url)
+    if hasattr(srv, "url"):
+        setattr(runtime, "_ego_api_url", srv.url)
     return srv
 
 

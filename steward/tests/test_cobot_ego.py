@@ -350,8 +350,14 @@ def test_the_twin_takes_things_out_of_both_drawers_deep_ones_with_its_tool_tilte
                 # The sideboard is across the room from the first drawer. Refresh its handle pose.
                 _approach_to_observe(api, drawer, distance=1.3, timeout_s=600)
             _receipt(api, "open", {"target": drawer["id"]})
-            inside = [o for o in call("GET", f"{api}/ego/summary")["objects"]
-                      if o.get("on") == drawer["id"] and o["category"] == wanted]
+            def contents():
+                return [o for o in call("GET", f"{api}/ego/summary")["objects"]
+                        if o.get("on") == drawer["id"] and o["category"] == wanted]
+
+            inside = contents()
+            if inside and inside[0]["uncertaintyM"] > 0.05:
+                _approach_to_observe(api, inside[0], distance=1.1, timeout_s=600)
+                inside = contents()
             assert inside, wanted
             picked, _ = _receipt(api, "pick", {"target": inside[0]["id"]})
             expected = "w:pill-bottle" if cabinet_side else "w:pistol"

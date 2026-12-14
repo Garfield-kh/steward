@@ -20,7 +20,9 @@ Tracked code under this directory:
 | [tools/dump_mesh_layer.py](tools/dump_mesh_layer.py) | Mesh RGB-D with GS props hidden |
 | [tools/npu_hybrid_render.py](tools/npu_hybrid_render.py) | NPU 3DGS props + depth-calibrated hybrid |
 | [tools/npu_scene_render.py](tools/npu_scene_render.py) | GS-only NPU scene views (debug) |
-| [tools/run_hybrid.sh](tools/run_hybrid.sh) | One-shot pose → mesh dump → hybrid |
+| [tools/run_hybrid.sh](tools/run_hybrid.sh) | One-shot pose → mesh dump → hybrid still |
+| [tools/npu_hybrid_video.py](tools/npu_hybrid_video.py) | Batch-composite `hybrid_dump/` frames → MP4 |
+| [tools/run_hybrid_task_video.sh](tools/run_hybrid_task_video.sh) | Ego mission + hybrid operation MP4 |
 | [scenarios/](scenarios/) | Example scene/scenario JSON for tasks |
 | [workflow.sh](workflow.sh) | One-shot: build-kitchen → import → furniture → compose |
 
@@ -54,6 +56,21 @@ sh assets/open-objects/tools/run_hybrid.sh var/steward-oo oo-gs-kitchen
 ```
 
 Set `VELD_ROOT`, `VELD_PY`, and optionally `DOCKER=<container>` when MuJoCo EGL must run inside a container. `--skip-mismatched` drops catalogue entries whose mesh↔GS fit was marked unaligned.
+
+**Hybrid operation video** (same sparse overview cadence as `*_operation.mp4`, with 3DGS props):
+
+```sh
+# Ego pick/place while dumping mesh+pose per frame, then NPU composite
+sh assets/open-objects/tools/run_hybrid_task_video.sh var/steward-oo oo-libero-ego
+# → var/steward-oo/runs/oo-libero-ego-latest/oo-libero-ego_operation.mp4       (mesh)
+# → var/steward-oo/runs/oo-libero-ego-latest/oo-libero-ego_hybrid_operation.mp4 (hybrid)
+
+# Or only the NPU pass on an existing dump:
+HYBRID_DUMP=var/steward-oo/runs/oo-libero-ego-latest/hybrid_dump \
+  sh assets/open-objects/tools/run_hybrid_task_video.sh var/steward-oo oo-libero-ego
+```
+
+`run_ego_task_video.py --hybrid-dump` writes `hybrid_dump/frame_*/{pose,entity_poses,mesh_*.npy}` next to the mesh frames; `npu_hybrid_video.py` composites them offline so Ascend/veld stays out of the Ego process.
 
 ## LIBERO and RoboCasa (curated ten)
 

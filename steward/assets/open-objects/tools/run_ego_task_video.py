@@ -5,10 +5,14 @@ Uses Phase-0 pick/place/navigate (same path as ``steward shuttle`` / ``cup_to_ta
 the robot drives, grasps and places. Sparse free-camera captures run on the pump
 thread so EGL rendering does not starve Ego skills.
 
+Pass ``--hybrid-dump`` to also write per-frame mesh RGB-D + camera pose + live entity
+poses under ``hybrid_dump/`` for offline NPU 3DGS compositing
+(``npu_hybrid_video.py`` / ``run_hybrid_task_video.sh``).
+
 Example (from ``steward/``)::
 
     PYTHONPATH=src python assets/open-objects/tools/run_ego_task_video.py \\
-        --root var/steward-oo --scenario oo-libero-ego --speed 8
+        --root var/steward-oo --scenario oo-libero-ego --speed 8 --hybrid-dump
 """
 from __future__ import annotations
 
@@ -22,14 +26,22 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+_TOOLS = Path(__file__).resolve().parent
 _STEWARD_SRC = Path(__file__).resolve().parents[3] / "src"
-if _STEWARD_SRC.is_dir() and str(_STEWARD_SRC) not in sys.path:
-    sys.path.insert(0, str(_STEWARD_SRC))
+for _p in (_TOOLS, _STEWARD_SRC):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import mujoco
+import numpy as np
 from mujoco import MjvCamera
 from PIL import Image, ImageDraw
 
+from gs_compose import (  # noqa: E402
+    free_camera_c2w,
+    free_camera_intrinsics,
+    resolve_object_dir,
+)
 from steward.authoring.service import AuthoringService
 from steward.cli import _host, _start_ego
 from steward.mission import (
@@ -42,6 +54,8 @@ from steward.mission import (
     simtime_sleep,
 )
 from steward.net import HttpError
+from steward.scene.extent import entity_body_ids
+from steward.world.sim import HIDDEN_GROUP
 
 DEFAULT_ROOT = Path("var/steward-oo")
 # Encode fps for the final mp4; live capture is sparse so pump stays responsive.
@@ -52,12 +66,16 @@ LIVE_CAPTURE_EVERY_S = 12.0
 
 
 class OverviewRecorder:
-    def __init__(self, host, out: Path, stop: threading.Event):
+    def __init__(self, host, out: Path, stop: threading.Event, *, hybrid_dump: bool = False):
         self.host = host
         self.out = out
         self.stop = stop
+        self.hybrid_dump = hybrid_dump
         self.frames_dir = out / "frames"
         self.frames_dir.mkdir(parents=True, exist_ok=True)
+        self.hybrid_dir = out / "hybrid_dump"
+        if hybrid_dump:
+            self.hybrid_dir.mkdir(parents=True, exist_ok=True)
         self.index: list[dict] = []
         self.events: list[dict] = []
         self.n = 0
@@ -71,6 +89,27 @@ class OverviewRecorder:
         self.cam.distance = 5.5
         self.cam.azimuth = 140
         self.cam.elevation = -28
+        self._gs_entity_ids: list[str] = []
+        self._asset_by_entity: dict[str, str] = {}
+        if hybrid_dump:
+            entities = []
+            scenario = getattr(host, "scenario", None) or {}
+            if isinstance(scenario, dict):
+                entities = (scenario.get("sceneState") or {}).get("entities") or []
+            for e in entities:
+                eid = e.get("id")
+                asset = e.get("asset")
+                aid = asset.get("id") if isinstance(asset, dict) else asset
+                if not eid or not aid:
+                    continue
+                self._asset_by_entity[str(eid)] = str(aid)
+                if resolve_object_dir(str(aid)) is not None:
+                    self._gs_entity_ids.append(str(eid))
+            print(
+                f"[hybrid-dump] gs props={len(self._gs_entity_ids)} "
+                f"{self._gs_entity_ids}",
+                flush=True,
+            )
 
     def apply_scenario_view(self, view: dict | None):
         if not view:
@@ -96,6 +135,7 @@ class OverviewRecorder:
         with self.lock:
             self.label = text
             self.burst = max(self.burst, 2)
+
     def _track_robot(self):
         """Gently bias the overview toward the robot without clipping room walls."""
         if getattr(self, "fixed_view", False):
@@ -110,6 +150,25 @@ class OverviewRecorder:
             self.cam.distance = max(self.cam.distance, 5.5)
         except Exception:
             pass  # keep previous framing if an entity is briefly unavailable
+
+    def _hide_gs_geoms(self, model) -> list[tuple[int, int]]:
+        """Temporarily mark GS-prop geoms hidden; return (gid, old_group) to restore."""
+        if not self._gs_entity_ids:
+            return []
+        sim = self.host.sim
+        body_ids: set[int] = set()
+        for eid in self._gs_entity_ids:
+            try:
+                names = sim.build.names[eid]
+            except KeyError:
+                continue
+            body_ids.update(entity_body_ids(model, names))
+        saved: list[tuple[int, int]] = []
+        for gid in range(model.ngeom):
+            if int(model.geom_bodyid[gid]) in body_ids:
+                saved.append((gid, int(model.geom_group[gid])))
+                model.geom_group[gid] = HIDDEN_GROUP
+        return saved
 
     def capture_once(self):
         sim = self.host.sim
@@ -128,10 +187,40 @@ class OverviewRecorder:
             cam.distance = self.cam.distance
             cam.azimuth = self.cam.azimuth
             cam.elevation = self.cam.elevation
+            lookat = [float(v) for v in self.cam.lookat]
+            distance = float(self.cam.distance)
+            azimuth = float(self.cam.azimuth)
+            elevation = float(self.cam.elevation)
+            fovy = float(getattr(sim, "free_camera_fovy", None) or sim.model.vis.global_.fovy)
+            if callable(fovy):
+                fovy = float(fovy())
+            entity_poses = []
+            for eid, asset in self._asset_by_entity.items():
+                try:
+                    pose = sim._entity_pose(eid)
+                except Exception:
+                    continue
+                entity_poses.append(
+                    {"entity": eid, "asset": asset, "p": pose["p"], "q": pose["q"]}
+                )
         r = mujoco.Renderer(model, HEIGHT, WIDTH)
         try:
             r.update_scene(data, camera=cam)
             rgb = r.render().copy()
+            mesh_rgb = mesh_depth = None
+            if self.hybrid_dump:
+                saved = self._hide_gs_geoms(model)
+                try:
+                    r.update_scene(data, camera=cam)
+                    mesh_rgb = r.render().copy()
+                    r.enable_depth_rendering()
+                    try:
+                        mesh_depth = r.render().copy().astype("float32")
+                    finally:
+                        r.disable_depth_rendering()
+                finally:
+                    for gid, group in saved:
+                        model.geom_group[gid] = group
         finally:
             r.close()
         img = Image.fromarray(rgb)
@@ -140,9 +229,48 @@ class OverviewRecorder:
         draw.text((8, 5), f"{label}  t={stamp:.1f}s"[:110], fill=(255, 255, 255))
         path = self.frames_dir / f"frame_{self.n:05d}.png"
         img.save(path)
+
+        frame_meta = {
+            "frame": self.n,
+            "t": round(stamp, 3),
+            "file": path.name,
+            "label": label,
+        }
+        if self.hybrid_dump and mesh_rgb is not None and mesh_depth is not None:
+            frame_dir = self.hybrid_dir / f"frame_{self.n:05d}"
+            frame_dir.mkdir(parents=True, exist_ok=True)
+            c2w, eye, forward, up, right = free_camera_c2w(
+                lookat, distance, azimuth, elevation
+            )
+            pose_payload = {
+                "free_camera": {
+                    "lookat": lookat,
+                    "distance": distance,
+                    "azimuth": azimuth,
+                    "elevation": elevation,
+                },
+                "render": free_camera_intrinsics(fovy, WIDTH, HEIGHT),
+                "c2w": c2w.tolist(),
+                "eye": eye.astype(float).tolist(),
+                "forward": np.asarray(forward, float).tolist(),
+                "up": np.asarray(up, float).tolist(),
+                "right": np.asarray(right, float).tolist(),
+                "label": label,
+                "t": round(stamp, 3),
+            }
+            (frame_dir / "pose.json").write_text(
+                json.dumps(pose_payload, indent=2) + "\n", encoding="utf-8"
+            )
+            (frame_dir / "entity_poses.json").write_text(
+                json.dumps(entity_poses, indent=2) + "\n", encoding="utf-8"
+            )
+            np.save(frame_dir / "mesh_head_camera_rgb.npy", mesh_rgb)
+            np.save(frame_dir / "mesh_head_camera_depth.npy", mesh_depth)
+            Image.fromarray(mesh_rgb).save(frame_dir / "mesh_layer_rgb.png")
+            frame_meta["hybrid_dump"] = frame_dir.name
+
         with self.lock:
-            self.index.append({"frame": self.n, "t": round(stamp, 3),
-                               "file": path.name, "label": label})
+            self.index.append(frame_meta)
             self.n += 1
 
 def _find_all(summary: dict, category: str, min_probability: float = 0.25) -> list[dict]:
@@ -251,6 +379,11 @@ def main() -> int:
     ap.add_argument("--api-port", type=int, default=0)
     ap.add_argument("--speed", default="max")
     ap.add_argument("--timeout-s", type=float, default=420.0)
+    ap.add_argument(
+        "--hybrid-dump",
+        action="store_true",
+        help="also write hybrid_dump/ (mesh RGB-D + pose + entity poses) for NPU 3DGS video",
+    )
     args = ap.parse_args()
 
     out = args.root / "runs" / f"{args.scenario}-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -299,7 +432,7 @@ def main() -> int:
                           "scenario": args.scenario},
                          ensure_ascii=False), flush=True)
 
-        rec = OverviewRecorder(host, out, stop_rec)
+        rec = OverviewRecorder(host, out, stop_rec, hybrid_dump=args.hybrid_dump)
         rec.apply_scenario_view(scenario_rec.get("view"))
         # LIBERO-furniture scenes: keep a high fixed overview so near walls never occlude.
         if args.scenario.startswith("oo-libero"):
@@ -369,6 +502,8 @@ def main() -> int:
             "duration_s": round(rec.n / FPS, 3),
             "events": rec.events,
             "index": rec.index,
+            "hybrid_dump": bool(args.hybrid_dump),
+            "hybrid_dump_dir": str(rec.hybrid_dir) if args.hybrid_dump else None,
             "task": scenario_rec.get("task"),
             "outcome": {k: (v if k != "result" else {"log_steps": len(v.get("log", []))})
                         for k, v in outcome.items()},

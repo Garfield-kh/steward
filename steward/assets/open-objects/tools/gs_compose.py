@@ -397,3 +397,84 @@ def look_at_c2w(eye: np.ndarray, target: np.ndarray, up: np.ndarray) -> np.ndarr
 
 def sh_degree_from_bands(bands: int) -> int:
     return {0: 0, 3: 1, 8: 2, 15: 3}.get(int(bands), 0)
+
+
+def free_camera_c2w(
+    lookat: list[float] | np.ndarray,
+    distance: float,
+    azimuth_deg: float,
+    elevation_deg: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Match MuJoCo free-camera framing used by ``steward.glrender.free_camera``.
+
+    @returns ``(c2w, eye, forward, up, right)`` with look direction in ``c2w[:3, 2]``.
+    """
+    az = np.deg2rad(float(azimuth_deg))
+    el = np.deg2rad(float(elevation_deg))
+    forward = np.array(
+        [np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)], np.float64
+    )
+    eye = np.asarray(lookat, np.float64) - forward * float(distance)
+    world_up = np.array([0.0, 0.0, 1.0], np.float64)
+    right = np.cross(forward, world_up)
+    if float(np.linalg.norm(right)) < 1e-8:
+        right = np.cross(forward, np.array([1.0, 0.0, 0.0], np.float64))
+    right /= max(float(np.linalg.norm(right)), 1e-8)
+    up = np.cross(right, forward)
+    up /= max(float(np.linalg.norm(up)), 1e-8)
+    c2w = np.eye(4, dtype=np.float32)
+    c2w[:3, 0], c2w[:3, 1], c2w[:3, 2], c2w[:3, 3] = right, up, forward, eye
+    return c2w, eye, forward, up, right
+
+
+def free_camera_intrinsics(fovy_deg: float, width: int, height: int) -> dict:
+    fy = 0.5 * height / np.tan(np.deg2rad(float(fovy_deg)) / 2.0)
+    return {
+        "width": int(width),
+        "height": int(height),
+        "fx": float(fy),
+        "fy": float(fy),
+        "cx": width * 0.5,
+        "cy": height * 0.5,
+        "fovy_deg": float(fovy_deg),
+    }
+
+
+def placements_from_pose_dump(
+    pose_rows: list[dict],
+    *,
+    catalog: dict | None = None,
+    search_roots: list[Path] | None = None,
+    root: Path | None = None,
+    skip_mismatched: bool = False,
+) -> list[dict]:
+    """Build GS placements from a per-frame entity pose dump (live Ego capture)."""
+    catalog = catalog or load_catalogs()
+    out = []
+    for row in pose_rows:
+        asset_id = row.get("asset")
+        if not asset_id:
+            continue
+        obj_dir = resolve_object_dir(str(asset_id), search_roots)
+        if obj_dir is None:
+            continue
+        meta = catalog_entry(catalog, str(asset_id)) or {
+            "id": obj_dir.name,
+            "gaussians": "gaussians.ply",
+        }
+        if skip_mismatched and meta.get("gs_fit", {}).get("aligned") is False:
+            continue
+        shift = meta.get("importShiftM") or import_shift_m(root, str(asset_id))
+        out.append(
+            {
+                "entity": row["entity"],
+                "asset": asset_id,
+                "p": np.array(row["p"][:3], np.float32),
+                "q": np.array(row["q"][:4], np.float32),
+                "object_dir": obj_dir,
+                "gaussians": meta.get("gaussians") or "gaussians.ply",
+                "import_shift": np.array(shift, np.float32),
+                "meta": meta,
+            }
+        )
+    return out

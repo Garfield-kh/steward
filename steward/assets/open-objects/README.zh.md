@@ -20,7 +20,9 @@
 | [tools/dump_mesh_layer.py](tools/dump_mesh_layer.py) | 隐藏 GS 道具后导出 mesh RGB-D |
 | [tools/npu_hybrid_render.py](tools/npu_hybrid_render.py) | NPU 3DGS 道具 + 深度标定 hybrid |
 | [tools/npu_scene_render.py](tools/npu_scene_render.py) | 仅 GS 的 NPU 场景视图（调试） |
-| [tools/run_hybrid.sh](tools/run_hybrid.sh) | 一键：位姿 → mesh → hybrid |
+| [tools/run_hybrid.sh](tools/run_hybrid.sh) | 一键：位姿 → mesh → hybrid 静帧 |
+| [tools/npu_hybrid_video.py](tools/npu_hybrid_video.py) | 批量合成 `hybrid_dump/` 帧 → MP4 |
+| [tools/run_hybrid_task_video.sh](tools/run_hybrid_task_video.sh) | Ego 任务 + hybrid 操作视频 |
 | [scenarios/](scenarios/) | 示例任务场景 / scenario JSON |
 | [workflow.sh](workflow.sh) | 一键：build-kitchen → 导入 → 家具 → compose |
 
@@ -54,6 +56,21 @@ sh assets/open-objects/tools/run_hybrid.sh var/steward-oo oo-gs-kitchen
 ```
 
 可设置 `VELD_ROOT`、`VELD_PY`；若 MuJoCo EGL 需在容器内跑，设 `DOCKER=<容器名>`。`--skip-mismatched` 会跳过目录中标记为 mesh↔GS 未对齐的条目。
+
+**Hybrid 操作视频**（与 `*_operation.mp4` 相同的稀疏 overview 节奏，道具为 3DGS）：
+
+```sh
+# Ego 抓取放置并逐帧导出 mesh+位姿，再 NPU 合成
+sh assets/open-objects/tools/run_hybrid_task_video.sh var/steward-oo oo-libero-ego
+# → var/steward-oo/runs/oo-libero-ego-latest/oo-libero-ego_operation.mp4       （mesh）
+# → var/steward-oo/runs/oo-libero-ego-latest/oo-libero-ego_hybrid_operation.mp4 （hybrid）
+
+# 仅对已有 dump 跑 NPU：
+HYBRID_DUMP=var/steward-oo/runs/oo-libero-ego-latest/hybrid_dump \
+  sh assets/open-objects/tools/run_hybrid_task_video.sh var/steward-oo oo-libero-ego
+```
+
+`run_ego_task_video.py --hybrid-dump` 在 mesh 帧旁写出 `hybrid_dump/frame_*/{pose,entity_poses,mesh_*.npy}`；`npu_hybrid_video.py` 离线合成，Ascend/veld 不进入 Ego 进程。
 
 ## LIBERO 与 RoboCasa（精选十个）
 

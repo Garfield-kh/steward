@@ -42,6 +42,10 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
+The `shuttle` mission checks which surfaces are occupied before each move. When the estimated drawer overlaps an object on the cabinet or sideboard, the mission counts the object on the furniture if its center lies above the top and within the top’s footprint.
+
+The `chores` mission uses a short push when the drawer protrudes by more than 2 cm but less than 5 cm. After a push it checks the 2 cm limit on slide travel, subtracting the 3.5 cm handle overhang included in Phase 0 detections. When the tracked item changes both category and color, the mission looks again at its planned position and checks its size, category and color before picking it up.
+
 Focus either preview with a click or Tab: WASD moves the shared view horizontally, Shift accelerates, dragging turns in place, and scrolling zooms. Release the keys, leave the preview or press Escape to stop. Presets recenter the view. These controls do not move the robot or its sensor cameras.
 
 The robot-1 console's current-thinking panel labels each block with its model step, separates the text from subsequent tool calls, and highlights the latest step. The highlight identifies the latest recorded step, not whether the model is still generating. Blocks up to 2,000 characters appear unchanged; longer blocks show the last 2,000 characters with a truncation label and expand/collapse controls. Full text loads on demand from `GET /console/thinking?robot=<id>&entry=<id>`; expansion survives polling for the same entry and clears when that entry leaves the visible window. A failed load retains the preview and offers retry; episode resets exclude old sessions from full-text reads too.
@@ -53,6 +57,8 @@ The robot has two head RGB-D cameras: `head_camera` looks ahead; the short-focal
 In `phase1-sam`, the console's SAM segmentation panel shows each camera's latest completed keyframe with coloured instance masks, category scores and source simulation time. It uses the merged and cropped SAM results before depth filling and peeling; instance numbers belong to that frame, not persistent tracks. Preview reads do not invoke SAM. Failures retain the last completed image with an error; phase changes and episode resets clear it. `GET /ego/segmentation?camera=head_camera` serves the preview, relayed by `/console/segmentation?robot=w:robot-1&camera=head_camera`; `after=<frame-id>` omits unchanged image pixels.
 
 `ego_predict` accepts `arm: "L"` or `arm: "R"` for `cobot-magic`. Prediction uses that arm’s geometry, and executing the receipt selects the same physical arm and gripper. Omitting `arm` retains the working arm, initially L. Predictions do not switch a running skill. Each gripper retains its own object load; release a drawer handle before switching arms. Single-arm bodies reject an explicit arm selection.
+
+In Phase 0, Cobot Magic and AgileX USD use the measured dimensions of a container and its contents to distinguish a lid from small pieces and reserve space for pouring. The planner keeps position uncertainty in collision checks. It leaves room to tilt the wrist when grasping the rim and tries a more distant approach if the first drawer approach is infeasible.
 
 The Cobot head camera origins sit 0.33 m ahead of the base centre, beyond the lift carriage’s forward collision extent. Their base-fixed calibration keeps tabletop detections available while the carriage crosses camera height. Rebuild saved Cobot scenes to use the updated mount; previously captured camera evidence keeps its recorded calibration.
 
@@ -241,7 +247,7 @@ Core scenario tests check loading, simulation, task dispatch and framework behav
 
 The live SAM check sends a synthetic image to the [configured SAM service](config/perception-services.toml) and requires the Steward client to decode a nonempty mask at the original image size. The client requests prompt labels and confidence scores alongside the masks. An outage or incompatible response blocks merging. The core suite also checks that the Python NovelAnything client probes `/api/health` and requires a ready response.
 
-`Steward extensions` reports independent results for Python tests outside the required manifests, RSI, and the Steward Harness and Skill tests. Leave this check optional in branch protection. Live SAM localization experiments and live Skill tests remain opt-in. [Steward CI workflow](../.github/workflows/ci-steward.yml)
+`Steward extensions` runs the Cobot Magic tasks, AgileX USD tasks, chores and puzzles, and remaining Python extensions in four parallel jobs. The last group also runs RSI and the Steward Harness and Skill tests. Leave these jobs optional in branch protection. Live SAM localization experiments and live Skill tests remain opt-in. [Steward CI workflow](../.github/workflows/ci-steward.yml)
 
 ## Windows
 

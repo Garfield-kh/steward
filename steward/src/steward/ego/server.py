@@ -85,7 +85,11 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         routes[("GET", "/ego/gripper-pose")] = lambda q, b: runtime.gripper_pose()
         routes[("GET", "/sensors/cameras")] = lambda q, b: runtime.capture_cameras()
         routes[("POST", "/ego/pixel-to-3d")] = lambda q, b: runtime.pixel_to_3d(b)
+        routes[("POST", "/ego/depth-patch")] = lambda q, b: runtime.depth_patch(b)
+        routes[("POST", "/ego/color-blobs")] = lambda q, b: runtime.color_blobs(b)
         routes[("POST", "/ego/move-tcp-delta")] = lambda q, b: runtime.move_tcp_delta(b)
+        routes[("POST", "/ego/gripper")] = lambda q, b: runtime.actuate_gripper(b)
+        routes[("POST", "/ego/base-delta")] = lambda q, b: runtime.base_delta(b)
     handlers = {k: guarded(k, recorded(k, v)) for k, v in routes.items()}
     match_route = ("POST", "/ego/match-face")
 
@@ -100,8 +104,9 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
     if robot_identity is not None:
         model = runtime.estimator.robot_model
         sensors = {sensor["id"] for link in model["body"]["links"] for sensor in link.get("sensors", [])}
+        advertised_skills = getattr(runtime, "advertised_skills", PUBLIC_SKILLS)
         identity = EgoIdentity.create(robot_identity["robotId"], robot_identity["embodiment"],
-                                      skills=tuple(s for s in PUBLIC_SKILLS
+                                      skills=tuple(s for s in advertised_skills
                                                    if not (runtime.fixed_base and s in ("navigate", "look_around"))),
                                       arms=runtime.selectable_arms, fixed_base=runtime.fixed_base,
                                       fixed_heading=getattr(runtime, "fixed_heading", False),
@@ -132,11 +137,14 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
             'skills': PUBLIC_SKILLS,
             'routes': sorted(f'{method} {path}' for method, path in handlers),
         }), file=sys.stderr)
-        return JsonServer(handlers, port=port, name="ego-api",
-                          bind_wait_s=bind_wait_s, json_view=public_json)
+        srv = JsonServer(handlers, port=port, name="ego-api",
+                         bind_wait_s=bind_wait_s, json_view=public_json)
     else:
-        return JsonServer(handlers, port=port, name="ego-api",
-                          bind_wait_s=bind_wait_s)
+        srv = JsonServer(handlers, port=port, name="ego-api",
+                         bind_wait_s=bind_wait_s)
+    if hasattr(srv, "url"):
+        setattr(runtime, "_ego_api_url", srv.url)
+    return srv
 
 
 def replay(runtime: EgoRuntime, inputs: list[dict]) -> None:

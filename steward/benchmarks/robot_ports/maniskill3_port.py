@@ -61,9 +61,19 @@ G1_ROBOT_ALIASES = {
 }
 G1_ARM_JOINTS = ("shoulder_pitch_joint", "shoulder_roll_joint", "shoulder_yaw_joint", "elbow_pitch_joint", "elbow_roll_joint")
 G1_FINGER_EMPTY_TI_M = 0.0289  # measured thumb-to-index link distance when Unitree G1 fingers close empty
+G1_PALM_POCKET_X = 0.005  # X offset in base frame from *_tcp_link to 3-finger cage center
+G1_PALM_POCKET_Y = 0.018  # inward Y offset from *_tcp_link to 3-finger pinch pocket (+Y right, -Y left)
+G1_PALM_POCKET_Z = 0.010  # vertical offset in base frame so fingers clear table and wrap object equator
+G1_AT_TARGET_RAD = 0.020
+G1_STALL_WINDOW = 5
+G1_APPROACH_LEAD_HI = 1.5
+G1_APPROACH_LEAD_LO = 0.5
+G1_APPROACH_LEAD_MAX_DQ = 0.45
 BODY = os.environ.get("STEWARD_BODY", "maniskill3-panda")
 CAMERAS = tuple(c for c in os.environ.get("MS3_CAMERAS", "base_camera").split(",") if c)
-IMG = int(os.environ.get("MS3_IMG", "128"))
+IMG_ENV = os.environ.get("MS3_IMG", "").strip()
+IMG = int(IMG_ENV) if IMG_ENV else 128
+FETCH_DEFAULT_IMG = int(os.environ.get("MS3_FETCH_IMG", "256"))
 PLANAR = ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch")
 FETCH_TOOL_OFFSET = 0.0326
 FETCH_LATERAL = 0.0
@@ -124,15 +134,37 @@ def _load_plugin(spec: str, env, cameras: dict):
     return fn(env, cameras) if len(params) >= 2 else fn(env)
 
 
-def _ms3_hidden_ids(u) -> set[int]:
-    hidden = set()
+def _ms3_hidden_diagnostics(u) -> tuple[set[int], list[dict]]:
+    """Return hidden entity per_scene_ids and visibility diagnostics (names/ids/visibility only, no world coords)."""
+    hidden: set[int] = set()
+    diag: list[dict] = []
     for ob in getattr(u, "_hidden_objects", []) or []:
+        ob_name = str(getattr(ob, "name", "") or "")
         for o in getattr(ob, "_objs", []):
             try:
-                hidden.add(int(o.entity.per_scene_id) if hasattr(o, "entity") else int(o.per_scene_id))
+                ent = o.entity if hasattr(o, "entity") else o
+                sid = int(ent.per_scene_id)
+                hidden.add(sid)
+                vis = None
+                try:
+                    import sapien
+                    rb = ent.find_component_by_type(sapien.render.RenderBodyComponent)
+                    if rb is not None:
+                        vis = float(getattr(rb, "visibility", 1.0))
+                except Exception:
+                    pass
+                diag.append({
+                    "name": str(getattr(ent, "name", "") or ob_name),
+                    "per_scene_id": sid,
+                    "visibility": vis,
+                })
             except Exception:
                 pass
-    return hidden
+    return hidden, diag
+
+
+def _ms3_hidden_ids(u) -> set[int]:
+    return _ms3_hidden_diagnostics(u)[0]
 
 
 def _np(x) -> np.ndarray:
@@ -281,7 +313,16 @@ class EvalSink:
 
 
 class ManiSkill3Port(lb.LiberoPort):
-    def __init__(self, env_id: str, seed: int, out: str, frame_dt: float, robot: str | None = None):  # noqa: D107
+    def __init__(
+        self,
+        env_id: str,
+        seed: int,
+        out: str,
+        frame_dt: float,
+        robot: str | None = None,
+        max_episode_steps: int | None = None,
+        show_hidden_visuals: bool | None = None,
+    ):  # noqa: D107
         import gymnasium as gym
         import sapien
         import mani_skill.envs  # noqa: F401  (registers the envs)
@@ -326,11 +367,27 @@ class ManiSkill3Port(lb.LiberoPort):
             kw["robot_uids"] = req_robot
         elif req_robot in G1_ROBOT_ALIASES and accepts_robot_uids:
             kw["robot_uids"] = G1_ROBOT_ALIASES[req_robot]
-        if IMG > 0:
-            kw["sensor_configs"] = {"width": IMG, "height": IMG}
+        img_sz = IMG if IMG_ENV else (FETCH_DEFAULT_IMG if req_robot == "fetch" else IMG)
+        if img_sz > 0:
+            kw["sensor_configs"] = {"width": img_sz, "height": img_sz}
+        req_max_steps = max_episode_steps
+        if req_max_steps is None:
+            env_ms = os.environ.get("MS3_MAX_EPISODE_STEPS", "").strip()
+            if env_ms:
+                req_max_steps = int(env_ms)
+        if req_max_steps is not None:
+            if int(req_max_steps) <= 0:
+                raise SystemExit(f"max_episode_steps must be positive, got {req_max_steps!r}")
+            kw["max_episode_steps"] = int(req_max_steps)
+        if show_hidden_visuals is None:
+            raw_shv = os.environ.get("MS3_SHOW_HIDDEN_VISUALS", "").strip().lower()
+            show_hidden_visuals = True if not raw_shv else (raw_shv in ("1", "true", "yes"))
+        self.show_hidden_visuals = bool(show_hidden_visuals)
         self.env = gym.make(env_id, **kw)
         self.obs, _ = self.env.reset(seed=seed)
         self.u = self.env.unwrapped
+        if self.show_hidden_visuals:
+            self._ensure_hidden_visuals_shown()
         self.robot_uid = str(getattr(self.u.agent, "uid", "panda")).lower()
         self.is_fetch = self.robot_uid == "fetch"
         self.is_g1 = self.robot_uid.startswith("unitree_g1")
@@ -356,12 +413,17 @@ class ManiSkill3Port(lb.LiberoPort):
         else:
             req_cams = DEFAULT_CAMERAS[self.robot_uid]
 
-        spec_steps = self.env.spec.max_episode_steps if self.env.spec is not None else None
+        default_spec_steps = gym.spec(env_id).max_episode_steps
+        if default_spec_steps is None and env_id in REGISTERED_ENVS:
+            default_spec_steps = REGISTERED_ENVS[env_id].max_episode_steps
+        wrapper_steps = getattr(self.env, "_max_episode_steps", None)
+        spec_steps = wrapper_steps
+        if spec_steps is None and self.env.spec is not None:
+            spec_steps = self.env.spec.max_episode_steps
         if spec_steps is None:
-            spec_steps = gym.spec(env_id).max_episode_steps
-        if spec_steps is None and env_id in REGISTERED_ENVS:
-            spec_steps = REGISTERED_ENVS[env_id].max_episode_steps
+            spec_steps = default_spec_steps
         self.max_steps = int(spec_steps)
+        self.default_max_steps = int(default_spec_steps) if default_spec_steps is not None else self.max_steps
         self.episode = f"maniskill3-{env_id}-s{seed}"
         missing = [c for c in req_cams if c not in sensor_data]
         if missing:
@@ -414,6 +476,8 @@ class ManiSkill3Port(lb.LiberoPort):
             self.g1_closed = {s: None for s in self.arm_sides}
             self.g1_grip_steps = {s: GRIP_SETTLE_STEPS for s in self.arm_sides}
             self.g1_grip_prev = {s: self._g1_finger_sum(s) for s in self.arm_sides}
+            self._g1_releasing = {s: False for s in self.arm_sides}
+            self._g1_carry_pocket_x: dict[str, float] = {}
             self.g1_finger_set = {n for n in self.all_joint_names if any(
                 n.startswith(f"{s}_{suf}") for s in ("left", "right")
                 for suf in ("zero", "one", "two", "three", "four", "five", "six")
@@ -483,6 +547,7 @@ class ManiSkill3Port(lb.LiberoPort):
         self.t = 0.0
         self._toff = 0.0
         self.success_now, self.success_step = False, None
+        self.terminated, self.truncated = False, False
         self.last_info = {}
         self.n_frames, self.next_frame = 0, 0.0
         self.renderer = None
@@ -491,6 +556,7 @@ class ManiSkill3Port(lb.LiberoPort):
             "native_sapien3" if self.renderer_mode == "native"
             else (self.renderer_spec if self.renderer_mode == "plugin" else self.renderer_mode)
         )
+        self._hidden_ids, self.hidden_objects_diag = _ms3_hidden_diagnostics(self.u)
         self._ext_renderer = None
         self._s3_renderer = None
         if self.renderer_mode in ("npu_tex", "tex_lit"):
@@ -506,7 +572,7 @@ class ManiSkill3Port(lb.LiberoPort):
                 self.u.scene.sub_scenes[0],
                 {"name": first_cam, "W": fw, "H": fh, "K_mat": K0, "Twc": self._cam_pose(first_cam), "near": near},
                 mode=self.renderer_mode,
-                hidden_ids=_ms3_hidden_ids(self.u),
+                hidden_ids=(set() if self.show_hidden_visuals else self._hidden_ids),
                 task="live",
                 name=f"live_s{seed}",
             )
@@ -521,6 +587,30 @@ class ManiSkill3Port(lb.LiberoPort):
             os.makedirs(os.path.join(out, "frames"), exist_ok=True)
             self._frame()
         self._dump()
+
+    def _ensure_hidden_visuals_shown(self) -> None:
+        """Unhide visual-only goal markers (e.g., PickCube goal_site) when show_hidden_visuals is enabled."""
+        if not getattr(self, "show_hidden_visuals", False):
+            return
+        try:
+            import sapien
+        except Exception:
+            sapien = None
+        for ob in getattr(self.u, "_hidden_objects", []) or []:
+            try:
+                if hasattr(ob, "show_visual"):
+                    ob.show_visual()
+            except Exception:
+                pass
+            if sapien is not None:
+                for o in getattr(ob, "_objs", []) or []:
+                    try:
+                        ent = o.entity if hasattr(o, "entity") else o
+                        rb = ent.find_component_by_type(sapien.render.RenderBodyComponent)
+                        if rb is not None and float(getattr(rb, "visibility", 1.0)) <= 0.0:
+                            rb.visibility = 1.0
+                    except Exception:
+                        pass
 
     def _close_renderer(self) -> None:
         for obj in (self._s3_renderer, self._ext_renderer):
@@ -623,17 +713,22 @@ class ManiSkill3Port(lb.LiberoPort):
         return sum(abs(self._q(n)) for n in self.g1_finger_names[side])
 
     def _g1_opening_m(self, side: str) -> float:
-        t_name, i_name = f"{side}_two_link", f"{side}_four_link"
+        t_name, i_name, m_name = f"{side}_two_link", f"{side}_four_link", f"{side}_six_link"
         if t_name not in self.links_map or i_name not in self.links_map:
             return 0.0
         pt, _ = self._mat(self.links_map[t_name].pose)
         pi, _ = self._mat(self.links_map[i_name].pose)
-        return max(0.0, float(np.linalg.norm(pt - pi)) - G1_FINGER_EMPTY_TI_M)
+        gap = float(np.linalg.norm(pt - pi)) - G1_FINGER_EMPTY_TI_M
+        if m_name in self.links_map:
+            pm, _ = self._mat(self.links_map[m_name].pose)
+            gap = max(gap, float(np.linalg.norm(pt - pm)) - 0.0325)
+        return max(0.0, gap)
 
     def _g1_finger_settled(self, side: str) -> bool:
         steps = self.g1_grip_steps[side]
+        min_steps = 8 if self.g1_closed[side] else 4
         return steps >= GRIP_SETTLE_STEPS or (
-            steps >= 5 and abs(self._g1_finger_sum(side) - self.g1_grip_prev[side]) < 0.02
+            steps >= min_steps and abs(self._g1_finger_sum(side) - self.g1_grip_prev[side]) < 0.02
         )
 
     def _g1_gripper_entry(self, side: str) -> dict:
@@ -649,14 +744,29 @@ class ManiSkill3Port(lb.LiberoPort):
         elif not settled:
             holding = None
         else:
-            # SAPIEN PD controllers settle empty fingers around thumb-index distance ~0.0385m (openingM ~0.0096m)
-            holding = bool(opening_m > 0.016)
+            # SAPIEN PD controllers settle empty fingers around openingM < 0.013m; grasped objects keep >= 0.040m
+            holding = bool(opening_m > 0.022)
         return {"state": state, "holding": holding, "openingM": round(opening_m, 6), "fingerQpos": fq}
+
+    def _g1_pocket_vec(self, side: str, p_root_y: float) -> np.ndarray:
+        """3-finger palm pocket offset in base frame, compensating radial shoulder-yaw reach across midline."""
+        pocket_y = G1_PALM_POCKET_Y if side == "right" else -G1_PALM_POCKET_Y
+        if self.g1_closed.get(side) and side in self._g1_carry_pocket_x:
+            pocket_x = self._g1_carry_pocket_x[side]
+        else:
+            # When reaching inward across the torso midline, shoulder+torso yaw rotates the palm inward,
+            # shifting the 3-finger cage deeper along -X by up to ~15 mm relative to straight-ahead reach.
+            y_inward = (float(p_root_y) + 0.18) if side == "right" else (0.18 - float(p_root_y))
+            cross_t = max(0.0, min(1.0, (y_inward - 0.172) / 0.012))
+            pocket_x = G1_PALM_POCKET_X - 0.015 * cross_t
+        return np.array([pocket_x, pocket_y, G1_PALM_POCKET_Z], dtype=np.float64)
 
     def _g1_tcp_pose_root(self, side: str) -> dict:
         p0, R0 = self._root()
         p, R = self._mat(self.tcp_links[side].pose)
         p_r = R0.T @ (p - p0)
+        p_r[2] += float(p0[2])
+        p_r += self._g1_pocket_vec(side, float(p_r[1]))
         R_r = R0.T @ R
         q_r = _mat_to_quat(R_r)
         T = np.eye(4, dtype=np.float64)
@@ -684,7 +794,7 @@ class ManiSkill3Port(lb.LiberoPort):
 
     def identity(self) -> dict:
         if not self.is_g1:
-            return {"robotId": "robot-1", "embodiment": self.body}
+            return {"robotId": "robot-1", "embodiment": self.body, "horizonSteps": self.max_steps}
         p0, R0 = self._root()
         mounts = {}
         for s in self.arm_sides:
@@ -711,13 +821,20 @@ class ManiSkill3Port(lb.LiberoPort):
             "grippers": {s: self.tcp_links[s].name for s in self.arm_sides},
             "joints": list(self.g1_ctrl_joints),
             "cameras": list(self.cameras),
+            "horizonSteps": self.max_steps,
         }
 
     def proprioception(self) -> dict:
         if not self.is_g1:
             g = self.gripper()
-            return {"stamp": self._sim_time(), "episode": self.episode, "joints": self.joints(),
-                    "grippers": {"gripper": g}, "gripper": g, "odometry": self._odometry()}
+            out = {"stamp": self._sim_time(), "episode": self.episode, "steps": self.steps,
+                   "horizonSteps": self.max_steps, "joints": self.joints(),
+                   "grippers": {"gripper": g}, "gripper": g, "odometry": self._odometry()}
+            if self.is_fetch:
+                p0, _ = self._root()
+                p_tcp, _ = self.tcp_world()
+                out["tcp"] = [round(float(p_tcp[0]), 5), round(float(p_tcp[1]), 5), round(float(p_tcp[2] - p0[2]), 5)]
+            return out
         grippers = {s: self._g1_gripper_entry(s) for s in self.arm_sides}
         g_left = grippers.get("left", grippers["right"])
         g_right = grippers["right"]
@@ -733,6 +850,8 @@ class ManiSkill3Port(lb.LiberoPort):
         out = {
             "stamp": self._sim_time(),
             "episode": self.episode,
+            "steps": self.steps,
+            "horizonSteps": self.max_steps,
             "joints": self.joints(),
             "grippers": grippers,
             "gripper": {"state": agg_state, "holding": agg_holding, **grippers},
@@ -766,7 +885,7 @@ class ManiSkill3Port(lb.LiberoPort):
 
     def kinematics(self) -> dict:
         poses = {c: self._cam_pose(c) for c in self.cameras}
-        ref = next(iter(self.cameras))
+        ref = "head_camera" if "head_camera" in self.cameras else next(iter(self.cameras))
         inv = np.linalg.inv(poses[ref])
         return {"stamp": self._sim_time(), "reference_camera": ref, "calibration_source": "rig_calibration",
                 "camera_axes": "opencv_x_right_y_down_z_forward", "joint_encoders": self.joints(),
@@ -846,57 +965,92 @@ class ManiSkill3Port(lb.LiberoPort):
     def _solve_g1_arm_ik(
         self, side: str, p_root: np.ndarray, R_root: np.ndarray | None, q_base: dict[str, float], *, iters: int = 120
     ) -> dict[str, float]:
-        """Solve 5-DoF SAPIEN Pinocchio damped least-squares IK for ``side`` arm within joint limits."""
+        """Solve position-priority SAPIEN Pinocchio DLS IK (with waist torso yaw & null-space orientation)."""
         self._ensure_pm()
         base_idx = self._pm_lidx[self.root_link.name]
         tcp_idx = self._pm_lidx[self.tcp_links[side].name]
-        arm_names = self.g1_arm_names[side]
+        other_side = "left" if side == "right" else "right"
+        use_torso = "torso_joint" in self.qidx and not bool(self.g1_closed.get(other_side))
+        arm_names = (["torso_joint"] if use_torso else []) + list(self.g1_arm_names[side])
         jidxs = [self.qidx[n] for n in arm_names]
+        n_j = len(jidxs)
         rng = np.array([self.qlim[n] for n in arm_names], dtype=np.float64)
+        for i_j, jn in enumerate(arm_names):
+            if jn == "torso_joint":
+                # Never rotate the active shoulder backward away from the front workspace (which also swings the idle arm in)
+                t_lo, t_hi = (-0.15, 0.45) if side == "right" else (-0.45, 0.15)
+                rng[i_j, 0] = max(rng[i_j, 0], t_lo)
+                rng[i_j, 1] = min(rng[i_j, 1], t_hi)
+            elif jn == "right_shoulder_roll_joint":
+                # Keep right upper arm in natural non-colliding abduction range
+                rng[i_j, 0] = max(rng[i_j, 0], -0.60)
+                rng[i_j, 1] = min(rng[i_j, 1], 0.06)
+            elif jn == "left_shoulder_roll_joint":
+                # Keep left upper arm in natural non-colliding abduction range
+                rng[i_j, 0] = max(rng[i_j, 0], -0.06)
+                rng[i_j, 1] = min(rng[i_j, 1], 0.60)
+            elif R_root is None and jn.endswith("_elbow_roll_joint"):
+                # Keep 5-DoF hand upright so grasped objects are not dumped by wrist roll flips
+                rng[i_j, 0] = max(rng[i_j, 0], -0.35)
+                rng[i_j, 1] = min(rng[i_j, 1], 0.35)
 
+        pocket_vec = self._g1_pocket_vec(side, float(p_root[1]))
         qv0 = np.array([q_base[n] for n in self.all_joint_names], dtype=np.float64)
         q_cur = np.clip(qv0[jidxs], rng[:, 0], rng[:, 1])
         s_in = 0.25 if side == "left" else -0.25
-        seeds = [
-            q_cur,
+        t_lo, t_hi = (-0.15, 0.45) if side == "right" else (-0.45, 0.15)
+        t_hint = max(t_lo, min(t_hi, math.atan2(float(p_root[1]), max(0.15, float(p_root[0]))) + (-0.30 if side == "left" else 0.30)))
+        arm_seeds = [
             np.array([-0.4, s_in, 0.0, 1.0, 0.0], dtype=np.float64),
             np.array([0.0, s_in, 0.0, 1.2, 0.0], dtype=np.float64),
             np.array([-0.8, 0.0, 0.0, 0.8, 0.0], dtype=np.float64),
+            np.array([-0.55, s_in * 0.5, 0.0, 0.65, 0.0], dtype=np.float64),
         ]
+        if use_torso:
+            seeds = [q_cur] + [np.concatenate([[t_hint], s]) for s in arm_seeds] + [np.concatenate([[0.0], arm_seeds[0]])]
+        else:
+            seeds = [q_cur] + arm_seeds
         eye3 = 1e-4 * np.eye(3, dtype=np.float64)
-        eye6 = 1e-4 * np.eye(6, dtype=np.float64)
-        w_rot = 0.25
+        eye3_polish = 1e-5 * np.eye(3, dtype=np.float64)
+        eye3_rot = 1e-2 * np.eye(3, dtype=np.float64)
+        eye_j = np.eye(n_j, dtype=np.float64)
         best_dp = math.inf
-        best_score = math.inf
+        best_key: tuple[int, float] = (2, math.inf)
         best_q = q_cur.copy()
 
         for s_idx, q0 in enumerate(seeds):
             qv = qv0.copy()
             q = np.clip(q0, rng[:, 0], rng[:, 1])
+            dp = math.inf
             for _ in range(iters):
                 qv[jidxs] = q
                 self._pm.compute_forward_kinematics(qv)
                 self._pm.compute_full_jacobian(qv)
                 Tb = _np(self._pm.get_link_pose(base_idx).to_transformation_matrix())
                 Tt = _np(self._pm.get_link_pose(tcp_idx).to_transformation_matrix())
-                pt_w = Tb[:3, 3] + Tb[:3, :3] @ p_root
+                pt_w = Tb[:3, 3] + Tb[:3, :3] @ (p_root - pocket_vec)
                 ep = pt_w - Tt[:3, 3]
                 dp = float(np.linalg.norm(ep))
                 J_loc = _np(self._pm.get_link_jacobian(tcp_idx, local=True))[:, jidxs]
                 Jp = Tt[:3, :3] @ J_loc[:3, :]
+                Jp_pinv = Jp.T @ np.linalg.solve(Jp @ Jp.T + eye3, np.eye(3, dtype=np.float64))
+                dq_pos = Jp_pinv @ ep
                 if R_root is not None:
                     Rt_w = Tb[:3, :3] @ R_root
                     er = lb._rotvec(Rt_w @ Tt[:3, :3].T)
                     dr = float(np.linalg.norm(er))
-                    if dp < 0.001 and dr < 0.01:
+                    if dp < 0.001 and dr < 0.02:
                         break
+                    # Strictly project orientation step into the null space of 3D position Jacobian Jp
+                    N = eye_j - Jp_pinv @ Jp
                     Jr = Tt[:3, :3] @ J_loc[3:, :]
-                    J = np.vstack([Jp, w_rot * Jr])
-                    dq = J.T @ np.linalg.solve(J @ J.T + eye6, np.concatenate([ep, w_rot * er]))
+                    Jr_null = Jr @ N
+                    dq_rot = Jr_null.T @ np.linalg.solve(Jr_null @ Jr_null.T + eye3_rot, er)
+                    dq = dq_pos + 0.25 * (N @ dq_rot)
                 else:
                     if dp < 0.001:
                         break
-                    dq = Jp.T @ np.linalg.solve(Jp @ Jp.T + eye3, ep)
+                    dq = dq_pos
                 mx = float(np.abs(dq).max())
                 if mx > 0.35:
                     dq *= 0.35 / mx
@@ -905,19 +1059,50 @@ class ManiSkill3Port(lb.LiberoPort):
                     break
                 q = q_next
 
+            # Pure position-only polish pass if null-space orientation left > 2 mm XYZ residual
+            if dp > 0.002:
+                for _ in range(40):
+                    qv[jidxs] = q
+                    self._pm.compute_forward_kinematics(qv)
+                    self._pm.compute_full_jacobian(qv)
+                    Tb = _np(self._pm.get_link_pose(base_idx).to_transformation_matrix())
+                    Tt = _np(self._pm.get_link_pose(tcp_idx).to_transformation_matrix())
+                    ep = (Tb[:3, 3] + Tb[:3, :3] @ (p_root - pocket_vec)) - Tt[:3, 3]
+                    dp = float(np.linalg.norm(ep))
+                    if dp < 0.001:
+                        break
+                    J_loc = _np(self._pm.get_link_jacobian(tcp_idx, local=True))[:, jidxs]
+                    Jp = Tt[:3, :3] @ J_loc[:3, :]
+                    dq = Jp.T @ np.linalg.solve(Jp @ Jp.T + eye3_polish, ep)
+                    mx = float(np.abs(dq).max())
+                    if mx > 0.35:
+                        dq *= 0.35 / mx
+                    q_next = np.clip(q + dq, rng[:, 0], rng[:, 1])
+                    if float(np.abs(q_next - q).max()) < 1e-6:
+                        break
+                    q = q_next
+
             qv[jidxs] = q
             self._pm.compute_forward_kinematics(qv)
             Tb = _np(self._pm.get_link_pose(base_idx).to_transformation_matrix())
             Tt = _np(self._pm.get_link_pose(tcp_idx).to_transformation_matrix())
-            dp = float(np.linalg.norm(Tb[:3, 3] + Tb[:3, :3] @ p_root - Tt[:3, 3]))
+            dp = float(np.linalg.norm(Tb[:3, 3] + Tb[:3, :3] @ (p_root - pocket_vec) - Tt[:3, 3]))
             dr = float(np.linalg.norm(lb._rotvec((Tb[:3, :3] @ R_root) @ Tt[:3, :3].T))) if R_root is not None else 0.0
-            score = dp + 0.05 * dr + 0.002 * float(np.linalg.norm(q - q_cur))
-            if score < best_score:
-                best_score, best_dp, best_q = score, dp, q.copy()
-            if s_idx == 0 and dp < 0.002 and dr < 0.02:
+            # Strictly prioritize < 4 mm XYZ convergence over orientation / joint displacement
+            pos_tier = 0 if dp <= 0.004 else 1
+            carrying = bool(self.g1_closed.get(side))
+            torso_pen = (0.004 * abs(float(q[0]) - t_hint)) if (use_torso and not carrying) else 0.0
+            eroll_idx = next((i_j for i_j, jn in enumerate(arm_names) if jn.endswith("_elbow_roll_joint")), None)
+            eroll_pen = (0.004 * abs(float(q[eroll_idx]))) if (R_root is None and eroll_idx is not None) else 0.0
+            q_jump_w = 0.012 if carrying else 0.001
+            score = dp + (0.003 * dr if pos_tier == 0 else 0.0) + q_jump_w * float(np.linalg.norm(q - q_cur)) + torso_pen + eroll_pen
+            key = (pos_tier, score)
+            if key < best_key:
+                best_key, best_dp, best_q = key, dp, q.copy()
+            if s_idx == 0 and (not use_torso or carrying) and dp < 0.002 and (R_root is None or dr < 0.05):
                 break
 
-        if best_dp > 0.06:
+        if best_dp > 0.035:
             raise lb.Unsupported(f"{side} TCP target {p_root.tolist()} unreachable (residual {best_dp:.3f} m)")
         return {n: float(val) for n, val in zip(arm_names, best_q)}
 
@@ -961,8 +1146,30 @@ class ManiSkill3Port(lb.LiberoPort):
                 if "joints" in cmd and any(n in cmd["joints"] for n in self.g1_arm_names[side]):
                     raise lb.Unsupported(f"cannot combine '{key}' with {side}-arm joint targets")
                 p_root, R_root = _parse_tcp_target(cmd[key], key)
-                solved = self._solve_g1_arm_ik(side, p_root, R_root, new_q)
+                # 5-DoF G1 upper-body arms have no spherical wrist; replace inverted tool_down flips with upright identity
+                if R_root is not None and float(R_root[2, 2]) < 0.0:
+                    R_root = np.eye(3, dtype=np.float64)
+                p_ik = p_root.copy()
+                p_ik[2] -= float(self._root()[0][2])
+                solved = self._solve_g1_arm_ik(side, p_ik, R_root, new_q)
                 new_q.update(solved)
+                # While carrying with one arm, fold the idle arm outward so torso rotation never collides it with the held object
+                other = "left" if side == "right" else "right"
+                if (
+                    bool(self.g1_closed.get(side))
+                    and other in self.arm_sides
+                    and f"tcp_{other}" not in cmd
+                    and not bool(self.g1_closed.get(other))
+                ):
+                    idle_tuck = {
+                        f"{other}_shoulder_pitch_joint": -0.15,
+                        f"{other}_shoulder_roll_joint": 0.45 if other == "left" else -0.45,
+                        f"{other}_elbow_pitch_joint": 1.15,
+                    }
+                    for jn, val in idle_tuck.items():
+                        if jn in new_q and jn in self.qlim:
+                            lo_i, hi_i = self.qlim[jn]
+                            new_q[jn] = min(max(val, lo_i), hi_i)
 
         grip_updates: dict[str, bool] = {}
         if "gripper" in cmd:
@@ -992,16 +1199,49 @@ class ManiSkill3Port(lb.LiberoPort):
                 grip_updates[side] = self._parse_g1_grip_val(val, key)
 
         changed_sides = []
+        was_closed_map: dict[str, bool] = {}
         for side, closed in grip_updates.items():
-            if closed != self.g1_closed[side]:
+            was_closed = bool(self.g1_closed[side])
+            was_closed_map[side] = was_closed
+            open_targets = {
+                jn: (self.qlim[jn][0] if abs(self.qlim[jn][1]) >= abs(self.qlim[jn][0]) else self.qlim[jn][1])
+                for jn in self.g1_finger_names[side]
+            }
+            # When releasing a held object, open wide and tilt forearm inward so the object pours vertically downward
+            release_targets = open_targets
+            already_open = (not closed) and (not was_closed) and all(
+                abs(self._q(jn) - open_targets[jn]) < 0.05 for jn in self.g1_finger_names[side]
+            )
+            if closed != self.g1_closed[side] and not already_open:
                 changed_sides.append(side)
+            if closed and not was_closed:
+                p0_c, R0_c = self._root()
+                p_c, _ = self._mat(self.tcp_links[side].pose)
+                p_rc = R0_c.T @ (p_c - p0_c)
+                y_in = (float(p_rc[1]) + 0.18) if side == "right" else (0.18 - float(p_rc[1]))
+                ct = max(0.0, min(1.0, (y_in - 0.172) / 0.012))
+                self._g1_carry_pocket_x[side] = G1_PALM_POCKET_X - 0.015 * ct
+            elif not closed:
+                self._g1_carry_pocket_x.pop(side, None)
             self.g1_closed[side] = closed
+            self._g1_releasing[side] = bool(was_closed and not closed)
             zero_j = f"{side}_zero_joint"
             if zero_j in new_q:
                 new_q[zero_j] = 0.0
+            if was_closed and not closed:
+                eroll_j = f"{side}_elbow_roll_joint"
+                if eroll_j in new_q:
+                    lo_e, hi_e = self.qlim[eroll_j]
+                    target_e = -1.6 if side == "right" else 1.6
+                    new_q[eroll_j] = min(max(target_e, lo_e), hi_e)
+                # Slightly fold elbow back while opening so fingers slide out from underneath the object
+                epitch_j = f"{side}_elbow_pitch_joint"
+                if epitch_j in new_q:
+                    lo_p, hi_p = self.qlim[epitch_j]
+                    new_q[epitch_j] = min(max(self._q(epitch_j) + 0.50, lo_p), hi_p)
             for jn in self.g1_finger_names[side]:
                 if not closed:
-                    new_q[jn] = 0.0
+                    new_q[jn] = release_targets[jn]
                 else:
                     lo, hi = self.qlim[jn]
                     new_q[jn] = hi if abs(hi) >= abs(lo) else lo
@@ -1015,11 +1255,23 @@ class ManiSkill3Port(lb.LiberoPort):
             for s in changed_sides:
                 self.g1_grip_steps[s] = 0
                 self.g1_grip_prev[s] = self._g1_finger_sum(s)
-            for _ in range(GRIP_SETTLE_STEPS):
+            all_releasing = all((not grip_updates[s]) and was_closed_map.get(s, False) for s in changed_sides)
+            if self.max_steps <= 120:
+                max_settle = 9 if all_releasing else min(10, max(5, self.max_steps // 10))
+            else:
+                max_settle = GRIP_SETTLE_STEPS
+            for _ in range(max_settle):
                 self.wait_until(None, dt, 600.0)
-                if all(self._g1_finger_settled(s) for s in changed_sides):
+                eroll_done = all(
+                    (not was_closed_map.get(s, False))
+                    or grip_updates[s]
+                    or f"{s}_elbow_roll_joint" not in self.qidx
+                    or abs(self._q(f"{s}_elbow_roll_joint") - self.q_cmd[f"{s}_elbow_roll_joint"]) < 0.15
+                    for s in changed_sides
+                )
+                if eroll_done and all(self._g1_finger_settled(s) for s in changed_sides):
                     break
-        return {"ok": True, "t": self._sim_time()}
+        return {"ok": True, "t": self._sim_time(), "steps": self.steps}
 
     def _apply_fetch_joints(self, joints: dict) -> dict[str, float]:
         unknown = sorted(set(joints) - set(PLANAR) - set(self.qidx))
@@ -1130,28 +1382,44 @@ class ManiSkill3Port(lb.LiberoPort):
             vals = [float(x) for x in b]
             if not all(math.isfinite(x) for x in vals):
                 raise lb.Unsupported("base: non-finite target")
-            self.base_goal = (vals[0], vals[1], _wrap_pi(vals[2]))
+            new_goal = (vals[0], vals[1], _wrap_pi(vals[2]))
+            prev_goal = self.base_goal
+            keep_stalled = False
+            if self._base_stalled and prev_goal is not None:
+                odom = self._odometry()
+                ox, oy = odom["x"], odom["y"]
+                pdx, pdy = prev_goal[0] - ox, prev_goal[1] - oy
+                ndx, ndy = new_goal[0] - ox, new_goal[1] - oy
+                pdist, ndist = math.hypot(pdx, pdy), math.hypot(ndx, ndy)
+                if pdist > 0.04 and ndist > 0.04:
+                    cos_dir = (pdx * ndx + pdy * ndy) / (pdist * ndist)
+                    if cos_dir > 0.85:
+                        keep_stalled = True
+            self.base_goal = new_goal
             self._base_arrived_xy = False
             self._base_turning = False
-            self._base_stall_hist.clear()
-            self._base_stalled = False
+            if not keep_stalled:
+                self._base_stall_hist.clear()
+                self._base_stalled = False
         if "gripper" in cmd:
             grip = cmd["gripper"]
             val = next(iter(grip.values())) if isinstance(grip, dict) else grip
             if val not in ("open", "close"):
                 raise lb.Unsupported(f"unsupported gripper command: {val!r}")
             closed = val == "close"
-            changed = closed != self.closed
+            already_open = (not closed) and self._gap() > 0.06
+            changed = (closed != self.closed) and not already_open
             self.closed = closed
             if changed:
                 dt = 1.0 / float(self.u.control_freq)
                 self.grip_steps = 0
                 self.gap_prev = self._gap()
-                for _ in range(GRIP_SETTLE_STEPS):
+                max_settle = min(GRIP_SETTLE_STEPS, max(4, self.max_steps // 10)) if self.max_steps <= 120 else GRIP_SETTLE_STEPS
+                for _ in range(max_settle):
                     self.wait_until(None, dt, 600.0)
                     if self.grip_steps >= 3 and abs(self._gap() - self.gap_prev) < FINGER_SETTLE_M:
                         break
-        return {"ok": True, "t": self._sim_time()}
+        return {"ok": True, "t": self._sim_time(), "steps": self.steps}
 
     def _arm_action(self) -> np.ndarray:
         arm = np.zeros(6, dtype=float)
@@ -1184,7 +1452,15 @@ class ManiSkill3Port(lb.LiberoPort):
     def _body_action(self) -> np.ndarray:
         if self.arm_goal is not None and not self.torso_explicit and self.torso_name is not None:
             t_lo, t_hi = self.qlim[self.torso_name]
-            ideal = float(self.arm_goal[0][2]) - self.shoulder_zero_z + 0.15
+            gx_arm = float(self.arm_goal[0][0])
+            gz_arm = float(self.arm_goal[0][2])
+            if gz_arm > 1.10:
+                z_off = 0.0
+            elif gx_arm > 0.85:
+                z_off = 0.02
+            else:
+                z_off = 0.15
+            ideal = gz_arm - self.shoulder_zero_z + z_off
             self.torso_goal = min(max(ideal, t_lo), t_hi) if math.isfinite(t_lo) and math.isfinite(t_hi) else ideal
         targets = {
             "head_pan_joint": self.head_goal[0],
@@ -1212,17 +1488,17 @@ class ManiSkill3Port(lb.LiberoPort):
                 eh = _wrap_pi(hdg - yaw)
                 rev_eh = _wrap_pi(hdg + math.pi - yaw)
                 if dist <= 0.35 and abs(eyaw) <= 0.35 and abs(rev_eh) <= 0.45:
-                    vf = -min(self.base_v_max, 3.0 * dist) * max(0.0, math.cos(rev_eh))
+                    vf = -min(self.base_v_max, 4.5 * dist) * max(0.0, math.cos(rev_eh))
                     om = max(-self.base_w_max, min(self.base_w_max, 4.5 * rev_eh))
                     return np.array([vf / self.base_v_max, om / self.base_w_max], dtype=float)
-                if abs(eh) > 0.35:
+                if abs(eh) > 0.55:
                     self._base_turning = True
-                elif abs(eh) < 0.18:
+                elif abs(eh) < 0.25:
                     self._base_turning = False
                 if self._base_turning:
                     om = max(-self.base_w_max, min(self.base_w_max, 4.5 * eh))
                     return np.array([0.0, om / self.base_w_max], dtype=float)
-                vf = min(self.base_v_max, 3.0 * dist) * max(0.0, math.cos(eh))
+                vf = min(self.base_v_max, 4.5 * dist) * max(0.0, math.cos(eh))
                 om = max(-self.base_w_max, min(self.base_w_max, 4.5 * eh))
                 return np.array([vf / self.base_v_max, om / self.base_w_max], dtype=float)
         if abs(eyaw) > BASE_AT_TARGET_RAD:
@@ -1232,7 +1508,39 @@ class ManiSkill3Port(lb.LiberoPort):
 
     def _action(self) -> np.ndarray:
         if self.is_g1:
-            vals = np.array([self.q_cmd[n] for n in self.g1_ctrl_joints], dtype=float)
+            vals = np.empty(len(self.g1_ctrl_joints), dtype=float)
+            carrying = any(self.g1_closed.get(s) for s in self.arm_sides)
+            for i, n in enumerate(self.g1_ctrl_joints):
+                q_des = self.q_cmd[n]
+                if n not in self.g1_finger_set:
+                    q_cur = self._q(n)
+                    err = q_des - q_cur
+                    aerr = abs(err)
+                    if aerr > 0.01:
+                        if carrying and n == "torso_joint":
+                            lead_k = 0.18 if aerr > 0.03 else 0.08
+                            max_dq = 0.13
+                        elif carrying:
+                            lead_k = 0.30 if aerr > 0.03 else 0.10
+                            max_dq = 0.16
+                        else:
+                            lead_k = G1_APPROACH_LEAD_HI if aerr > 0.03 else G1_APPROACH_LEAD_LO
+                            max_dq = G1_APPROACH_LEAD_MAX_DQ
+                        dq = max(-max_dq, min(max_dq, (1.0 + lead_k) * err))
+                        q_des = q_cur + dq
+                        lo, hi = self.qlim[n]
+                        if math.isfinite(lo) and math.isfinite(hi):
+                            q_des = min(max(q_des, lo), hi)
+                else:
+                    # Rate-limit finger opening ONLY when releasing a held object so it drops vertically
+                    side = "left" if n.startswith("left_") else "right"
+                    if self.g1_closed.get(side) is False and self._g1_releasing.get(side):
+                        q_cur = self._q(n)
+                        err = q_des - q_cur
+                        max_fdq = 0.14 if self.g1_grip_steps.get(side, 99) < 8 else 0.28
+                        if abs(err) > max_fdq:
+                            q_des = q_cur + (max_fdq if err > 0 else -max_fdq)
+                vals[i] = q_des
             if self.g1_ctrl_norm:
                 lo = np.array([self.qlim[n][0] for n in self.g1_ctrl_joints], dtype=float)
                 hi = np.array([self.qlim[n][1] for n in self.g1_ctrl_joints], dtype=float)
@@ -1270,7 +1578,7 @@ class ManiSkill3Port(lb.LiberoPort):
                 return True
             if self._g1_stalled:
                 return False
-            return self._g1_max_err() > 0.008
+            return self._g1_max_err() > G1_AT_TARGET_RAD
         if not self.is_fetch:
             return True
         if self.grip_steps < 3:
@@ -1296,7 +1604,13 @@ class ManiSkill3Port(lb.LiberoPort):
                 self.g1_grip_prev[s] = self._g1_finger_sum(s)
         else:
             self.gap_prev = self._gap()
-        self.obs, _rew, _term, _trunc, info = self.env.step(self._action())
+        self.obs, _rew, term, trunc, info = self.env.step(self._action())
+        if self.show_hidden_visuals:
+            self._ensure_hidden_visuals_shown()
+        term_s = _scalar(term)
+        trunc_s = _scalar(trunc)
+        self.terminated = bool(term_s) if term_s is not None else bool(term)
+        self.truncated = bool(trunc_s) if trunc_s is not None else bool(trunc)
         self.steps += 1
         if self.is_g1:
             for s in self.arm_sides:
@@ -1317,20 +1631,22 @@ class ManiSkill3Port(lb.LiberoPort):
             self._dump()
         if self.is_g1 and not self._g1_stalled:
             self._g1_stall_hist.append(self._g1_max_err())
-            del self._g1_stall_hist[:-STALL_WINDOW]
-            if len(self._g1_stall_hist) >= STALL_WINDOW and self._g1_stall_hist[0] - self._g1_stall_hist[-1] < 0.003:
+            del self._g1_stall_hist[:-G1_STALL_WINDOW]
+            if len(self._g1_stall_hist) >= G1_STALL_WINDOW and self._g1_stall_hist[0] - self._g1_stall_hist[-1] < 0.004:
                 self._g1_stalled = True
         if self.is_fetch:
             if self.base_goal is not None and not self._base_stalled:
                 odom = self._odometry()
                 dist = math.hypot(self.base_goal[0] - odom["x"], self.base_goal[1] - odom["y"])
                 self._base_stall_hist.append((dist, odom["yaw"]))
+                base_win = min(STALL_WINDOW, 8) if (dist > BASE_AT_TARGET_M and not self._base_turning) else STALL_WINDOW
                 del self._base_stall_hist[:-STALL_WINDOW]
-                if len(self._base_stall_hist) >= STALL_WINDOW:
-                    dists = [d for d, _ in self._base_stall_hist]
-                    yaws = [y for _, y in self._base_stall_hist]
+                if len(self._base_stall_hist) >= base_win:
+                    window = self._base_stall_hist[-base_win:]
+                    dists = [d for d, _ in window]
+                    yaws = [y for _, y in window]
                     net_yaw = abs(_wrap_pi(yaws[-1] - yaws[0]))
-                    if dists[0] - dists[-1] < 0.004 and net_yaw < 0.02:
+                    if dists[0] - dists[-1] < 0.004 and (not self._base_turning or net_yaw < 0.02):
                         self._base_stalled = True
             if self.arm_goal is not None and not self._arm_stalled:
                 self._arm_stall_hist.append(self._arm_error())
@@ -1354,16 +1670,16 @@ class ManiSkill3Port(lb.LiberoPort):
         deadline = time.monotonic() + float(wall_timeout)
         dt = 1.0 / float(self.u.control_freq)
         while now < target - 1e-9:
+            if self.steps >= self.max_steps or self.success_step is not None or self.terminated or self.truncated:
+                self._dump()
+                raise lb.EpisodeOver(
+                    f"episode over at step {self.steps} (horizon {self.max_steps}, "
+                    f"success {self.success_step is not None}, terminated {self.terminated}, truncated {self.truncated})"
+                )
             if (self.is_fetch or self.is_g1) and not self._moving():
                 self._toff += target - now
                 self._dump()
                 return target
-            if self.steps >= self.max_steps or self.success_step is not None:
-                self._dump()
-                raise lb.EpisodeOver(
-                    f"episode over at step {self.steps} (horizon {self.max_steps}, "
-                    f"success {self.success_step is not None})"
-                )
             self._step_once(dt)
             if time.monotonic() > deadline:
                 self._dump()
@@ -1381,13 +1697,23 @@ class ManiSkill3Port(lb.LiberoPort):
         self.n_frames += 1
 
     def _dump(self) -> None:
+        official = bool(
+            self.renderer_mode == "native"
+            and self.max_steps == getattr(self, "default_max_steps", self.max_steps)
+            and not getattr(self, "show_hidden_visuals", False)
+        )
         rec = {"env": self.env_id, "task": self.env_id, "seed": self.seed, "robot": self.robot_uid,
-               "lang": self.instruction, "horizon_steps": self.max_steps, "steps": self.steps,
+               "lang": self.instruction, "horizon_steps": self.max_steps,
+               "default_horizon_steps": getattr(self, "default_max_steps", self.max_steps),
+               "steps": self.steps, "terminated": getattr(self, "terminated", False),
+               "truncated": getattr(self, "truncated", False),
                "sim_t": round(self.t, 3), "port_t": round(self._sim_time(), 3),
                "success_now": self.success_now, "success": self.success_step is not None,
                "success_step": self.success_step, "info": self.last_info, "n_frames": self.n_frames,
                "telemetry_frames": self.telemetry_frames, "body": self.body, "renderer": self.renderer_label,
-               "official_comparable": self.renderer_mode == "native", "cameras": list(self.cameras)}
+               "show_hidden_visuals": getattr(self, "show_hidden_visuals", False),
+               "hidden_objects_diag": getattr(self, "hidden_objects_diag", []),
+               "official_comparable": official, "cameras": list(self.cameras)}
         self.sink.write(rec)
 
     def tcp_root(self):
@@ -1413,11 +1739,21 @@ def main() -> None:
         default=None,
     )
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-episode-steps", type=int, default=None)
+    ap.add_argument("--show-hidden-visuals", action="store_true", default=None)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=21831)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    bot = ManiSkill3Port(a.env, a.seed, a.out, float(os.environ.get("MS3_FRAME_DT", "0.25")), robot=a.robot)
+    bot = ManiSkill3Port(
+        a.env,
+        a.seed,
+        a.out,
+        float(os.environ.get("MS3_FRAME_DT", "0.25")),
+        robot=a.robot,
+        max_episode_steps=a.max_episode_steps,
+        show_hidden_visuals=a.show_hidden_visuals,
+    )
     p0, R0 = bot._root()
     cams = {}
     for c in bot.cameras:

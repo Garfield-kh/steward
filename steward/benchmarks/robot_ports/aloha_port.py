@@ -133,6 +133,9 @@ GRIP_INDICES = np.array([6, 13], dtype=int)
 FINGER_CLOSED_LIMIT_M = 0.021
 FINGER_OPEN_LIMIT_M = 0.057
 MAX_OPENING_M = 0.072
+# cali_*_site1 sits at the sharp tip of the ViperX fingers, ~2.0 cm forward of the pinch center
+TCP_PINCH_OFFSET_X = -0.020
+ARM_MAX_DQ_PER_STEP = 0.12
 
 # Step-only clock thresholds: stop stepping once joints settle or progress stalls
 ARM_AT_GOAL_RAD = 0.01
@@ -140,7 +143,7 @@ GRIP_AT_GOAL = 0.02
 GRIP_SETTLE_STEPS = 25
 GRIP_STILL_M = 2e-4
 GRIP_STILL_TICKS = 4
-GRIP_HOLD_OPENING_M = 0.004
+GRIP_HOLD_OPENING_M = 0.018
 STALL_STEPS = 20
 STALL_TOL = 5e-4
 
@@ -397,12 +400,12 @@ class AlohaPort(lb.LiberoPort):
 
     def _arm_finger_contact(self, side: str) -> bool:
         fingers = self._finger_geom_ids[side]
-        own = self._arm_geom_ids[side]
+        robot_geoms = self._arm_geom_ids["left"] | self._arm_geom_ids["right"]
         for c in self.d.contact[: self.d.ncon]:
             g1, g2 = int(c.geom1), int(c.geom2)
-            if g1 in fingers and g2 not in own and g2 != self._table_geom_id:
+            if g1 in fingers and g2 not in robot_geoms and g2 != self._table_geom_id:
                 return True
-            if g2 in fingers and g1 not in own and g1 != self._table_geom_id:
+            if g2 in fingers and g1 not in robot_geoms and g1 != self._table_geom_id:
                 return True
         return False
 
@@ -410,8 +413,8 @@ class AlohaPort(lb.LiberoPort):
         import mujoco
 
         sid = self._site_ids[side]
-        p_w = np.asarray(self.d.site_xpos[sid], dtype=np.float64)
         R_w = np.asarray(self.d.site_xmat[sid], dtype=np.float64).reshape(3, 3)
+        p_w = np.asarray(self.d.site_xpos[sid], dtype=np.float64) + R_w[:, 0] * TCP_PINCH_OFFSET_X
         p0, R0 = self._root()
         p_r = R0.T @ (p_w - p0)
         R_r = R0.T @ R_w
@@ -440,10 +443,10 @@ class AlohaPort(lb.LiberoPort):
             holding: bool | None = None
         elif state == "open":
             holding = False
-        elif self._active and self._grip_steps < 6 and self._grip_still.get(side, 0) < GRIP_STILL_TICKS:
+        elif self._active and self._grip_still.get(side, 0) < GRIP_STILL_TICKS and self._grip_steps < GRIP_SETTLE_STEPS:
             holding = None
         else:
-            holding = bool(self._arm_finger_contact(side) or opening_m > GRIP_HOLD_OPENING_M)
+            holding = bool(self._arm_finger_contact(side))
         return {
             "state": state,
             "holding": holding,
@@ -642,8 +645,10 @@ class AlohaPort(lb.LiberoPort):
         import mujoco
 
         p0, R0 = self._root()
-        pt = p0 + R0 @ p_root
         Rt = (R0 @ R_root) if R_root is not None else None
+        pt = p0 + R0 @ p_root
+        R_ref = Rt if Rt is not None else self.d.site_xmat[self._site_ids[side]].reshape(3, 3)
+        pt = pt - R_ref[:, 0] * TCP_PINCH_OFFSET_X
         shoulder = self._shoulder_world[side]
         if float(np.linalg.norm(pt - shoulder)) > 0.85:
             raise lb.Unsupported(f"{side} TCP target {p_root.tolist()} exceeds arm kinematic reach")
@@ -661,6 +666,11 @@ class AlohaPort(lb.LiberoPort):
         seeds = [
             q_cur,
             np.array([waist_dir, -0.45, 0.45, 0.0, 1.4, 0.0], dtype=np.float64),
+            np.array([waist_dir, -0.60, 0.60, 0.0, 0.0, math.pi], dtype=np.float64),
+            np.array([waist_dir, -0.60, 0.60, 0.0, 0.0, -math.pi], dtype=np.float64),
+            np.array([waist_dir, -0.60, 0.60, 0.0, 0.0, -math.pi / 2.0], dtype=np.float64),
+            np.array([waist_dir, -0.60, 0.60, 0.0, 0.0, math.pi / 2.0], dtype=np.float64),
+            np.array([waist_dir, -0.60, 0.60, 0.0, 0.0, 0.0], dtype=np.float64),
             np.array([waist_dir, -0.96, 1.16, 0.0, -0.3, 0.0], dtype=np.float64),
             np.array([0.0, -0.96, 1.16, 0.0, -0.3, 0.0], dtype=np.float64),
         ]
@@ -712,12 +722,12 @@ class AlohaPort(lb.LiberoPort):
                 if Rt is not None
                 else 0.0
             )
-            score = dp + 0.05 * dr + 0.002 * float(np.linalg.norm(q - q_cur))
+            score = dp + 0.15 * dr + 0.006 * float(np.linalg.norm(q - q_cur))
             if score < best_score:
                 best_score = score
                 best_dp = dp
                 best_q = q.copy()
-            if s_idx == 0 and dp < 0.002 and dr < 0.02:
+            if s_idx == 0 and dp < 0.005 and dr < 0.06:
                 return best_q
 
         if best_dp > 0.04:
@@ -853,7 +863,13 @@ class AlohaPort(lb.LiberoPort):
                     f"episode over at step {self.steps} (horizon {self.max_steps}, "
                     f"success {self.success_step is not None})"
                 )
-            self.obs, reward, _term, _trunc, info = self.env.step(self.cmd_action.copy())
+            step_act = self.cmd_action.copy()
+            cur_q = self._qpos14()
+            dq_arm = step_act[ARM_INDICES] - cur_q[ARM_INDICES]
+            max_dq = float(np.max(np.abs(dq_arm)))
+            if max_dq > ARM_MAX_DQ_PER_STEP:
+                step_act[ARM_INDICES] = cur_q[ARM_INDICES] + dq_arm * (ARM_MAX_DQ_PER_STEP / max_dq)
+            self.obs, reward, _term, _trunc, info = self.env.step(step_act)
             self.steps += 1
             self._grip_steps += 1
             for side in ("left", "right"):

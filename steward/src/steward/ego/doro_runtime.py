@@ -29,6 +29,8 @@ class DoroEgoRuntime(EgoRuntime):
         with self._camera_lock:
             body = self.link.sensors()
             with self._lock:
+                if self._stale_frame(body):
+                    return
                 if self._new_episode(body):
                     self._restart()
                     self._snapshot = self._capture_error = None
@@ -64,6 +66,8 @@ class DoroEgoRuntime(EgoRuntime):
             if not pairs:
                 raise RuntimeError("Doro has no camera available")
             pairs = self._fuse_camera_frames(body, pairs)
+            if pairs is None:
+                raise RuntimeError("Camera snapshot is older than the current Ego state")
             self._latest_frame = pairs[0][1]
             poses = {f["camera"]: self.estimator.camera_pose(camera=f["camera"]) for f, _ in pairs}
             self._snapshot = (body["stamp"], pairs, poses)

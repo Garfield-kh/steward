@@ -4440,3 +4440,2107 @@ def test_dual_arm_mobile_bimanual_rby1m(tmp_path):
     finally:
         port_rby.stop()
 
+
+def test_mobile_base_progress_stall_and_grid_arm_pitched_reach(tmp_path):
+    """Verify _drive_base stalls promptly under lateral jitter and Fetch GridArm uses pitched-wrist reach."""
+
+    class _JitterBlockedLink:
+        def __init__(self):
+            self.t = 0.0
+            self.ticks = 0
+            self.odom = {"x": -1.05, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 0.94, "reach": 0.70, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+            self.arm_cmds: list[dict] = []
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            if "base" in cmd:
+                # Blocked along +x at -1.011m, but jitters laterally in y/yaw (must still stall!)
+                self.ticks += 1
+                self.odom["x"] = min(-1.011, float(cmd["base"][0]))
+                self.odom["y"] = 0.004 * (1 if self.ticks % 2 else -1)
+                self.odom["yaw"] = 0.015 * (1 if self.ticks % 2 else -1)
+            if any(k in cmd for k in ("reach", "lift", "wrist_pitch")):
+                self.arm_cmds.append(dict(cmd))
+                for k in ("reach", "lift", "wrist_yaw", "wrist_roll", "wrist_pitch"):
+                    if k in cmd:
+                        self.joints[k] = float(cmd[k])
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    link = _JitterBlockedLink()
+    rt = UniversalEgoRuntime(link, body="maniskill3-fetch", out_dir=tmp_path / "fetch_stall")
+    ok = rt._drive_base(-0.62, 0.0, 0.0, max_steps=60, avoid_obstacles=False)
+    assert ok is False
+    assert link.ticks <= 8
+
+    # Pitched-wrist GridArm reach exceeds vertical-wrist reach (0.813m) and reaches ~1.01m
+    eff_max = rt._effective_reach_max(0.94)
+    assert eff_max >= 1.05
+    rt._move_planar_pose(0.0, 0.96, 0.94, wrist_pitch=0.0, step_m=0.40, max_steps_per_wp=4)
+    assert any(float(c.get("reach", 0.0)) >= 0.94 and float(c.get("wrist_pitch", 0.0)) > 0.1 for c in link.arm_cmds)
+
+
+def test_per_skill_budget_cap_aborts_runaway_skill(monkeypatch, tmp_path):
+    """Verify per-skill step budget cap aborts runaway skill cleanly with budget_exceeded postcondition."""
+    monkeypatch.setenv("STEWARD_SKILL_MAX_TICKS", "6")
+
+    class _SlowLink:
+        def __init__(self):
+            self.t = 0.0
+            self.waits = 0
+            self.odom = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 0.85, "reach": 0.25, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            if "base" in cmd:
+                # Moves very slowly so it won't stall, testing the per-skill budget cap directly
+                self.odom["x"] += 0.01
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.waits += 1
+            self.t = float(t_target)
+            return self.t
+
+    link = _SlowLink()
+    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "budget_cap")
+    rcpt = rt.predict("navigate", {"x": 2.0, "y": 0.0, "yaw": 0.0})
+    job = rt.run(rcpt["id"])
+    res = rt.wait(job["id"], timeout=10.0)
+    assert res["state"] == "failed"
+    assert res["postcondition"].get("budget_exceeded") is True
+    assert link.waits <= 7
+
+
+def test_articulation_lever_sweep_and_sync_grip_loss(tmp_path):
+    """Verify lever-like controls get a lateral/arc sweep in _execute_press and grip-loss aborts arc sync early."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    btn = _TrackedObject(
+        id="e:btn", category="start_button", categories={"start_button": 0.9}, prompts=["start button"],
+        prompt_scores={"start button": 0.9}, center=np.array([0.8, 0.0, 1.0]),
+        size=np.array([0.04, 0.04, 0.03]), yaw=0.0, top_z=1.015, bottom_z=0.985,
+        interior_z=None, rim_z=None, color="green", affordances=["pressable"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.0,
+    )
+    faucet = _TrackedObject(
+        id="e:faucet", category="sink_faucet", categories={"sink_faucet": 0.9}, prompts=["faucet"],
+        prompt_scores={"faucet": 0.9}, center=np.array([0.8, 0.0, 1.02]),
+        size=np.array([0.14, 0.03, 0.09]), yaw=0.0, top_z=1.065, bottom_z=0.975,
+        interior_z=None, rim_z=None, color="silver", affordances=["pressable"],
+        confidence=0.9, uncertainty_m=0.01, last_seen=0.0,
+    )
+    assert UniversalEgoRuntime._is_lever_like_control(btn) is False
+    assert UniversalEgoRuntime._is_lever_like_control(faucet) is True
+
+    class _PressSyncLink:
+        def __init__(self):
+            self.t = 0.0
+            self.odom = {"x": 0.15, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 1.02, "reach": 0.45, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+            self.holding = False
+            self.cmds: list[dict] = []
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "close", "holding": self.holding},
+            }
+
+        def command(self, cmd):
+            self.cmds.append(dict(cmd))
+            if "base" in cmd:
+                b = cmd["base"]
+                self.odom = {"x": float(b[0]), "y": float(b[1]), "yaw": float(b[2])}
+            for k in ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch"):
+                if k in cmd:
+                    self.joints[k] = float(cmd[k])
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    link = _PressSyncLink()
+    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "lever_sweep")
+    rt.objects["e:faucet"] = faucet
+    # When faucet does NOT move on reobserve, Round-4 lever executor must report unverified failure honestly
+    rcpt = rt.predict("open", {"target": "e:faucet"})
+    assert rcpt["plan"].get("controlKind") == "lever"
+    assert rcpt["plan"].get("desiredState") == "on"
+    res_unv = rt.wait(rt.run(rcpt["id"])["id"], timeout=15.0)
+    assert res_unv["state"] == "failed"
+    assert res_unv["postcondition"].get("verified") is False
+
+    # When faucet lever actually rotates (moves >= 1.2cm on post-sweep reobserve), open succeeds with verified=True
+    reobs_n = {"n": 0}
+
+    def _sim_lever_move(run_vlm=False):
+        reobs_n["n"] += 1
+        if reobs_n["n"] >= 2:
+            faucet.center = np.array([0.80, 0.03, 1.02])
+
+    rt._safe_post_motion_reobserve = _sim_lever_move
+    rcpt2 = rt.predict("open", {"target": "e:faucet"})
+    res_ok = rt.wait(rt.run(rcpt2["id"])["id"], timeout=15.0)
+    assert res_ok["state"] == "succeeded"
+    assert res_ok["postcondition"].get("verified") is True
+    assert res_ok["postcondition"].get("engaged") is True
+
+    # Grip-loss early exit during synced arc waypoints
+    link.cmds.clear()
+    wps = [{"base": [0.15 + 0.01 * k, 0.0, 0.0], "reach": 0.50, "lift": 1.0} for k in range(15)]
+    aborted = rt._execute_synced_steps(wps, step_s=0.05, settle_ticks=1, stop_on_grip_loss=True)
+    assert aborted is True
+    assert len(link.cmds) < 10
+
+
+def test_recessed_receptacle_interior_placement_clearance(tmp_path):
+    """Verify rolled-back safe container center XY + interior_z release height, while enclosed cabinets keep interior depth."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _DummyLink:
+        def proprioception(self):
+            return {
+                "stamp": 0.0,
+                "odometry": {"x": 1.1, "y": -2.2, "yaw": math.pi},
+                "joints": {"lift": 1.0, "reach": 0.4, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0},
+                "gripper": {"state": "closed", "holding": True},
+            }
+
+        def command(self, cmd):
+            return {"ok": True, "t": 0.0}
+
+    rt = UniversalEgoRuntime(_DummyLink(), body="robocasa-panda-omron", out_dir=tmp_path / "receptacle_place")
+
+    # 1) Sink container uses clean support.center[:2] and safe interior_z + 0.025 + 0.35 * held_h release height
+    sink = _TrackedObject(
+        id="e:sink", category="sink", categories={"sink": 0.95}, prompts=["sink"],
+        prompt_scores={"sink": 0.95}, center=np.array([0.22, -2.20, 0.81]),
+        size=np.array([0.30, 0.88, 0.20]), yaw=0.0, top_z=0.91, bottom_z=0.71,
+        interior_z=0.72, rim_z=0.91, color="silver", affordances=["container"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+    )
+    held = _TrackedObject(
+        id="e:cup", category="cup", categories={"cup": 0.95}, prompts=["cup"],
+        prompt_scores={"cup": 0.95}, center=np.array([0.50, -2.20, 0.95]),
+        size=np.array([0.08, 0.08, 0.12]), yaw=0.0, top_z=1.01, bottom_z=0.89,
+        interior_z=None, rim_z=None, color="red", affordances=["graspable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rt.objects["e:sink"] = sink
+    rt.objects["e:cup"] = held
+    rt.held_id = "e:cup"
+    sx, sy = rt._free_spot_on(sink, held.size, None)
+    assert abs(sx - 0.22) < 1e-6 and abs(sy - (-2.20)) < 1e-6
+    rc_sink = rt.predict("place", {"on": "e:sink"})
+    assert rc_sink["feasible"] is True
+    expected_sz = max(rt.spec.lift_min, 0.72 + 0.025 + 0.35 * 0.12)
+    assert abs(rc_sink["plan"]["spot"][2] - expected_sz) <= 0.002
+
+    # 2) Enclosed upper cabinet (category="cabinet"): must prefer interior depth away from front face (+X side is front)
+    rt.odometry = {"x": 2.0, "y": -1.5, "yaw": 0.0}
+    cab = _TrackedObject(
+        id="e:cab", category="cabinet", categories={"cabinet": 0.95}, prompts=["cabinet"],
+        prompt_scores={"cabinet": 0.95}, center=np.array([2.75, -1.50, 1.54]),
+        size=np.array([0.60, 0.70, 0.28]), yaw=0.0, top_z=1.68, bottom_z=1.40,
+        interior_z=None, rim_z=None, color="brown", affordances=["openable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0, front_normal=(-1.0, 0.0),
+    )
+    cx, cy = rt._free_spot_on(cab, np.array([0.07, 0.07, 0.20]), None)
+    # Front normal is (-1, 0), so interior depth is +X (> center_x=2.75), NOT front lip (< 2.75)
+    assert cx > float(cab.center[0])
+
+
+def test_round2_progress_stall_and_productive_motion_past_180_ticks(tmp_path):
+    """Productive motion continues past 180 ticks while stalled motion aborts safely retaining held object."""
+    from steward.ego.universal_runtime import _SkillBudgetExceeded
+
+    class _StepLink:
+        def __init__(self, *, stalled: bool, holding: bool = True, horizon: int = 500):
+            self.t = 0.0
+            self.ticks = 0
+            self.stalled = stalled
+            self.holding = holding
+            self.horizon = horizon
+            self.odom = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 0.90, "reach": 0.30, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+            self.cmds: list[dict] = []
+
+        def identity(self):
+            return {"robotId": "robot-1", "embodiment": "robocasa-panda-omron", "horizonSteps": self.horizon}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "steps": self.ticks,
+                "horizonSteps": self.horizon,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "closed" if self.holding else "open", "holding": self.holding},
+            }
+
+        def command(self, cmd):
+            self.cmds.append(dict(cmd))
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.ticks += 1
+            self.t = float(t_target)
+            if not self.stalled:
+                self.odom["x"] += 0.008  # 8mm/tick -> meaningful progress
+            return self.t
+
+    # 1) Productive motion smoothly exceeds 180 ticks (e.g. 210 ticks) on long-horizon mobile robot
+    link_ok = _StepLink(stalled=False, holding=True)
+    rt_ok = UniversalEgoRuntime(link_ok, body="robocasa-panda-omron", out_dir=tmp_path / "prod_210")
+    tick_lim, sim_lim = rt_ok._skill_budget_limits("place")
+    assert tick_lim >= 320
+    rt_ok._skill_clock_ticks = 0
+    rt_ok._skill_tick_limit = tick_lim
+    rt_ok._skill_sim_t0 = 0.0
+    rt_ok._skill_sim_limit = sim_lim
+    rt_ok._skill_progress_anchor = None
+    rt_ok._skill_stall_ticks = 0
+    rt_ok._skill_phase = "place"
+    rt_ok._skill_budget_active = True
+    try:
+        for _ in range(210):
+            rt_ok._step_clock(0.04)
+            rt_ok._read_proprio()
+    finally:
+        rt_ok._skill_budget_active = False
+    assert link_ok.ticks == 210
+
+    # 2) Stalled motion aborts cleanly within stall window without opening gripper
+    link_st = _StepLink(stalled=True, holding=True)
+    rt_st = UniversalEgoRuntime(link_st, body="robocasa-panda-omron", out_dir=tmp_path / "stall_abort")
+    rt_st._skill_clock_ticks = 0
+    rt_st._skill_tick_limit = tick_lim
+    rt_st._skill_sim_t0 = 0.0
+    rt_st._skill_sim_limit = sim_lim
+    rt_st._skill_progress_anchor = None
+    rt_st._skill_stall_ticks = 0
+    rt_st._skill_phase = "place"
+    rt_st._skill_budget_active = True
+    stalled_exc = None
+    try:
+        for _ in range(80):
+            rt_st._step_clock(0.04)
+            rt_st._read_proprio()
+    except _SkillBudgetExceeded as exc:
+        stalled_exc = exc
+    finally:
+        rt_st._skill_budget_active = False
+    assert stalled_exc is not None and stalled_exc.stalled is True
+    assert 12 <= link_st.ticks <= 25
+    assert not any(c.get("gripper") == "open" for c in link_st.cmds)
+
+    # 3) Short-horizon (horizon=100) manipulation cap stays <= 70 so 1 pick cannot burn 100/100
+    rt_g1 = UniversalEgoRuntime(
+        _StepLink(stalled=False, horizon=100),
+        body="robocasa-panda-omron",
+        out_dir=tmp_path / "short_h100",
+    )
+    g1_pick_lim, _ = rt_g1._skill_budget_limits("pick")
+    assert g1_pick_lim == 70
+
+
+def test_round2_short_horizon_nav_cap_and_no_false_stall(tmp_path):
+    """Verify horizon=50 nav respects strict step cap (no len(waypoints)*80) and slow/turn progress doesn't false-stall."""
+
+    class _SlowNavLink:
+        def __init__(self, *, horizon: int = 50, step_dx: float = 0.0025, turn_first_steps: int = 0):
+            self.t = 0.0
+            self.ticks = 0
+            self.horizon = horizon
+            self.step_dx = step_dx
+            self.turn_first_steps = turn_first_steps
+            self.odom = {"x": 0.0, "y": 0.0, "yaw": -0.6 if turn_first_steps > 0 else 0.0}
+            self.joints = {"lift": 0.85, "reach": 0.30, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+
+        def identity(self):
+            return {"robotId": "robot-1", "embodiment": "maniskill3-fetch", "horizonSteps": self.horizon}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "steps": self.ticks,
+                "horizonSteps": self.horizon,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            if "base" in cmd:
+                if self.ticks < self.turn_first_steps:
+                    # Pure in-place heading turn toward +X (yaw -0.6 -> 0.0)
+                    self.odom["yaw"] = min(0.0, self.odom["yaw"] + 0.12)
+                else:
+                    self.odom["x"] += self.step_dx
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.ticks += 1
+            self.t = float(t_target)
+            return self.t
+
+    # 1) horizon=50: even with max_steps=120, _drive_base MUST cap at max(8, int(50 * 0.25)) = 12 steps!
+    link50 = _SlowNavLink(horizon=50, step_dx=0.01)
+    rt50 = UniversalEgoRuntime(link50, body="maniskill3-fetch", out_dir=tmp_path / "nav_h50")
+    ok = rt50._drive_base(2.0, 0.0, 0.0, max_steps=120, avoid_obstacles=False)
+    assert ok is False
+    assert link50.ticks == 12
+
+    # 2) Slow cumulative progress (2.5mm/step < 4mm threshold per step, but 5mm over 2 steps!) MUST NOT false-stall!
+    link_slow = _SlowNavLink(horizon=500, step_dx=0.0025)
+    rt_slow = UniversalEgoRuntime(link_slow, body="maniskill3-fetch", out_dir=tmp_path / "nav_slow")
+    ok_slow = rt_slow._drive_base(0.04, 0.0, 0.0, max_steps=30, avoid_obstacles=False)
+    assert ok_slow is True
+    assert link_slow.ticks <= 15
+
+    # 3) Valid in-place heading turn on waypoint (0mm translation, decreasing heading error) MUST NOT false-stall!
+    link_turn = _SlowNavLink(horizon=500, step_dx=0.02, turn_first_steps=5)
+    rt_turn = UniversalEgoRuntime(link_turn, body="maniskill3-fetch", out_dir=tmp_path / "nav_turn")
+    ok_turn = rt_turn._drive_base(0.10, 0.0, 0.0, max_steps=25, avoid_obstacles=False)
+    assert ok_turn is True
+
+
+def test_round2_lever_summary_hint_and_dual_arm_envelope(tmp_path):
+    """Verify lever controls emit turn_on/turn_off/press hint (no misleading pick hint) and ALOHA reach >= 0.68m."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _MiniLink:
+        def __init__(self):
+            self.t = 0.0
+            self.odom = {"x": 0.15, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 1.02, "reach": 0.45, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            if "base" in cmd:
+                b = cmd["base"]
+                self.odom = {"x": float(b[0]), "y": float(b[1]), "yaw": float(b[2])}
+            for k in ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch"):
+                if k in cmd:
+                    self.joints[k] = float(cmd[k])
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    link = _MiniLink()
+    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "lever_hint")
+    faucet = _TrackedObject(
+        id="e:faucet", category="sink_faucet", categories={"sink_faucet": 0.92}, prompts=["faucet"],
+        prompt_scores={"faucet": 0.92}, center=np.array([0.8, 0.0, 1.02]),
+        size=np.array([0.14, 0.03, 0.09]), yaw=0.0, top_z=1.065, bottom_z=0.975,
+        interior_z=None, rim_z=None, color="silver", affordances=["pressable"],
+        confidence=0.92, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rt.objects["e:faucet"] = faucet
+    rec = rt._obj_to_summary(faucet, stamp=0.0)
+    assert "lever_actuatable" in rec["affordances"]
+    assert "openable" in rec["affordances"]
+    notes_low = rec.get("notes", "").lower()
+    assert "invoke skill 'pick'" not in notes_low
+    assert "turn_on" not in notes_low and "turn_off" not in notes_low
+    assert "skill 'open'" in notes_low and "'close'" in notes_low
+
+    # Simulate physical lever rotation on post-sweep reobserve (2nd reobserve call, after docking + sweep)
+    r2_n = {"n": 0}
+
+    def _move_faucet(run_vlm=False):
+        r2_n["n"] += 1
+        if r2_n["n"] >= 2:
+            faucet.center = np.array([0.80, 0.03, 1.02])
+
+    rt._safe_post_motion_reobserve = _move_faucet
+
+    # Even if planner still invokes 'pick' on fixed lever control, it routes cleanly to lever actuation!
+    rcpt = rt.predict("pick", {"target": "e:faucet"})
+    assert rcpt["feasible"] is True
+    res = rt.wait(rt.run(rcpt["id"])["id"], timeout=15.0)
+    assert res["state"] == "succeeded"
+    assert res["postcondition"].get("verified") is True
+    assert res["postcondition"].get("routed_from_pick") is True
+
+    # Dual-arm ALOHA-Agilex reach_max includes flange grasp_bias_m so valid 0.67m tabletop targets pass envelope
+    rt_aloha = UniversalEgoRuntime(_MiniLink(), body="robotwin-aloha-agilex", out_dir=tmp_path / "aloha_reach")
+    assert rt_aloha.spec.reach_max >= 0.68
+    assert rt_aloha._check_envelope(0.67, 0.78) == []
+
+
+def test_round3_turn_on_turn_off_press_advertised_and_dispatched(monkeypatch, tmp_path):
+    """Verify stock open/close route grounded lever controls to Cartesian lever actuation and verify motion honestly."""
+    monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
+    from steward.ego.server import ego_api
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _LeverLink:
+        def __init__(self):
+            self.t = 0.0
+            self.odom = {"x": 0.15, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 1.02, "reach": 0.45, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+
+        def identity(self):
+            return {"robotId": "robot-1", "embodiment": "robocasa-panda-omron"}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            if "base" in cmd:
+                b = cmd["base"]
+                self.odom = {"x": float(b[0]), "y": float(b[1]), "yaw": float(b[2])}
+            for k in ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch"):
+                if k in cmd:
+                    self.joints[k] = float(cmd[k])
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    link = _LeverLink()
+    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "r4_lever")
+    faucet = _TrackedObject(
+        id="e:faucet", category="sink_faucet", categories={"sink_faucet": 0.94}, prompts=["faucet handle"],
+        prompt_scores={"faucet handle": 0.94}, center=np.array([0.80, 0.0, 1.02]),
+        size=np.array([0.14, 0.03, 0.09]), yaw=0.0, top_z=1.065, bottom_z=0.975,
+        interior_z=None, rim_z=None, color="silver", affordances=["pressable"],
+        confidence=0.94, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rt.objects["e:faucet"] = faucet
+    api = ego_api(rt, port=0, robot_identity=link.identity())
+    api.start()
+    try:
+        ident = call("GET", f"{api.url}/ego/identity")
+        for sk in ("open", "close"):
+            assert sk in ident["skills"]
+            faucet.center = np.array([0.80, 0.0, 1.02])
+            sign = 1.0 if sk == "open" else -1.0
+            cnt = {"n": 0}
+
+            def _post_reobs(run_vlm=False, s=sign, c=cnt):
+                c["n"] += 1
+                if c["n"] >= 2:
+                    faucet.center = np.array([0.80, 0.03 * s, 1.02])
+
+            rt._safe_post_motion_reobserve = _post_reobs
+            rc = call("POST", f"{api.url}/ego/predict", {"skill": sk, "params": {"target": "e:faucet"}})
+            assert rc["feasible"] is True, f"predict({sk}) failed: {rc}"
+            assert rc["plan"].get("controlKind") == "lever"
+            assert rc["plan"].get("desiredState") == ("on" if sk == "open" else "off")
+            job = call("POST", f"{api.url}/skill/run", {"receipt": rc["id"]})
+            res = call("POST", f"{api.url}/skill/wait", {"job": job["id"], "timeoutS": 15.0})
+            assert res["state"] == "succeeded", f"{sk} failed: {res}"
+            assert res["postcondition"].get("verified") is True
+            assert res["postcondition"].get("controlKind") == "lever"
+    finally:
+        api.stop()
+
+
+def test_round3_bimanual_handover_releases_source_gripper_and_transfers_ownership(monkeypatch, tmp_path):
+    """When receiving arm picks an object held by the opposite arm, handover closes receiver, opens source, and transfers ownership."""
+    monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
+    from steward.ego.universal_runtime import _TrackedObject
+
+    port = _MockDualArmPort(
+        "robotwin-aloha-agilex",
+        mode="tcp",
+        close_holds_by_arm={"right": (0.45, -0.05, 0.82), "left": (0.45, -0.05, 0.90)},
+    )
+    url = port.start()
+    try:
+        from steward.cli import _start_ego
+        runtime, api = _start_ego(url, 0, tmp_path / "r3_handover", body="robotwin-aloha-agilex")
+        try:
+            pts, _ = _box_points_grid((0.45, -0.05, 0.82), (0.045, 0.045, 0.045), step=0.01)
+            runtime.objects["e:cube"] = _TrackedObject(
+                id="e:cube", category="cube", categories={"cube": 0.95}, prompts=["cube"],
+                prompt_scores={"cube": 0.95}, center=np.array([0.45, -0.05, 0.82], float),
+                size=np.array([0.045, 0.045, 0.045], float), yaw=0.0,
+                top_z=0.8425, bottom_z=0.7975, interior_z=None, rim_z=None, color="red",
+                affordances=["graspable"], confidence=0.95, uncertainty_m=0.01,
+                last_seen=0.0, points=pts,
+            )
+
+            # 1) Right arm picks e:cube
+            rc1 = call("POST", f"{api.url}/ego/predict", {"skill": "pick", "params": {"target": "e:cube", "arm": "R"}})
+            assert rc1["feasible"] is True and rc1["plan"]["arm"] == "right"
+            j1 = call("POST", f"{api.url}/skill/run", {"receipt": rc1["id"]})
+            res1 = call("POST", f"{api.url}/skill/wait", {"job": j1["id"], "timeoutS": 15.0})
+            assert res1["state"] == "succeeded"
+            assert runtime.holding_right == "e:cube" and runtime.holding_left is None
+
+            # Update left hold point to match right arm's live lifted TCP for handover
+            r_tcp = runtime._tcp_map_pos(arm="right")
+            port.close_holds_by_arm["left"] = (float(r_tcp[0]), float(r_tcp[1]), float(r_tcp[2]))
+
+            # 2) Left arm picks the SAME object e:cube -> triggers bimanual handover!
+            cmd_idx = len(port.commands)
+            rc2 = call("POST", f"{api.url}/ego/predict", {"skill": "pick", "params": {"target": "e:cube", "arm": "L"}})
+            assert rc2["feasible"] is True
+            assert rc2["plan"].get("handoverFrom") == "right"
+            j2 = call("POST", f"{api.url}/skill/run", {"receipt": rc2["id"]})
+            res2 = call("POST", f"{api.url}/skill/wait", {"job": j2["id"], "timeoutS": 15.0})
+            assert res2["state"] == "succeeded", f"handover failed: {res2}"
+            assert res2["postcondition"].get("handover") is True
+            assert res2["postcondition"].get("handoverFrom") == "right"
+            assert res2["postcondition"].get("arm") == "left"
+            assert runtime.holding_left == "e:cube" and runtime.holding_right is None
+
+            # Verify sequence: left gripper closed BEFORE right gripper opened!
+            cmds_ho = port.commands[cmd_idx:]
+            left_close_i = next(i for i, c in enumerate(cmds_ho) if c.get("gripper_left") == "close")
+            right_open_i = next(i for i, c in enumerate(cmds_ho) if c.get("gripper_right") == "open")
+            assert left_close_i < right_open_i
+        finally:
+            api.stop()
+    finally:
+        port.stop()
+
+
+def test_round3_real_port_steps_delta_budget_caps_short_horizon_env(tmp_path):
+    """Short-horizon env (horizon=50) where each clock tick burns 3 real sim steps must abort before 50-step exhaustion."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _MultiStepPortLink:
+        def __init__(self, horizon: int = 50, substeps_per_tick: int = 3):
+            self.horizon = horizon
+            self.substeps_per_tick = substeps_per_tick
+            self.steps = 0
+            self.t = 0.0
+            self.odom = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 0.90, "reach": 0.45, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+
+        def identity(self):
+            return {"robotId": "robot-1", "embodiment": "maniskill3-fetch", "horizonSteps": self.horizon}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "steps": self.steps,
+                "horizonSteps": self.horizon,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            # Move only slightly each command so pick keeps trying without reaching goal
+            if "base" in cmd:
+                self.odom["x"] += 0.015
+            return {"ok": True, "t": self.t, "steps": self.steps}
+
+        def wait_until(self, t_target):
+            self.steps += self.substeps_per_tick
+            self.t = float(t_target)
+            if self.steps >= self.horizon:
+                raise RuntimeError(f"episode over at step {self.steps} (horizon {self.horizon})")
+            return self.t
+
+    link = _MultiStepPortLink(horizon=50, substeps_per_tick=3)
+    rt = UniversalEgoRuntime(link, body="maniskill3-fetch", out_dir=tmp_path / "r3_steps_cap")
+    rt.objects["e:cube"] = _TrackedObject(
+        id="e:cube", category="cube", categories={"cube": 0.95}, prompts=["cube"],
+        prompt_scores={"cube": 0.95}, center=np.array([1.20, 0.0, 0.92], float),
+        size=np.array([0.04, 0.04, 0.04], float), yaw=0.0,
+        top_z=0.94, bottom_z=0.90, interior_z=None, rim_z=None, color="blue",
+        affordances=["graspable"], confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rcpt = rt.predict("pick", {"target": "e:cube"})
+    assert rcpt["feasible"] is True
+    res = rt.wait(rt.run(rcpt["id"])["id"], timeout=15.0)
+    assert res["state"] == "failed"
+    assert res["postcondition"].get("budget_exceeded") is True
+    # Cap for horizon=50 manipulation stops well before 50-step episode exhaustion
+    assert res["postcondition"].get("port_steps_delta", 0) >= 20
+    assert link.steps < 40, f"burned {link.steps}/50 real steps; real sim-step cap failed to stop early"
+
+
+def test_round4_drawer_close_drift_guard_and_protrusion_check(tmp_path):
+    """Verify drawer close rejects >9cm lateral handle drift across refreshes and reports remaining protrusion."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _DrawerLink:
+        def __init__(self):
+            self.t = 0.0
+            self.odom = {"x": 2.30, "y": -0.90, "yaw": 0.0}
+            self.joints = {"lift": 0.82, "reach": 0.40, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+            self.cmds: list[dict] = []
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "closed", "holding": False},
+            }
+
+        def command(self, cmd):
+            self.cmds.append(dict(cmd))
+            if "base" in cmd:
+                b = cmd["base"]
+                self.odom = {"x": float(b[0]), "y": float(b[1]), "yaw": float(b[2])}
+            for k in ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch"):
+                if k in cmd:
+                    self.joints[k] = float(cmd[k])
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    link = _DrawerLink()
+    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "r4_drawer_drift")
+    rng = np.random.default_rng(11)
+    # Cabinet housing front plane at x=3.18 (normal points -X toward robot)
+    cab_pts = np.column_stack([rng.uniform(3.18, 3.60, 40), rng.uniform(-1.30, -0.50, 40), rng.uniform(0.60, 0.92, 40)])
+    # Drawer protruding 12cm past cabinet face (front at x=3.06 along -X normal)
+    drw_pts = np.column_stack([rng.uniform(3.05, 3.25, 30), rng.uniform(-1.05, -0.75, 30), rng.uniform(0.75, 0.88, 30)])
+    cab = _TrackedObject(
+        id="e:cab", category="cabinet", categories={"cabinet": 0.95}, prompts=["cabinet"],
+        prompt_scores={"cabinet": 0.95}, center=np.array([3.38, -0.90, 0.76]),
+        size=np.array([0.45, 0.80, 0.32]), yaw=0.0, top_z=0.92, bottom_z=0.60,
+        interior_z=None, rim_z=None, color="brown", affordances=["openable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0, points=cab_pts, front_normal=(-1.0, 0.0),
+    )
+    drw = _TrackedObject(
+        id="e:drawer", category="drawer", categories={"drawer": 0.95}, prompts=["drawer"],
+        prompt_scores={"drawer": 0.95}, center=np.array([3.15, -0.90, 0.82]),
+        size=np.array([0.22, 0.30, 0.13]), yaw=0.0, top_z=0.88, bottom_z=0.75,
+        interior_z=None, rim_z=None, color="brown", affordances=["openable"],
+        confidence=0.95, uncertainty_m=0.01, last_seen=0.0, points=drw_pts, front_normal=(-1.0, 0.0),
+    )
+    rt.objects["e:cab"] = cab
+    rt.objects["e:drawer"] = drw
+
+    # Simulate perception refresh drifting drawer handle 16cm laterally (y: -0.90 -> -0.74) onto an adjacent drawer
+    orig_resolve = rt._resolve_open_handle
+    calls = {"n": 0}
+
+    def _drifting_resolve(obj, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return (3.06, -0.90, 0.82, -1.0, 0.0)
+        return (3.06, -0.74, 0.82, -1.0, 0.0)
+
+    rt._resolve_open_handle = _drifting_resolve
+    rcpt = rt.predict("close", {"target": "e:drawer"})
+    assert rcpt["feasible"] is True
+    calls["n"] = 0
+    res = rt.wait(rt.run(rcpt["id"])["id"], timeout=15.0)
+    assert res["state"] == "succeeded"
+    # Log must show poke at anchored y=-0.900, NOT drifted y=-0.740
+    joined_log = "\n".join(res.get("log", []))
+    assert "-0.900" in joined_log and "-0.740" not in joined_log
+    # Drawer still protruding past cabinet face -> partial_warning=True and remaining_protrusion_m > 0.045
+    assert res["postcondition"].get("partial_warning") is True
+    assert res["postcondition"].get("remaining_protrusion_m", 0.0) > 0.045
+    rt._resolve_open_handle = orig_resolve
+
+
+def test_round4_maniskill3_wait_until_checks_episode_end_before_idle_fastforward():
+    """Verify ManiSkill3Port.wait_until raises EpisodeOver on horizon/truncation even when robot is idle."""
+    import importlib.util
+    import types
+
+    port_path = Path(__file__).resolve().parents[1] / "benchmarks" / "robot_ports" / "maniskill3_port.py"
+    ports_dir = str(port_path.parent)
+    if ports_dir not in sys.path:
+        sys.path.insert(0, ports_dir)
+    spec = importlib.util.spec_from_file_location("_ms3_port_test_mod", str(port_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    bot = mod.ManiSkill3Port.__new__(mod.ManiSkill3Port)
+    bot.is_fetch = True
+    bot.is_g1 = False
+    bot.steps = 50
+    bot.max_steps = 50
+    bot.success_step = None
+    bot.terminated = False
+    bot.truncated = True
+    bot.t = 2.5
+    bot._toff = 0.0
+    bot.u = types.SimpleNamespace(control_freq=20.0)
+    bot._moving = lambda: False
+    bot._dump = lambda: None
+    bot._sim_time = lambda: bot.t + bot._toff
+
+    with pytest.raises(mod.lb.EpisodeOver):
+        bot.wait_until(None, 0.5, 5.0)
+
+
+def test_round5_dual_arm_no_grid_warp_and_midline_handover(tmp_path):
+    """Dual-arm Cartesian targets must never warp onto a 1D GridArm line, and handover must stage at midline and verify receiver grasp before opening donor."""
+    import types
+    from steward.ego.universal_runtime import _SkillJob, _TrackedObject
+
+    class _DualLink:
+        def __init__(self):
+            self.t = 0.0
+            self.tcps = {
+                "left": [0.05, 0.30, 0.80],
+                "right": [0.22, -0.26, 0.82],
+            }
+            self.grippers = {
+                "left": {"state": "open", "holding": False},
+                "right": {"state": "closed", "holding": True},
+            }
+            self.calls: list[tuple[str, str, object]] = []
+            self.receiver_grasp_succeeds = False
+
+        def identity(self):
+            return {"robotId": "aloha-1", "embodiment": "robotwin-aloha-agilex"}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+                "joints": {},
+                "tcp_left": {"position": list(self.tcps["left"]), "orientation": [1.0, 0.0, 0.0, 0.0]},
+                "tcp_right": {"position": list(self.tcps["right"]), "orientation": [1.0, 0.0, 0.0, 0.0]},
+                "gripper_left": dict(self.grippers["left"]),
+                "gripper_right": dict(self.grippers["right"]),
+            }
+
+        def command(self, cmd):
+            for side in ("left", "right"):
+                if f"tcp_{side}" in cmd:
+                    pos = cmd[f"tcp_{side}"].get("position", cmd[f"tcp_{side}"])
+                    self.tcps[side] = [float(pos[0]), float(pos[1]), float(pos[2])]
+                    self.calls.append(("move", side, tuple(round(v, 3) for v in self.tcps[side])))
+                if f"gripper_{side}" in cmd:
+                    st = cmd[f"gripper_{side}"]
+                    self.grippers[side]["state"] = st
+                    if st == "open":
+                        self.grippers[side]["holding"] = False
+                    elif side == "left":
+                        self.grippers[side]["holding"] = self.receiver_grasp_succeeds
+                    self.calls.append(("grip", side, st))
+            return {"ok": True}
+
+        def wait_until(self, t_target=0.05):
+            self.t = max(self.t + 0.04, float(t_target))
+            return self.t
+
+    link = _DualLink()
+    rt = UniversalEgoRuntime(link, body="robotwin-aloha-agilex", out_dir=tmp_path / "aloha_r5")
+
+    # 1) Even if grid_arm is present and reports unreachable, dual-arm _reachable_lift_target must NOT warp XY 79cm
+    rt.spec = types.SimpleNamespace(
+        **{
+            **rt.spec.__dict__,
+            "grid_arm": types.SimpleNamespace(
+                reachable=lambda l, r, **kw: False,
+                axes={"reach": [0.58], "lift": [0.08]},
+            ),
+        }
+    )
+    rx, ry, rz = rt._reachable_lift_target(0.047, -0.109, 0.78, arm="left")
+    assert abs(rx - 0.047) < 1e-6 and abs(ry - (-0.109)) < 1e-6
+
+    # 2) Handover must ALWAYS move donor (right) to midline (y ~ 0) BEFORE moving receiver (left),
+    # and if receiver grasp fails, donor must NOT be opened!
+    rt.objects["e:1"] = _TrackedObject(
+        id="e:1",
+        category="cube",
+        categories={"cube": 0.95},
+        prompts=["cube"],
+        prompt_scores={"cube": 0.95},
+        center=np.array([0.22, -0.26, 0.82]),
+        size=np.array([0.05, 0.05, 0.05]),
+        yaw=0.0,
+        top_z=0.845,
+        bottom_z=0.795,
+        interior_z=None,
+        rim_z=None,
+        color="red",
+        affordances=["graspable"],
+        confidence=0.95,
+        uncertainty_m=0.01,
+        last_seen=0.0,
+    )
+    rt.holding_right = "e:1"
+    rt.gripper_states["right"] = {"state": "closed", "holding": True}
+    rt.gripper_states["left"] = {"state": "open", "holding": False}
+    rt._safe_post_motion_reobserve = lambda **kw: None
+
+    move_log: list[tuple[str, float, float, float]] = []
+
+    def _fake_move_xyz(tx, ty, tz, *, arm=None, **kw):
+        side = rt._canon_arm(arm)
+        link.tcps[side] = [float(tx), float(ty), float(tz)]
+        move_log.append((side, float(tx), float(ty), float(tz)))
+        return True, False
+
+    rt._move_world_xyz = _fake_move_xyz
+    grip_log: list[tuple[str, str]] = []
+
+    def _fake_set_grip(state, *, arm=None, **kw):
+        side = rt._canon_arm(arm)
+        grip_log.append((side, state))
+        link.grippers[side]["state"] = state
+        if state == "open":
+            link.grippers[side]["holding"] = False
+        elif side == "left":
+            link.grippers[side]["holding"] = link.receiver_grasp_succeeds
+        rt.gripper_states[side] = dict(link.grippers[side])
+        return dict(link.grippers[side])
+
+    rt._set_gripper = _fake_set_grip
+
+    job_fail = _SkillJob(id="j1", skill="pick", receipt="r1")
+    rt._execute_bimanual_handover(job_fail, "e:1", "right", "left", np.array([0.22, -0.26, 0.82]))
+    assert job_fail.state == "failed"
+    assert job_fail.postcondition.get("donorRetained") is True
+    # First move MUST be donor (right) moving to midline (y ≈ 0) before any receiver (left) move
+    assert move_log[0][0] == "right"
+    assert abs(move_log[0][2]) < 0.05
+    # Donor (right) was NEVER opened because receiver did not establish grasp!
+    assert ("right", "open") not in grip_log
+
+
+def test_round5_close_drawer_signed_displacement_and_unverified_protrusion(tmp_path):
+    """CloseDrawer must use signed inward motion along -normal (rejecting lateral jumps) and return None when protrusion evidence is missing."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _MiniLink:
+        def identity(self):
+            return {"robotId": "r1", "embodiment": "robocasa-panda-omron"}
+
+        def proprioception(self):
+            return {"stamp": 0.0, "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0}, "joints": {}, "gripper": {"state": "open"}}
+
+    rt = UniversalEgoRuntime(_MiniLink(), body="robocasa-panda-omron", out_dir=tmp_path / "drawer_r5")
+    n_vec = np.array([-1.0, 0.0], float)  # drawer opens toward -x, closes inward toward +x
+    before_pos = np.array([3.08, -0.90, 0.82], float)
+
+    # Case A: Lateral patch jump of 0.174m along +y (zero inward motion along +x) -> must report 0.0!
+    pts_lat = np.array([[3.08, -0.726 + 0.005 * i, 0.82] for i in range(8)], float)
+    rt.objects["e:6"] = _TrackedObject(
+        id="e:6",
+        category="drawer",
+        categories={"drawer": 0.95},
+        prompts=["drawer"],
+        prompt_scores={"drawer": 0.95},
+        center=np.array([3.08, -0.726, 0.82], float),
+        size=np.array([0.20, 0.30, 0.15], float),
+        yaw=0.0,
+        top_z=0.90,
+        bottom_z=0.74,
+        interior_z=None,
+        rim_z=None,
+        color="wood",
+        affordances=["openable"],
+        confidence=0.95,
+        uncertainty_m=0.01,
+        last_seen=0.0,
+        points=pts_lat,
+    )
+    disp_lat = rt._measure_articulation_disp(
+        "e:6", before_pos, n_vec, is_open=False, cat="drawer",
+        before_front_p=float(np.percentile(pts_lat[:, :2] @ n_vec, 95)),
+        before_med_p=float(np.percentile(pts_lat[:, :2] @ n_vec, 50)),
+    )
+    assert disp_lat == 0.0
+
+    # Missing nearby housing plane -> protrusion MUST be None (unverified), NEVER 0.0!
+    assert rt._measure_drawer_protrusion_for("e:6", n_vec, cat="drawer") is None
+
+    # Case B: Genuine signed inward motion of 0.14m along -n_vec (+x) -> accepted!
+    pts_in = np.array([[3.22, -0.90 + 0.005 * i, 0.82] for i in range(8)], float)
+    rt.objects["e:6"].center = np.array([3.22, -0.90, 0.82], float)
+    rt.objects["e:6"].points = pts_in
+    disp_in = rt._measure_articulation_disp(
+        "e:6", before_pos, n_vec, is_open=False, cat="drawer",
+        before_front_p=float(np.percentile(pts_lat[:, :2] @ n_vec, 95)),
+        before_med_p=float(np.percentile(pts_lat[:, :2] @ n_vec, 50)),
+    )
+    assert disp_in >= 0.135
+
+
+def test_round5_move_planar_pose_exhausted_returns_reached_false(tmp_path):
+    """_move_planar_pose must return reached=False when final waypoint exhausts max_steps_per_wp without reaching tol."""
+
+    class _SlowLink:
+        def __init__(self):
+            self.t = 0.0
+            self.reach = 0.25
+
+        def identity(self):
+            return {"robotId": "r1", "embodiment": "robocasa-panda-omron"}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+                "joints": {"lift": 0.85, "reach": self.reach, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0},
+                "gripper": {"state": "open"},
+            }
+
+        def command(self, cmd):
+            return {"ok": True}
+
+        def wait_until(self, t_target=0.04):
+            self.t = max(self.t + 0.04, float(t_target))
+            # Moves tiny amount each step (does not stall, but never reaches 0.55 within 4 ticks)
+            self.reach += 0.005
+            return self.t
+
+    link = _SlowLink()
+    rt = UniversalEgoRuntime(link, body="robocasa-panda-omron", out_dir=tmp_path / "move_r5")
+    reached, contact_stopped = rt._move_planar_pose(0.0, 0.55, 0.85, tol=0.015, step_m=0.50, max_steps_per_wp=4)
+    assert contact_stopped is False
+    assert reached is False
+
+
+def test_round5_lever_target_filters_robot_gripper_contamination(tmp_path):
+    """_resolve_lever_target must exclude candidate points within 0.06m of the robot's live gripper FK position."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _LeverFiltLink:
+        def identity(self):
+            return {"robotId": "r1", "embodiment": "robocasa-panda-omron"}
+
+        def proprioception(self):
+            return {
+                "stamp": 0.0,
+                "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+                "joints": {"lift": 0.99, "reach": 0.40, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0},
+                "gripper": {"state": "closed"},
+            }
+
+    rt = UniversalEgoRuntime(_LeverFiltLink(), body="robocasa-panda-omron", out_dir=tmp_path / "lever_r5")
+    live_tcp = np.array([0.40, 0.00, 0.99], float)
+    rt._tcp_map_pos = lambda header=None, arm=None: live_tcp.copy()
+
+    # Mix 6 contaminated points right on the robot gripper with 6 real faucet lever points 20cm away
+    gripper_pts = np.array([[0.40 + 0.005 * i, 0.00, 0.99] for i in range(6)], float)
+    lever_pts = np.array([[0.62, 0.04 + 0.005 * i, 0.98] for i in range(6)], float)
+    obj = _TrackedObject(
+        id="e:15",
+        category="faucet",
+        categories={"faucet": 0.95},
+        prompts=["faucet"],
+        prompt_scores={"faucet": 0.95},
+        center=np.array([0.42, 0.00, 0.99], float),  # contaminated centroid near gripper!
+        size=np.array([0.12, 0.10, 0.10], float),
+        yaw=0.0,
+        top_z=1.03,
+        bottom_z=0.93,
+        interior_z=None,
+        rim_z=None,
+        color="silver",
+        affordances=["pressable"],
+        confidence=0.95,
+        uncertainty_m=0.01,
+        last_seen=0.0,
+        points=np.vstack([gripper_pts, lever_pts]),
+    )
+    hx, hy, hz, _, _ = rt._resolve_lever_target(obj)
+    # Resolved target must be on the real lever (~0.62, 0.05), NOT near the gripper (0.40, 0.00)!
+    assert math.hypot(hx - live_tcp[0], hy - live_tcp[1]) > 0.15
+    assert abs(hx - 0.62) < 0.03
+
+
+def test_round5_maniskill3_g1_kinematics_prefers_head_camera():
+    """ManiSkill3Port.kinematics() must use head_camera as reference_camera when present to match kinematics.reference_camera()."""
+    import importlib.util
+
+    port_path = Path(__file__).resolve().parents[1] / "benchmarks" / "robot_ports" / "maniskill3_port.py"
+    ports_dir = str(port_path.parent)
+    if ports_dir not in sys.path:
+        sys.path.insert(0, ports_dir)
+    spec = importlib.util.spec_from_file_location("_ms3_port_kin_test_mod", str(port_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    bot = mod.ManiSkill3Port.__new__(mod.ManiSkill3Port)
+    bot.cameras = {"base_camera": (128, 128), "head_camera": (128, 128)}
+    bot._cam_pose = lambda c: np.eye(4, dtype=float)
+    bot._sim_time = lambda: 1.0
+    bot.joints = lambda: {"torso_joint": 0.0}
+
+    pkt = bot.kinematics()
+    assert pkt["reference_camera"] == "head_camera"
+    assert "head_camera" in pkt["views"] and "base_camera" in pkt["views"]
+
+
+def test_round6_atomic_sensor_endpoints_depth_patch_color_blobs_and_pixel_to_3d(tmp_path):
+    """Verify POST /ego/depth-patch, POST /ego/color-blobs, and normalized POST /ego/pixel-to-3d over HTTP."""
+    from steward.ego.server import ego_api
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        runtime = UniversalEgoRuntime(link, out_dir=tmp_path / "r6_sensors", body="maniskill3-fetch")
+        api = ego_api(runtime, port=0)
+        api.start()
+        try:
+            assert runtime._ego_api_url == api.url
+            h, w, fovy = 128, 128, 60.0
+            rgb = np.full((h, w, 3), 120, dtype=np.uint8)  # gray neutral background
+            depth = np.full((h, w), 1.40, dtype=np.float32)
+
+            # Paint two salient blobs: red block (u=30..50, v=40..60, depth=1.10) and blue block (u=80..96, v=50..66, depth=0.95)
+            rgb[40:60, 30:50] = (230, 30, 30)
+            depth[40:60, 30:50] = 1.10
+            rgb[50:66, 80:96] = (30, 50, 235)
+            depth[50:66, 80:96] = 0.95
+            # Invalid depth patch in top-left corner
+            depth[0:10, 0:10] = float("nan")
+
+            runtime._last_rgbd["fetch_head"] = {
+                "rgb": rgb,
+                "depth": depth,
+                "fovy": fovy,
+                "header": {"stamp": 0.0, "odometry": dict(port.odometry), "joints": dict(port.joints)},
+            }
+
+            # 1) pixel-to-3d supports normalized [0, 1] coords
+            p_norm = call("POST", f"{api.url}/ego/pixel-to-3d", {"camera": "head_camera", "u": 0.5, "v": 0.5, "refresh": False})
+            assert p_norm["ok"] is True
+            assert p_norm["pixel"] == [64, 64]
+            assert p_norm["xyz_world"] == p_norm["point_map"]
+            assert abs(p_norm["depth_m"] - 1.40) < 1e-3
+
+            # 2) depth-patch returns valid, depth_m, xyz_world, unit normal_world facing camera, and rgb_mean
+            dp = call("POST", f"{api.url}/ego/depth-patch", {"camera": "fetch_head", "u": 40, "v": 50, "radius_px": 5, "refresh": False})
+            assert dp["ok"] is True and dp["valid"] is True
+            assert abs(dp["depth_m"] - 1.10) < 1e-3
+            assert len(dp["xyz_world"]) == 3
+            assert len(dp["normal_world"]) == 3
+            assert abs(np.linalg.norm(dp["normal_world"]) - 1.0) < 1e-2
+            assert dp["rgb_mean"][0] > 200 and dp["rgb_mean"][1] < 50
+
+            # Invalid depth patch returns valid=False cleanly
+            dp_bad = call("POST", f"{api.url}/ego/depth-patch", {"camera": "fetch_head", "u": 4, "v": 4, "radius_px": 3, "refresh": False})
+            assert dp_bad["ok"] is False and dp_bad["valid"] is False
+
+            # 3) color-blobs segments both salient colored blobs (ignoring gray background) and projects median depth to 3D
+            cb = call("POST", f"{api.url}/ego/color-blobs", {"camera": "head_camera", "min_saturation": 0.35, "min_area_px": 15, "top_k": 8, "refresh": False})
+            assert cb["ok"] is True
+            assert len(cb["blobs"]) == 2
+            # Largest blob first: red 20x20=400px, then blue 16x16=256px
+            b0, b1 = cb["blobs"][0], cb["blobs"][1]
+            assert b0["area_px"] == 400 and abs(b0["depth_m"] - 1.10) < 1e-3 and len(b0["xyz_world"]) == 3
+            assert b0["rgb"][0] > 200 and b0["hsv"][1] > 0.7
+            assert b1["area_px"] == 256 and abs(b1["depth_m"] - 0.95) < 1e-3 and len(b1["xyz_world"]) == 3
+
+            # Hue filter with wrap-around red range (340..20 deg) isolates only the red blob
+            cb_red = call("POST", f"{api.url}/ego/color-blobs", {
+                "camera": "fetch_head", "min_saturation": 0.35, "min_area_px": 15,
+                "hue_min": 340, "hue_max": 20, "refresh": False,
+            })
+            assert cb_red["ok"] is True and len(cb_red["blobs"]) == 1
+            assert cb_red["blobs"][0]["area_px"] == 400
+        finally:
+            api.stop()
+            runtime.stop()
+    finally:
+        port.stop()
+
+
+def test_round6_atomic_motion_endpoints_move_tcp_gripper_and_base_delta(tmp_path):
+    """Verify POST /ego/move-tcp-delta (dxyz/target_xyz), POST /ego/gripper, and POST /ego/base-delta (mobile + fixed)."""
+    from steward.ego.server import ego_api
+    from steward.net import HttpError
+
+    # 1) Mobile-base robot (Fetch)
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        runtime = UniversalEgoRuntime(link, out_dir=tmp_path / "r6_motion_mobile", body="maniskill3-fetch")
+        api = ego_api(runtime, port=0)
+        api.start()
+        try:
+            port.joints["lift"] = 0.85
+            port.joints["reach"] = 0.50
+            port.target_joints = dict(port.joints)
+
+            # move-tcp-delta with dxyz returns reached, holding, steps
+            mv1 = call("POST", f"{api.url}/ego/move-tcp-delta", {"dxyz": [0.04, 0.0, 0.03], "arm": "auto"})
+            assert mv1["ok"] is True and mv1["reached"] is True
+            assert isinstance(mv1["holding"], bool) and isinstance(mv1["steps"], int)
+            assert abs(mv1["delta_achieved"][0] - 0.04) <= 0.015
+
+            # move-tcp-delta with target_xyz (small step reaches target)
+            t_goal = [mv1["tcp_after"][0] + 0.03, mv1["tcp_after"][1], mv1["tcp_after"][2] + 0.02]
+            mv2 = call("POST", f"{api.url}/ego/move-tcp-delta", {"target_xyz": t_goal})
+            assert mv2["ok"] is True and mv2["reached"] is True
+            assert abs(mv2["tcp_after"][0] - t_goal[0]) <= 0.02
+
+            # gripper open/close works and invalid action raises 409
+            g_close = call("POST", f"{api.url}/ego/gripper", {"action": "close"})
+            assert g_close["ok"] is True and g_close["action"] == "close" and len(g_close["tcp"]) == 3
+            g_open = call("POST", f"{api.url}/ego/gripper", {"action": "open"})
+            assert g_open["ok"] is True and g_open["action"] == "open" and g_open["holding"] is False
+            with pytest.raises(HttpError) as bad_g:
+                call("POST", f"{api.url}/ego/gripper", {"action": "toggle"})
+            assert bad_g.value.status == 409
+
+            # base-delta drives mobile base and clamps oversized dx/dyaw to safe bounds (<=0.35m, <=0.8rad)
+            b_res = call("POST", f"{api.url}/ego/base-delta", {"dx": 0.90, "dy": 0.0, "dyaw": 2.0})
+            assert b_res["ok"] is True and b_res["stalled"] is False
+            assert abs(b_res["delta_applied"][0] - 0.35) < 1e-3
+            assert abs(b_res["delta_applied"][2] - 0.8) < 1e-3
+            assert b_res["base_after"][0] - b_res["base_before"][0] > 0.25
+        finally:
+            api.stop()
+            runtime.stop()
+    finally:
+        port.stop()
+
+    # 2) Fixed-base robot returns {ok: False, reason: "fixed_base"} on /ego/base-delta
+    port_fixed = _MockRobotPort("vlabench-franka", [("head_camera", 128, 128, 60.0)], [])
+    rf_url = port_fixed.start()
+    try:
+        link_f = DirectRobotLink(rf_url)
+        rt_f = UniversalEgoRuntime(link_f, out_dir=tmp_path / "r6_motion_fixed", body="vlabench-franka")
+        api_f = ego_api(rt_f, port=0)
+        api_f.start()
+        try:
+            assert rt_f.fixed_base is True
+            fb = call("POST", f"{api_f.url}/ego/base-delta", {"dx": 0.1, "dy": 0.0, "dyaw": 0.0})
+            assert fb["ok"] is False and fb["reason"] == "fixed_base" and fb["stalled"] is False
+        finally:
+            api_f.stop()
+            rt_f.stop()
+    finally:
+        port_fixed.stop()
+
+
+def test_round6_atomic_api_discovery_hint_only_on_failure_or_missing_targets(tmp_path):
+    """Verify atomicApi hint appears ONLY when a skill fails or perception has missing/ungrounded targets."""
+    from steward.ego.server import ego_api
+    from steward.ego.universal_runtime import _SkillJob, _TrackedObject
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r6_hint", body="maniskill3-fetch")
+        api = ego_api(rt, port=0)
+        api.start()
+        try:
+            # 1) Empty objects -> summary includes atomicApi hint with live baseUrl and all 6 endpoints
+            s_empty = call("GET", f"{api.url}/ego/summary")
+            assert "atomicApi" in s_empty
+            assert s_empty["atomicApi"]["baseUrl"] == api.url
+            for ep in (
+                "POST /ego/depth-patch",
+                "POST /ego/color-blobs",
+                "POST /ego/pixel-to-3d",
+                "POST /ego/move-tcp-delta",
+                "POST /ego/gripper",
+                "POST /ego/base-delta",
+            ):
+                assert ep in s_empty["atomicApi"]["endpoints"]
+
+            # 2) Grounded object + succeeded job -> NO atomicApi hint in summary, /skill/status, or /skill/wait
+            rt.objects["e:1"] = _TrackedObject(
+                id="e:1", category="mug", categories={"mug": 0.95},
+                prompts=["mug"], prompt_scores={"mug": 0.95},
+                center=np.array([0.8, 0.0, 0.9], float), size=np.array([0.08, 0.08, 0.10], float),
+                yaw=0.0, top_z=0.95, bottom_z=0.85, interior_z=None, rim_z=None,
+                color="red", affordances=["graspable"], confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+            )
+            ok_job = _SkillJob(id="job-ok", skill="pick", receipt="r-1", state="succeeded", message="done")
+            ok_job.done.set()
+            rt.jobs["job-ok"] = ok_job
+            rt.current_job = ok_job
+
+            s_ok = call("GET", f"{api.url}/ego/summary")
+            assert "atomicApi" not in s_ok
+            st_ok = call("GET", f"{api.url}/skill/status?job=job-ok")
+            assert "atomicApi" not in st_ok
+            wt_ok = call("POST", f"{api.url}/skill/wait", {"job": "job-ok", "timeoutS": 1.0})
+            assert "atomicApi" not in wt_ok
+
+            # 3) Failed skill job -> gated on consecutive failures >= 2
+            fail_job = _SkillJob(id="job-fail", skill="pick", receipt="r-2", state="failed", message="grasp missed")
+            fail_job.done.set()
+            rt.jobs["job-fail"] = fail_job
+            rt.current_job = fail_job
+
+            rt._consecutive_skill_failures = 1
+            assert "atomicApi" not in call("GET", f"{api.url}/skill/status?job=job-fail")
+            assert "atomicApi" not in call("POST", f"{api.url}/skill/wait", {"job": "job-fail", "timeoutS": 1.0})
+            assert "atomicApi" not in call("GET", f"{api.url}/ego/summary")
+
+            rt._consecutive_skill_failures = 2
+            st_fail = call("GET", f"{api.url}/skill/status?job=job-fail")
+            assert st_fail["atomicApi"]["baseUrl"] == api.url
+            wt_fail = call("POST", f"{api.url}/skill/wait", {"job": "job-fail", "timeoutS": 1.0})
+            assert wt_fail["atomicApi"]["baseUrl"] == api.url
+            s_fail = call("GET", f"{api.url}/ego/summary")
+            assert s_fail["atomicApi"]["baseUrl"] == api.url
+
+            # 4) /ego/observe with objects present -> omits atomicApi even with ungrounded prompt; empty objects -> includes atomicApi
+            rt.current_job = ok_job
+            rt._consecutive_skill_failures = 0
+            rt._refresh_perception = lambda **kw: {"t": 0.0, "visible": [{"id": "e:1"}], "objects": [{"id": "e:1", "category": "mug"}]}
+            obs_with_objs = call("POST", f"{api.url}/ego/observe", {"prompts": ["nonexistent_gizmo"]})
+            assert "atomicApi" not in obs_with_objs
+            rt.objects.clear()
+            rt._refresh_perception = lambda **kw: {"t": 0.0, "visible": [], "objects": []}
+            obs_empty = call("POST", f"{api.url}/ego/observe", {"prompts": ["mug"]})
+            assert "atomicApi" in obs_empty and obs_empty["atomicApi"]["baseUrl"] == api.url
+        finally:
+            api.stop()
+            rt.stop()
+    finally:
+        port.stop()
+
+
+def test_round7_atomic_api_delivered_via_dsh_whitelisted_fields(tmp_path):
+    """Verify atomicApi is delivered inside dsh-whitelisted job.postcondition, job.message, and ego_state alerts."""
+    from steward.ego.server import ego_api
+    from steward.ego.universal_runtime import _SkillJob, _TrackedObject
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r7_whitelisted", body="maniskill3-fetch")
+        api = ego_api(rt, port=0)
+        api.start()
+        try:
+            rt.objects["e:1"] = _TrackedObject(
+                id="e:1", category="mug", categories={"mug": 0.95},
+                prompts=["mug"], prompt_scores={"mug": 0.95},
+                center=np.array([0.8, 0.0, 0.9], float), size=np.array([0.08, 0.08, 0.10], float),
+                yaw=0.0, top_z=0.95, bottom_z=0.85, interior_z=None, rim_z=None,
+                color="red", affordances=["graspable"], confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+            )
+
+            # 1) Failed skill job (consecutive >= 2) -> postcondition["atomicApi"] + message escape-hatch URL in status, wait, and summary
+            fail_job = _SkillJob(
+                id="job-r7-fail", skill="pick", receipt="r-r7", state="failed",
+                message="pick failed: gripper empty", postcondition={"holding": False},
+            )
+            fail_job.done.set()
+            rt.jobs["job-r7-fail"] = fail_job
+            rt.current_job = fail_job
+            rt._consecutive_skill_failures = 2
+
+            for res in (
+                call("GET", f"{api.url}/skill/status?job=job-r7-fail"),
+                call("POST", f"{api.url}/skill/wait", {"job": "job-r7-fail", "timeoutS": 1.0}),
+                call("GET", f"{api.url}/ego/summary")["currentSkill"],
+            ):
+                assert res["postcondition"]["holding"] is False
+                assert res["postcondition"]["atomicApi"]["baseUrl"] == api.url
+                assert f"POST {api.url}/ego/color-blobs" in res["message"]
+                assert "/ego/move-tcp-delta" in res["message"]
+                assert "Use POST with JSON body (no GET/OPTIONS/openapi; use tools.ego_state() for state)." in res["message"]
+
+            # 2) Total perception blindness (len(objects) == 0) -> ego_state (/ego/summary) and /ego/observe ({}) carry alerts + atomicApi
+            ok_job = _SkillJob(id="job-r7-ok", skill="pick", receipt="r-r7-ok", state="succeeded", message="ok")
+            ok_job.done.set()
+            rt.jobs["job-r7-ok"] = ok_job
+            rt.current_job = ok_job
+            rt._consecutive_skill_failures = 0
+            rt._last_vlm_missing = ["red cube"]
+
+            # With objects grounded, non-empty _last_vlm_missing MUST NOT trigger atomicApi
+            s_grounded = call("GET", f"{api.url}/ego/summary")
+            assert "atomicApi" not in s_grounded
+            rt._refresh_perception = lambda **kw: {"t": 0.0, "visible": [{"id": "e:1"}], "objects": [{"id": "e:1", "category": "mug"}]}
+            obs_grounded = call("POST", f"{api.url}/ego/observe", {})
+            assert "atomicApi" not in obs_grounded
+
+            # With 0 objects grounded, both summary and observe emit alerts + atomicApi
+            rt.objects.clear()
+            s_blind = call("GET", f"{api.url}/ego/summary")
+            assert s_blind["atomicApi"]["baseUrl"] == api.url
+            assert any(
+                a.get("kind") == "atomicApi"
+                and a["atomicApi"]["baseUrl"] == api.url
+                for a in (s_blind.get("alerts") or [])
+            )
+
+            rt._refresh_perception = lambda **kw: {"t": 0.0, "visible": [], "objects": []}
+            obs_blind = call("POST", f"{api.url}/ego/observe", {})
+            assert obs_blind["atomicApi"]["baseUrl"] == api.url
+            assert any(a.get("kind") == "atomicApi" for a in (obs_blind.get("alerts") or []))
+        finally:
+            api.stop()
+            rt.stop()
+    finally:
+        port.stop()
+
+
+def test_round7_aloha_negative_x_workspace_and_bimanual_handover_note(tmp_path):
+    """ALOHA dual-arm accepts negative-X tabletop targets (x=-0.094m) and surfaces mid-air handover hint."""
+    from steward.ego.universal_runtime import _TrackedObject
+
+    port = _MockRobotPort("aloha-viperx", [("top", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r7_aloha", body="aloha-viperx")
+        try:
+            assert rt.is_dual_arm is True
+            assert rt.fixed_base is True
+            rt.objects["e:1"] = _TrackedObject(
+                id="e:1", category="cube", categories={"cube": 0.96},
+                prompts=["red cube"], prompt_scores={"red cube": 0.96},
+                center=np.array([-0.094, 0.0, 0.025], float), size=np.array([0.04, 0.04, 0.04], float),
+                yaw=0.0, top_z=0.045, bottom_z=0.005, interior_z=None, rim_z=None,
+                color="red", affordances=["graspable"], confidence=0.96, uncertainty_m=0.01, last_seen=0.0,
+            )
+            rt.objects["e:far"] = _TrackedObject(
+                id="e:far", category="cube", categories={"cube": 0.96},
+                prompts=["red cube"], prompt_scores={"red cube": 0.96},
+                center=np.array([-0.95, 0.0, 0.025], float), size=np.array([0.04, 0.04, 0.04], float),
+                yaw=0.0, top_z=0.045, bottom_z=0.005, interior_z=None, rim_z=None,
+                color="red", affordances=["graspable"], confidence=0.96, uncertainty_m=0.01, last_seen=0.0,
+            )
+
+            # Both left and right ViperX arms accept tabletop target at x = -0.094 m
+            rec_r = rt.predict("pick", {"target": "e:1", "arm": "R"})
+            assert rec_r["feasible"] is True, rec_r["issues"]
+            rec_l = rt.predict("pick", {"target": "e:1", "arm": "L"})
+            assert rec_l["feasible"] is True, rec_l["issues"]
+
+            # Genuinely out-of-reach negative-X target is still rejected
+            rec_far = rt.predict("pick", {"target": "e:far", "arm": "R"})
+            assert rec_far["feasible"] is False
+
+            # When right arm holds e:1, ego_state surfaces mid-air bimanual handover hint
+            rt.holding_right = "e:1"
+            rt.held_id = "e:1"
+            summary = rt.summary()
+            assert "handoverNote" in summary["self"]
+            assert "arm='L'" in summary["self"]["handoverNote"]
+            e1_sum = next(o for o in summary["objects"] if o["id"] == "e:1")
+            assert "mid-air bimanual handover" in (e1_sum.get("notes") or "")
+        finally:
+            rt.stop()
+    finally:
+        port.stop()
+
+
+def test_round8_precision_escape_hatch_gating_and_inline_schemas(tmp_path):
+    """Round-8: strict stuck-only atomicApi gating (0 objects OR >=2 consecutive failures) + inline JSON schemas."""
+    from steward.ego.server import ego_api
+    from steward.ego.universal_runtime import _SkillJob, _TrackedObject
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r8_gating", body="maniskill3-fetch")
+        api = ego_api(rt, port=0)
+        api.start()
+        try:
+            # 1) Grounded objects + non-empty _last_vlm_missing -> NO atomicApi in summary() or observe()
+            rt.objects["e:1"] = _TrackedObject(
+                id="e:1", category="mug", categories={"mug": 0.95},
+                prompts=["mug"], prompt_scores={"mug": 0.95},
+                center=np.array([0.8, 0.0, 0.9], float), size=np.array([0.08, 0.08, 0.10], float),
+                yaw=0.0, top_z=0.95, bottom_z=0.85, interior_z=None, rim_z=None,
+                color="red", affordances=["graspable"], confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+            )
+            rt._last_vlm_missing = ["coffee_mug", "sink_faucet"]
+            s_call1 = rt.summary()
+            assert "atomicApi" not in s_call1
+            assert not any(a.get("kind") == "atomicApi" for a in (s_call1.get("alerts") or []))
+
+            rt._refresh_perception = lambda **kw: {"t": 0.0, "visible": [{"id": "e:1"}], "objects": [{"id": "e:1", "category": "mug"}]}
+            obs_call1 = rt.observe({"prompts": ["sink_faucet"]})
+            assert "atomicApi" not in obs_call1
+
+            # 2) Total perception blindness (len(objects) == 0) -> summary() emits atomicApi with inline JSON schemas
+            rt.objects.clear()
+            s_blind = rt.summary()
+            hint = s_blind["atomicApi"]
+            assert hint["baseUrl"] == api.url
+            assert hint["note"] == "Use POST with JSON body (no GET/OPTIONS/openapi; use tools.ego_state() for state)."
+            eps = hint["endpoints"]
+            assert hint["cameras"][0] == "fetch_head"
+            assert eps["POST /ego/color-blobs"] == '{"camera":"fetch_head","min_saturation":0.35}'
+            assert eps["POST /ego/depth-patch"] == '{"camera":"fetch_head","u":320,"v":240,"radius_px":6}'
+            assert eps["POST /ego/pixel-to-3d"] == '{"camera":"fetch_head","u":320,"v":240}'
+            assert '"target_xyz":[x,y,z]' in eps["POST /ego/move-tcp-delta"]
+            assert '"dxyz":[dx,dy,dz]' in eps["POST /ego/move-tcp-delta"]
+            assert eps["POST /ego/gripper"] == '{"action":"open"|"close","arm":"right"}'
+            assert eps["POST /ego/base-delta"] == '{"dx":0.1,"dy":0.0,"dyaw":0.0,"frame":"robot"}'
+            blind_alert = next(a for a in s_blind["alerts"] if a.get("kind") == "atomicApi")
+            assert "Use POST with JSON body (no GET/OPTIONS/openapi; use tools.ego_state() for state)." in blind_alert["message"]
+            assert '{"camera":"fetch_head","min_saturation":0.35}' in blind_alert["message"]
+
+            # Restore grounded object for consecutive-failure gating checks
+            rt.objects["e:1"] = _TrackedObject(
+                id="e:1", category="mug", categories={"mug": 0.95},
+                prompts=["mug"], prompt_scores={"mug": 0.95},
+                center=np.array([0.8, 0.0, 0.9], float), size=np.array([0.08, 0.08, 0.10], float),
+                yaw=0.0, top_z=0.95, bottom_z=0.85, interior_z=None, rim_z=None,
+                color="red", affordances=["graspable"], confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+            )
+
+            # 3) Real _execute_job_worker transitions: 1st failure -> NO atomicApi; 2nd consecutive failure -> atomicApi; success -> resets to 0
+            def _fail_pick(job, plan):
+                job.state = "failed"
+                job.message = "pick missed"
+                job.postcondition = {"holding": False}
+
+            rt._execute_pick = _fail_pick
+
+            j1 = _SkillJob(id="job-r8-1", skill="pick", receipt="r8-1")
+            rt.jobs[j1.id] = j1
+            rt.current_job = j1
+            rt._execute_job_worker(j1, "pick", {"target": "e:1"})
+            assert rt._consecutive_skill_failures == 1
+            res1 = rt.job(j1.id)
+            assert "atomicApi" not in res1
+            assert "atomicApi" not in (res1.get("postcondition") or {})
+            assert "Slow-Path escape hatch" not in (res1.get("message") or "")
+            assert "atomicApi" not in rt.wait(j1.id, timeout=1.0)
+            assert "atomicApi" not in rt.summary()
+
+            j2 = _SkillJob(id="job-r8-2", skill="pick", receipt="r8-2")
+            rt.jobs[j2.id] = j2
+            rt.current_job = j2
+            rt._execute_job_worker(j2, "pick", {"target": "e:1"})
+            assert rt._consecutive_skill_failures == 2
+            for res2 in (rt.job(j2.id), rt.wait(j2.id, timeout=1.0)):
+                assert res2["atomicApi"]["baseUrl"] == api.url
+                assert res2["postcondition"]["atomicApi"]["endpoints"]["POST /ego/gripper"] == '{"action":"open"|"close","arm":"right"}'
+                assert "Use POST with JSON body (no GET/OPTIONS/openapi; use tools.ego_state() for state)." in res2["message"]
+                assert '{"target_xyz":[x,y,z],"arm":"right"}' in res2["message"]
+                assert '{"action":"open"|"close","arm":"right"}' in res2["message"]
+            assert rt.summary()["atomicApi"]["baseUrl"] == api.url
+
+            # Subsequent success resets _consecutive_skill_failures to 0
+            j3 = _SkillJob(id="job-r8-3", skill="noop_ok", receipt="r8-3")
+            rt.jobs[j3.id] = j3
+            rt.current_job = j3
+            rt._execute_job_worker(j3, "noop_ok", {})
+            assert j3.state == "succeeded"
+            assert rt._consecutive_skill_failures == 0
+            assert "atomicApi" not in rt.job(j3.id)
+            assert "atomicApi" not in rt.summary()
+
+            # A single failure after reset does NOT immediately reopen escape hatch
+            j4 = _SkillJob(id="job-r8-4", skill="pick", receipt="r8-4")
+            rt.jobs[j4.id] = j4
+            rt.current_job = j4
+            rt._execute_job_worker(j4, "pick", {"target": "e:1"})
+            assert rt._consecutive_skill_failures == 1
+            assert "atomicApi" not in rt.job(j4.id)
+        finally:
+            api.stop()
+            rt.stop()
+    finally:
+        port.stop()
+
+
+def test_round9_atomic_api_openapi_hint_lever_tall_faucet_opposite_sweep_and_vlm_box_cap(monkeypatch, tmp_path):
+    """Round-9: atomicApi openapi/state hint, tall arched faucet lever classification + opposite-tangent fallback, and 8-box VLM cap."""
+    monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
+    from steward.ego.universal_runtime import _TrackedObject
+
+    class _R9Link:
+        def __init__(self):
+            self.t = 0.0
+            self.odom = {"x": 0.15, "y": 0.0, "yaw": 0.0}
+            self.joints = {"lift": 1.02, "reach": 0.45, "wrist_yaw": 0.0, "wrist_roll": 0.0, "wrist_pitch": 0.0}
+
+        def identity(self):
+            return {"robotId": "robot-r9", "embodiment": "robocasa-panda-omron"}
+
+        def proprioception(self):
+            return {
+                "stamp": self.t,
+                "odometry": dict(self.odom),
+                "joints": dict(self.joints),
+                "gripper": {"state": "open", "holding": False},
+            }
+
+        def command(self, cmd):
+            if "base" in cmd:
+                b = cmd["base"]
+                self.odom = {"x": float(b[0]), "y": float(b[1]), "yaw": float(b[2])}
+            for k in ("lift", "reach", "wrist_yaw", "wrist_roll", "wrist_pitch"):
+                if k in cmd:
+                    self.joints[k] = float(cmd[k])
+            return {"ok": True, "t": self.t}
+
+        def wait_until(self, t_target):
+            self.t = float(t_target)
+            return self.t
+
+    rt = UniversalEgoRuntime(_R9Link(), body="robocasa-panda-omron", out_dir=tmp_path / "r9_unit")
+    rt._ego_api_url = "http://127.0.0.1:29999"
+
+    # 1) atomicApi hint explicitly warns against GET/OPTIONS/openapi and points to tools.ego_state()
+    hint = rt._atomic_api_hint()
+    assert hint is not None
+    assert "(no GET/OPTIONS/openapi; use tools.ego_state() for state)" in hint["note"]
+    assert "(no GET/OPTIONS/openapi; use tools.ego_state() for state)" in rt._atomic_api_message(hint)
+
+    # 2) Tall arched sink faucet (sz=0.388, compact XY) is lever-actuatable, while wide mislabeled basin (xy=0.61) is NOT
+    tall_faucet = _TrackedObject(
+        id="e:f_tall", category="sink_faucet", categories={"sink_faucet": 0.92},
+        prompts=["sink faucet"], prompt_scores={"sink faucet": 0.92},
+        center=np.array([0.80, 0.0, 1.12]), size=np.array([0.116, 0.087, 0.388]),
+        yaw=0.0, top_z=1.314, bottom_z=0.926, interior_z=None, rim_z=None,
+        color="silver", affordances=["pressable"], confidence=0.92, uncertainty_m=0.01, last_seen=0.0,
+    )
+    wide_basin = _TrackedObject(
+        id="e:f_wide", category="sink_faucet", categories={"sink_faucet": 0.80},
+        prompts=["sink faucet"], prompt_scores={"sink faucet": 0.80},
+        center=np.array([0.80, 0.0, 0.85]), size=np.array([0.607, 0.334, 0.191]),
+        yaw=0.0, top_z=0.945, bottom_z=0.755, interior_z=None, rim_z=None,
+        color="silver", affordances=["pressable"], confidence=0.80, uncertainty_m=0.01, last_seen=0.0,
+    )
+    assert UniversalEgoRuntime._is_lever_like_control(tall_faucet) is True
+    assert UniversalEgoRuntime._is_lever_like_control(wide_basin) is False
+
+    # 3) Opposite-tangent lever fallback: lever stays fixed on 1st sweep (reobs #2), moves on opposite sweep (reobs #3)
+    lever = _TrackedObject(
+        id="e:lev", category="faucet_handle", categories={"faucet_handle": 0.94},
+        prompts=["faucet handle"], prompt_scores={"faucet handle": 0.94},
+        center=np.array([0.80, 0.0, 1.02]), size=np.array([0.08, 0.03, 0.08]),
+        yaw=0.0, top_z=1.06, bottom_z=0.98, interior_z=None, rim_z=None,
+        color="silver", affordances=["pressable"], confidence=0.94, uncertainty_m=0.01, last_seen=0.0,
+    )
+    rt.objects["e:lev"] = lever
+    reobs_cnt = {"n": 0}
+
+    def _move_on_opposite(run_vlm=False):
+        reobs_cnt["n"] += 1
+        if reobs_cnt["n"] >= 3:
+            lever.center = np.array([0.80, -0.035, 1.02])
+
+    rt._safe_post_motion_reobserve = _move_on_opposite
+    rcpt = rt.predict("open", {"target": "e:lev"})
+    assert rcpt["feasible"] is True
+    res = rt.wait(rt.run(rcpt["id"])["id"], timeout=15.0)
+    assert res["state"] == "succeeded"
+    assert res["postcondition"].get("verified") is True
+    assert any("opposite-tangent fallback" in line for line in (res.get("log") or []))
+
+    # 4) _apply_vlm_grounding caps primary batch to <=8 boxes and ranks foreground objects/handles ahead of background tiles
+    from steward.ego.vlm_grounder import VlmBoxAnnotation, VlmGroundResult
+    monkeypatch.setenv("STEWARD_VLM_BASE_URL", "http://127.0.0.1:9999/v1")
+    rt.objects.clear()
+    for k in range(1, 7):
+        rt.objects[f"e:tile_{k}"] = _TrackedObject(
+            id=f"e:tile_{k}", category="wall_tile", categories={"wall_tile": 0.8},
+            prompts=["wall tile"], prompt_scores={"wall tile": 0.8},
+            center=np.array([1.20, -0.3 + 0.1 * k, 1.25]), size=np.array([0.10, 0.02, 0.25]),
+            yaw=0.0, top_z=1.37, bottom_z=1.12, interior_z=None, rim_z=None,
+            color="white", affordances=[], confidence=0.8, uncertainty_m=0.01, last_seen=0.5,
+            camera="cam_l", cam_bboxes={"cam_l": (10 + k * 25, 10, 30 + k * 25, 45)},
+        )
+    for k in range(1, 7):
+        rt.objects[f"e:mug_{k}"] = _TrackedObject(
+            id=f"e:mug_{k}", category="mug", categories={"mug": 0.8},
+            prompts=["mug"], prompt_scores={"mug": 0.8},
+            center=np.array([1.05, -0.3 + 0.1 * k, 0.95]), size=np.array([0.08, 0.08, 0.10]),
+            yaw=0.0, top_z=1.00, bottom_z=0.90, interior_z=None, rim_z=None,
+            color="blue", affordances=["graspable"], confidence=0.8, uncertainty_m=0.01, last_seen=0.5,
+            camera="cam_l", cam_bboxes={"cam_l": (10 + k * 25, 80, 30 + k * 25, 110)},
+        )
+    rt.stamp = 0.5
+    seen_batches: list[list[str]] = []
+
+    def _cap_ground(img, som_boxes, prompts, **kw):
+        seen_batches.append([b.entity_id for b in som_boxes])
+        return VlmGroundResult(annotations={
+            b.entity_id: VlmBoxAnnotation(label=b.category, color=b.color, note="ok")
+            for b in som_boxes
+        })
+
+    monkeypatch.setattr(rt._vlm_grounder, "ground", _cap_ground)
+    rgb_blank = np.full((256, 256, 3), 180, dtype=np.uint8)
+    cam_pose = {"p": [0.0, 0.0, 1.0], "q": [1.0, 0.0, 0.0, 0.0]}
+    rt._apply_vlm_grounding(
+        {"cam_l": (rgb_blank, cam_pose, 60.0)},
+        list(rt.objects.values()),
+        ["mug"],
+        {"mug": "mug", "wall tile": "wall_tile"},
+        threshold=0.20,
+    )
+    assert len(seen_batches) >= 1
+    assert all(len(b) <= 8 for b in seen_batches)
+    # All 6 foreground mugs must be in primary batch 1 ahead of background wall_tile items
+    assert all(f"e:mug_{k}" in seen_batches[0] for k in range(1, 7))
+
+
+def test_round10_startup_vlm_grounding_wall_budget_skips_trailing_batches(monkeypatch, tmp_path):
+    """_apply_vlm_grounding strictly enforces the 70-75s wall-clock budget and skips trailing batches when <15s remain."""
+    import steward.ego.universal_runtime as ur
+    from steward.ego.universal_runtime import _TrackedObject
+    from steward.ego.vlm_grounder import VlmBoxAnnotation, VlmGroundResult
+
+    class _MiniLink:
+        def identity(self):
+            return {"robotId": "r1", "embodiment": "robocasa-panda-omron"}
+
+        def proprioception(self):
+            return {"stamp": 0.5, "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0}, "joints": {}, "gripper": {"state": "open"}}
+
+    monkeypatch.setenv("STEWARD_VLM_BASE_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.setenv("STEWARD_STARTUP_VLM_BUDGET_S", "70.0")
+    rt = UniversalEgoRuntime(_MiniLink(), body="robocasa-panda-omron", out_dir=tmp_path / "r10_vlm_budget")
+    rt.stamp = 0.5
+
+    # Populate 14 unverified objects across 3 cameras (would trigger primary + batch2 + secondary + wrist without budget)
+    for k in range(1, 15):
+        rt.objects[f"e:obj_{k}"] = _TrackedObject(
+            id=f"e:obj_{k}",
+            category="object",
+            categories={"object": 0.75},
+            prompts=["object"],
+            prompt_scores={"object": 0.75},
+            center=np.array([1.05, -0.4 + 0.06 * k, 0.95]),
+            size=np.array([0.08, 0.08, 0.10]),
+            yaw=0.0,
+            top_z=1.00,
+            bottom_z=0.90,
+            interior_z=None,
+            rim_z=None,
+            color="gray",
+            affordances=["graspable"],
+            confidence=0.75,
+            uncertainty_m=0.01,
+            last_seen=0.5,
+            camera="cam_left",
+            cam_bboxes={
+                "cam_left": (10 + (k % 7) * 30, 20 + (k // 7) * 80, 35 + (k % 7) * 30, 60 + (k // 7) * 80),
+                "cam_right": (12 + (k % 7) * 30, 22 + (k // 7) * 80, 37 + (k % 7) * 30, 62 + (k // 7) * 80),
+                "wrist_cam": (14 + (k % 7) * 30, 24 + (k // 7) * 80, 39 + (k % 7) * 30, 64 + (k // 7) * 80),
+            },
+        )
+
+    vclock = {"t": 1000.0}
+    monkeypatch.setattr(ur.time, "monotonic", lambda: vclock["t"])
+
+    calls: list[dict] = []
+
+    def _slow_ground(img, som_boxes, prompts, **kw):
+        calls.append({"n_boxes": len(som_boxes), "ids": [b.entity_id for b in som_boxes], "timeout_s": kw.get("timeout_s")})
+        # Simulate slow primary VLM call burning 58s of the 70s budget (leaving 12s < 15s)
+        vclock["t"] += 58.0
+        return VlmGroundResult(
+            annotations={
+                b.entity_id: VlmBoxAnnotation(label="mug", color="blue", note="tabletop mug")
+                for b in som_boxes
+            },
+            missing_prompts=["bowl"],
+        )
+
+    monkeypatch.setattr(rt._vlm_grounder, "ground", _slow_ground)
+    rgb = np.full((256, 256, 3), 180, dtype=np.uint8)
+    cam_pose = {"p": [0.0, 0.0, 1.0], "q": [1.0, 0.0, 0.0, 0.0]}
+    rt._apply_vlm_grounding(
+        {
+            "cam_left": (rgb, cam_pose, 60.0),
+            "cam_right": (rgb, cam_pose, 60.0),
+            "wrist_cam": (rgb, cam_pose, 60.0),
+        },
+        list(rt.objects.values()),
+        ["cabinet door", "mug"],
+        {"cabinet door": "cabinet_door", "mug": "mug", "object": "object"},
+        threshold=0.20,
+        deadline_t0=None,  # Even startup/direct calls without explicit deadline_t0 are strictly bounded
+    )
+
+    # Exactly 1 VLM call ran (primary batch); trailing batch2 / secondary / wrist calls were cleanly skipped (<15s left)
+    assert len(calls) == 1
+    assert calls[0]["timeout_s"] is not None and calls[0]["timeout_s"] <= 30.0
+    # Primary batch objects got VLM-grounded, and all 14 SAM 3 objects remain intact
+    assert len(rt.objects) == 14
+    assert all(rt.objects[eid].vlm_verified for eid in calls[0]["ids"])
+
+
+def test_round10_bimanual_handover_non_colliding_offset_retract_and_lift(tmp_path):
+    """_execute_bimanual_handover applies non-zero inter-arm offset, holds settle ticks, retracts donor before lifting receiver, and reports holding=False honestly."""
+    from steward.ego.universal_runtime import _SkillJob, _TrackedObject
+
+    class _DualHandoverLink:
+        def __init__(self, drop_after_donor_open: bool = False):
+            self.tcps = {"left": [0.22, 0.28, 0.22], "right": [0.22, -0.22, 0.22]}
+            self.grippers = {
+                "left": {"state": "open", "holding": False},
+                "right": {"state": "closed", "holding": True},
+            }
+            self.drop_after_donor_open = drop_after_donor_open
+            self.donor_opened = False
+
+        def identity(self):
+            return {
+                "robotId": "aloha-1",
+                "embodiment": "robotwin-aloha-agilex",
+                "arms": {
+                    "left": {"tool_offset": 0.0, "lateral": 0.30, "z": 0.20},
+                    "right": {"tool_offset": 0.0, "lateral": -0.30, "z": 0.20},
+                },
+                "grippers": {"left": "left", "right": "right"},
+            }
+
+        def proprioception(self):
+            return {
+                "stamp": 0.0,
+                "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0},
+                "joints": {},
+                "tcp_left": {"position": list(self.tcps["left"]), "orientation": [1.0, 0.0, 0.0, 0.0]},
+                "tcp_right": {"position": list(self.tcps["right"]), "orientation": [1.0, 0.0, 0.0, 0.0]},
+                "gripper_left": dict(self.grippers["left"]),
+                "gripper_right": dict(self.grippers["right"]),
+            }
+
+    def _run_case(drop_after_donor_open: bool):
+        link = _DualHandoverLink(drop_after_donor_open=drop_after_donor_open)
+        rt = UniversalEgoRuntime(link, body="robotwin-aloha-agilex", out_dir=tmp_path / f"r10_ho_{int(drop_after_donor_open)}")
+        rt.objects["e:1"] = _TrackedObject(
+            id="e:1",
+            category="cube",
+            categories={"cube": 0.95},
+            prompts=["cube"],
+            prompt_scores={"cube": 0.95},
+            center=np.array([0.22, -0.22, 0.82]),
+            size=np.array([0.04, 0.04, 0.04]),
+            yaw=0.0,
+            top_z=0.84,
+            bottom_z=0.80,
+            interior_z=None,
+            rim_z=None,
+            color="red",
+            affordances=["graspable"],
+            confidence=0.95,
+            uncertainty_m=0.01,
+            last_seen=0.0,
+        )
+        rt.holding_right = "e:1"
+        rt.gripper_states["right"] = {"state": "closed", "holding": True}
+        rt.gripper_states["left"] = {"state": "open", "holding": False}
+        rt._safe_post_motion_reobserve = lambda **kw: None
+        rt._clamp_xy_to_reach = lambda x, y, arm=None: (float(x), float(y))
+
+        events: list[tuple] = []
+
+        def _fake_move(tx, ty, tz, *, arm=None, **kw):
+            side = rt._canon_arm(arm)
+            link.tcps[side] = [float(tx), float(ty), float(tz)]
+            events.append(("move", side, float(tx), float(ty), float(tz)))
+            return True, False
+
+        def _fake_grip(state, *, arm=None, **kw):
+            side = rt._canon_arm(arm)
+            events.append(("grip", side, state))
+            link.grippers[side]["state"] = state
+            if state == "open":
+                link.grippers[side]["holding"] = False
+                if side == "right":
+                    link.donor_opened = True
+                    if link.drop_after_donor_open:
+                        link.grippers["left"]["holding"] = False
+            elif side == "left":
+                link.grippers["left"]["holding"] = True
+            rt.gripper_states[side] = dict(link.grippers[side])
+            return dict(link.grippers[side])
+
+        def _fake_step(dt=0.04):
+            events.append(("tick", float(dt), bool(rt._in_planned_dwell)))
+            return rt.stamp
+
+        rt._move_world_xyz = _fake_move
+        rt._set_gripper = _fake_grip
+        rt._step_clock = _fake_step
+
+        job = _SkillJob(id="j_ho", skill="pick", receipt="r_ho")
+        rt._execute_bimanual_handover(job, "e:1", "right", "left", np.array([0.22, -0.22, 0.82]))
+        return rt, job, events
+
+    # Case A: Clean non-colliding handover succeeds
+    rt_ok, job_ok, ev_ok = _run_case(drop_after_donor_open=False)
+    assert job_ok.state == "succeeded"
+    assert job_ok.postcondition.get("holding") is True
+    assert rt_ok.holding_left == "e:1" and rt_ok.holding_right is None
+
+    moves = [e for e in ev_ok if e[0] == "move"]
+    # 1) Donor stages at midline slightly offset toward right (-0.015m along y_dir)
+    ml_y = float(rt_ok._arm_mount("left")[1])
+    mr_y = float(rt_ok._arm_mount("right")[1])
+    mid_y_expected = 0.5 * (ml_y + mr_y)
+    donor_stage = moves[0]
+    assert donor_stage[1] == "right"
+    assert abs(donor_stage[3] - (mid_y_expected - 0.015)) < 1e-4
+    # 2) Receiver approaches standoff (+0.09m along +y from donor TCP) then offset grasp (+0.018m along +y)
+    rx_standoff = moves[1]
+    rx_grasp = moves[2]
+    assert rx_standoff[1] == "left" and rx_grasp[1] == "left"
+    assert abs((rx_standoff[3] - donor_stage[3]) - 0.09) < 1e-4
+    assert abs((rx_grasp[3] - donor_stage[3]) - 0.018) < 1e-4
+    # Non-zero separation between donor TCP and receiver grasp target (no jaw-on-jaw exact-XYZ collision)
+    sep_xy = math.hypot(rx_grasp[2] - donor_stage[2], rx_grasp[3] - donor_stage[3])
+    assert sep_xy >= 0.015
+
+    # 3) At least 6 planned-dwell settle ticks between receiver close and donor open
+    idx_rx_close = next(i for i, e in enumerate(ev_ok) if e == ("grip", "left", "close"))
+    idx_src_open = next(i for i, e in enumerate(ev_ok) if e == ("grip", "right", "open"))
+    settle_ticks = [e for e in ev_ok[idx_rx_close + 1 : idx_src_open] if e[0] == "tick" and e[2] is True]
+    assert len(settle_ticks) >= 6
+
+    # 4) Donor retracts cleanly along -y (~0.08m) BEFORE receiver lifts (+0.05m)
+    donor_retract = moves[3]
+    rx_lift = moves[4]
+    assert donor_retract[1] == "right"
+    assert abs((donor_retract[3] - donor_stage[3]) - (-0.08)) < 1e-4
+    assert rx_lift[1] == "left"
+    assert rx_lift[4] > rx_grasp[4] + 0.005
+
+    # Case B: Cube drops when donor opens -> port reports holding=False -> honest failure (no false positive!)
+    rt_drop, job_drop, _ = _run_case(drop_after_donor_open=True)
+    assert job_drop.state == "failed"
+    assert job_drop.postcondition.get("holding") is False
+    assert rt_drop.holding_left is None and rt_drop.holding_right is None
+
+
+def test_round11_atomic_api_dynamic_camera_and_graceful_fallback(tmp_path):
+    """Round-11: _atomic_api_hint emits actual primary camera (not hardcoded 'top') and RGB-D endpoints fall back cleanly."""
+    from steward.ego.server import ego_api
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 128, 128, 60.0), ("fetch_hand", 128, 128, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r11_cam", body="maniskill3-fetch")
+        api = ego_api(rt, port=0)
+        api.start()
+        try:
+            hint = rt._atomic_api_hint()
+            assert hint is not None
+            assert hint["cameras"] == ["fetch_head", "fetch_hand"]
+            for ep in ("POST /ego/color-blobs", "POST /ego/depth-patch", "POST /ego/pixel-to-3d"):
+                assert '"camera":"fetch_head"' in hint["endpoints"][ep]
+                assert '"camera":"top"' not in hint["endpoints"][ep]
+            msg = rt._atomic_api_message(hint)
+            assert "cameras=[fetch_head,fetch_hand]" in msg
+            assert '"camera":"fetch_head"' in msg
+            assert '"camera":"top"' not in msg
+
+            h, w, fovy = 128, 128, 60.0
+            rgb = np.full((h, w, 3), 120, dtype=np.uint8)
+            rgb[40:60, 30:50] = (230, 30, 30)
+            depth = np.full((h, w), 1.25, dtype=np.float32)
+            rt._last_rgbd["fetch_head"] = {
+                "rgb": rgb,
+                "depth": depth,
+                "fovy": fovy,
+                "header": {"stamp": 0.0, "odometry": dict(port.odometry), "joints": dict(port.joints)},
+            }
+
+            # Unknown camera name ("top"), "auto", and omitted camera all fall back cleanly to "fetch_head"
+            for cam_arg in ("top", "nonexistent_cam", "auto", None):
+                body_cb = {"min_saturation": 0.35, "refresh": False}
+                body_dp = {"u": 40, "v": 50, "radius_px": 4, "refresh": False}
+                body_p3 = {"u": 40, "v": 50, "refresh": False}
+                if cam_arg is not None:
+                    body_cb["camera"] = cam_arg
+                    body_dp["camera"] = cam_arg
+                    body_p3["camera"] = cam_arg
+                cb = call("POST", f"{api.url}/ego/color-blobs", body_cb)
+                assert cb["ok"] is True and cb["camera"] == "fetch_head" and len(cb["blobs"]) == 1
+                dp = call("POST", f"{api.url}/ego/depth-patch", body_dp)
+                assert dp["ok"] is True and dp["valid"] is True and dp["camera"] == "fetch_head"
+                p3 = call("POST", f"{api.url}/ego/pixel-to-3d", body_p3)
+                assert p3["ok"] is True and p3["camera"] == "fetch_head"
+        finally:
+            api.stop()
+    finally:
+        port.stop()
+
+
+def test_round11_place_succeeds_on_post_release_retract_stall(tmp_path):
+    """Round-11: place does not fail if retract raises _SkillBudgetExceeded after object is already released."""
+    from steward.ego.universal_runtime import _SkillBudgetExceeded, _SkillJob, _TrackedObject
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 64, 64, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r11_place_retract", body="maniskill3-fetch")
+        rt.held_id = "e:cup"
+        rt.gripper_state = {"state": "closed", "holding": True}
+        rt._drive_base = lambda *a, **kw: True
+        rt._align_base_lateral = lambda *a, **kw: None
+        rt._check_mobile_base_reach = lambda *a, **kw: True
+        rt.objects["e:cup"] = _TrackedObject(
+            id="e:cup", category="cup", categories={"cup": 0.95},
+            prompts=["cup"], prompt_scores={"cup": 0.95},
+            center=np.array([0.55, 0.0, 0.95], float), size=np.array([0.08, 0.08, 0.10], float),
+            yaw=0.0, top_z=1.00, bottom_z=0.90, interior_z=None, rim_z=None,
+            color="gray", affordances=["graspable"], confidence=0.95, uncertainty_m=0.01, last_seen=0.0,
+        )
+        rt.objects["e:counter"] = _TrackedObject(
+            id="e:counter", category="counter", categories={"counter": 1.0},
+            prompts=["counter"], prompt_scores={"counter": 1.0},
+            center=np.array([0.60, 0.0, 0.85], float), size=np.array([0.80, 0.60, 0.10], float),
+            yaw=0.0, top_z=0.90, bottom_z=0.80, interior_z=None, rim_z=None,
+            color="white", affordances=["support-surface"], confidence=1.0, uncertainty_m=0.01, last_seen=0.0,
+        )
+
+        released_flag = {"opened": False}
+
+        def _fake_grip(action: str, *, arm=None):
+            if action == "open":
+                released_flag["opened"] = True
+                rt.gripper_state = {"state": "open", "holding": False}
+            return dict(rt.gripper_state)
+
+        def _fake_move(tx, ty, tz, **kwargs):
+            if released_flag["opened"]:
+                raise _SkillBudgetExceeded("skill stalled during post-release retract")
+            return True, False
+
+        rt._set_gripper = _fake_grip
+        rt._move_world_xyz = _fake_move
+        rt._read_proprio = lambda: {
+            "odometry": dict(rt.odometry),
+            "joints": dict(rt.joints),
+            "gripper": dict(rt.gripper_state),
+        }
+        rt._safe_post_motion_reobserve = lambda **kw: None
+
+        job = _SkillJob(id="j_place_r11", skill="place", receipt="rcpt_r11")
+        plan = {
+            "object": "e:cup",
+            "support": "e:counter",
+            "spot": [0.60, 0.0, 0.95],
+            "gripSpot": [0.60, 0.0, 0.95],
+            "approachLift": 1.05,
+        }
+        rt._execute_place(job, plan)
+        assert job.state == "succeeded"
+        assert job.postcondition.get("holding_after") is False
+        assert job.postcondition.get("retract_partial") is True
+        assert "retract_partial=True" in job.message
+    finally:
+        port.stop()
+
+
+def test_round11_hinged_cabinet_open_partial_warning_and_close_flush_seat(tmp_path):
+    """Round-11: hinged cabinet open emits partial_warning=True if disp < 0.28m, and close adds +0.035m flush-seat push."""
+    from steward.ego.universal_runtime import _SkillJob, _TrackedObject
+
+    port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 64, 64, 60.0)], [])
+    r_url = port.start()
+    try:
+        link = DirectRobotLink(r_url)
+        rt = UniversalEgoRuntime(link, out_dir=tmp_path / "r11_cab", body="maniskill3-fetch")
+        rt.odometry = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        rt.joints["reach"] = 0.50
+        rt._drive_base = lambda *a, **kw: True
+        rt._drive_clear_to_face = lambda *a, **kw: True
+        rt._align_base_lateral = lambda *a, **kw: None
+        rt._check_mobile_base_reach = lambda *a, **kw: True
+        rt._execute_synced_steps = lambda *a, **kw: None
+
+        door_obj = _TrackedObject(
+            id="e:door", category="cabinet_door", categories={"cabinet_door": 1.0},
+            prompts=["cabinet_door"], prompt_scores={"cabinet_door": 1.0},
+            center=np.array([0.70, 0.0, 1.00], float), size=np.array([0.31, 0.04, 0.43], float),
+            yaw=0.0, top_z=1.215, bottom_z=0.785, interior_z=None, rim_z=None,
+            color="blue", affordances=["pullable"], confidence=1.0, uncertainty_m=0.01, last_seen=0.0,
+        )
+        rt.objects["e:door"] = door_obj
+
+        # 1) Open with displacement 0.15m (< 0.28m) -> partial_warning=True
+        rt._refresh_perception = lambda **kw: {"t": 0.0}
+        rt._safe_post_motion_reobserve = lambda **kw: 0.0
+        rt._resolve_open_handle = lambda obj, **kw: (0.70, 0.0, 1.00, -1.0, 0.0)
+        rt._set_gripper = lambda action, **kw: {"state": action, "holding": (action == "close")}
+        rt._is_holding_now = lambda *a, **kw: True
+        rt._move_planar_pose = lambda *a, **kw: (True, False)
+        rt._measure_articulation_disp = lambda *a, **kw: 0.15
+
+        job_open_part = _SkillJob(id="j_open_part", skill="open", receipt="r1")
+        rt._execute_open_close(job_open_part, "open", {"target": "e:door"})
+        assert job_open_part.state == "succeeded"
+        assert job_open_part.postcondition["partial_warning"] is True
+        assert "partial_warning=True" in job_open_part.message
+
+        # 2) Open with displacement 0.34m (>= 0.28m) -> partial_warning=False
+        rt._measure_articulation_disp = lambda *a, **kw: 0.34
+        job_open_full = _SkillJob(id="j_open_full", skill="open", receipt="r2")
+        rt._execute_open_close(job_open_full, "open", {"target": "e:door"})
+        assert job_open_full.state == "succeeded"
+        assert job_open_full.postcondition["partial_warning"] is False
+
+        # 3) Close on hinged cabinet_door runs compliant +0.035m flush-seat push with contact_stop_xy
+        planar_calls: list[dict] = []
+
+        def _rec_planar(h, r, l, **kw):
+            planar_calls.append({"h": h, "r": r, "l": l, **kw})
+            rt.joints["reach"] = float(r)
+            return True, False
+
+        rt._move_planar_pose = _rec_planar
+        rt._measure_articulation_disp = lambda *a, **kw: 0.20
+        job_close = _SkillJob(id="j_close_cab", skill="close", receipt="r3")
+        rt._execute_open_close(job_close, "close", {"target": "e:door"})
+        assert job_close.state == "succeeded"
+        assert any("compliant flush-seat push +0.035m" in line for line in job_close.log)
+        assert any(c.get("contact_stop_xy") is not None for c in planar_calls)
+    finally:
+        port.stop()
+
+
+
+
+
+
+
+
+
+
+

@@ -830,6 +830,24 @@ class Segmenter:
             order = {prompt: n for n, prompt in enumerate(prompts)}
             out[j] = [(cfg.vocabulary[prompt], score, mask, from_crop)
                       for prompt, score, mask, from_crop in sorted(out[j], key=lambda d: order.get(d[0], len(order)))]
+        # Generic zero-detection fallback: if the primary vocabulary pass returned 0 boxes on a
+        # camera image (e.g. untextured geometric tabletop parts), retry once with generic shape
+        # prompts at a slightly relaxed threshold so downstream VLM grounding can still name them.
+        _fallback_prompts = ["object", "block", "rectangle", "cylinder"]
+        _fb_thr = min(float(cfg.threshold), 0.35)
+        for j, (image, prompts) in enumerate(jobs):
+            if out[j] or not prompts:
+                continue
+            try:
+                fb_reply = self.client.segment(_png(image), _fallback_prompts, _fb_thr)
+            except Exception:
+                continue
+            shape = image.shape[:2]
+            out[j] = [
+                (cfg.vocabulary.get(prompt, prompt), score, mask, False)
+                for prompt, score, mask in fb_reply
+                if score >= _fb_thr and mask.shape == shape
+            ]
         return out
 
     def _crop_boxes(self, shape: tuple[int, int], found: list[tuple[str, float, np.ndarray, bool]],

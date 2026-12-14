@@ -347,7 +347,8 @@ def test_the_robot_takes_off_the_lid_and_pours_the_pieces_out_onto_the_table(kit
             box = track_of("w:box", 0.15)
             call("POST", f"{api.url}/ego/annotate", {"entity": box["id"], "label": "box",
                                                        "affordances": ["graspable", "container", "receptacle", "pourable"]})
-            out["box"] = [run("pick", {"target": box["id"]}), run("pour", {"on": table["id"], "offset": pour_at}),
+            out["box"] = [run("pick", {"target": box["id"]}),
+                          run("pour", {"on": table["id"], "offset": pour_at, "roll": 2.3}),
                           run("place", {"at": [-0.6, -0.6]})]
         except Exception:  # noqa: BLE001 - reported by the assertions below
             out["error"] = traceback.format_exc()
@@ -561,6 +562,25 @@ def test_the_lid_shows_the_picture_as_large_as_the_finished_puzzle_on_a_plain_bo
     assert picture_share == pytest.approx(PUZZLES["cat"].grid * PUZZLE_PIECE_M / lid_m, abs=0.02)
     assert border[0, 0] and border[-1, -1]
     assert "共 9 片" in scenario["task"]
+
+
+def test_piper_distinguishes_a_piece_with_uncertain_position_from_a_lid():
+    from steward.ego.esim import Esim
+    from steward.ego.piper_arm import PiperArmConfig
+
+    model = steward_bot().to_dict()
+    est = EgoEstimator(robot_model=model)
+    box = _track("e:1", "box", [0.5, 0.0, 0.775], [0.27, 0.27, 0.05])
+    piece = _track("e:2", "puzzle_piece", [0.45, 0.0, 0.803], [0.06, 0.06, 0.006])
+    piece.var[:2] = 0.15**2
+    lid = _track("e:3", "lid", [0.5, 0.0, 0.804], [0.29, 0.29, 0.008])
+    est.tracks = {t.id: t for t in [box, piece, lid]}
+    es = est.to_scene()
+    planner = Esim(model)
+    assert set(planner._covering(es, es.find(box.id))) == {piece.id, lid.id}
+    planner.piper_detections = PiperArmConfig()
+    assert planner._covering(es, es.find(box.id)) == [lid.id]
+    assert planner._pour_half_sizes(es.find(piece.id)) == pytest.approx((0.03, 0.03))
 
 
 def test_a_pour_spot_keeps_the_contents_slide_from_every_edge_of_the_surface():

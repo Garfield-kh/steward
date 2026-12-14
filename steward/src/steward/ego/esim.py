@@ -17,6 +17,7 @@ import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -39,6 +40,9 @@ from steward.ego.planner import (
 )
 from steward.math3d import yaw_from_quat
 from steward.scene.schema import Entity, SceneState
+
+if TYPE_CHECKING:
+    from steward.ego.piper_arm import PiperArmConfig
 
 
 FIXED_HEADING_TURN = ("this robot's base is fixed in place and cannot turn: each arm works only along the line it "
@@ -256,6 +260,7 @@ class Esim:
         mobile kitchen robot's. Reach and lift use ``config``; wrist caps also respect the model's
         declared joint stops."""
         self.config = config or EsimConfig()
+        self.piper_detections: PiperArmConfig | None = None
         tree = robot_model["body"]
         base = next(link for link in tree["links"] if link["id"] == "base")
         base_geom = base["geometry"]["collision"][0]
@@ -601,18 +606,25 @@ class Esim:
                 out.append(ent.id)
         return out
 
+    def _pour_half_sizes(self, ent: Entity) -> tuple[float, float]:
+        """Use measured dimensions for Piper detections. Collision margins describe position error."""
+        box = entity_box(ent)[0]
+        margin = self._sigma_xy(ent) if self.piper_detections is not None else 0.0
+        return max(0.0, box.hx - margin), max(0.0, box.hy - margin)
+
     def _covering(self, es: SceneState, target: Entity) -> list[str]:
         """Objects closing ``target`` from above (a lid on a box), judged by geometry: their base is
         level with its top and their footprint, overlapping it, is at least half as large (smaller
         objects seen near the rim lie in it)."""
         tbox, _, top = entity_box(target)
+        target_area = math.prod(self._pour_half_sizes(target))
         out = []
         for ent in es.entities:
             if ent.id in (target.id, es.self_id) or ent.role == "environment":
                 continue
             box, bottom, _ = entity_box(ent)
             if top - 0.015 <= bottom <= top + 0.03 and rects_overlap(box, tbox) \
-                    and box.hx * box.hy >= 0.5 * tbox.hx * tbox.hy:
+                    and math.prod(self._pour_half_sizes(ent)) >= 0.5 * target_area:
                 out.append(ent.id)
         return out
 
@@ -787,12 +799,18 @@ class Esim:
         best, reasons = None, []
         if not (self.lift_min <= height <= self.lift_max):
             raise PredictionError(f"height {height:.2f} m is outside the lift range [{self.lift_min}, {self.lift_max}]")
-        for edge, normal, depth, _ in candidates:
+        # A drawer only has one entry side. Try farther docks when the first posture or path fails.
+        offsets = (0.0,)
+        if self.piper_detections is not None and (mouth_only or require_tilt):
+            offsets = (0.0, cfg.dock_backoff_step, 2 * cfg.dock_backoff_step)
+        for extra, (edge, normal, depth, _) in itertools.product(offsets, candidates):
+            if extra and best is not None:
+                break
             # A target nearer the edge than the arm's shortest reach is worked from farther back.
             standoff = max(self.front + cfg.dock_gap, self.reach_min + self.tool_offset - depth)
             if min_reach is not None:
-                # Opt-in, STEWARD_DRIVE_PITCHED: docks farther back.
                 standoff = max(standoff, min_reach + self.tool_offset - depth)
+            standoff += extra
             reach = standoff + depth - self.tool_offset
             if not (self.reach_min <= reach <= self.reach_max):
                 reasons.append(f"side {normal}: reach {reach:.2f} m out of range")
@@ -2192,11 +2210,19 @@ class Esim:
                                     pitches=candidate_pitches, wrist=grasp_wrist, lifts=path_lifts,
                                     require_tilt=in_drawer and most > 0)
                         else:
+                            # A Piper held too close to its frame can pick the rim only tool-down.
+                            piper = self.piper_detections
+                            min_reach = None
+                            if piper is not None and self._affords(target, "pourable"):
+                                min_reach = piper.rim_grasp_min_reach
+                            elif piper is not None and self._affords(target, "flat"):
+                                min_reach = self.reach_min + self.config.dock_reach_margin
                             approach = self._approach(
                                 es, anchor, xy, dock_h, {target.id},
                                 load=target if carried_low else None,
                                 heading_issue=heading_issue, heading_cost=heading_cost,
                                 pitches=candidate_pitches, wrist=grasp_wrist, lifts=path_lifts,
+                                min_reach=min_reach,
                                 require_tilt=in_drawer and most > 0)
                     except PredictionError as exc:
                         first = first or exc
@@ -3942,7 +3968,7 @@ class Esim:
             raise PredictionError(f"unknown support surface {params.get('on')!r}")
         sbox, _, top = entity_box(support)
         held_box, hb, ht = entity_box(held)
-        sides = [2 * max(b.hx, b.hy) for b in (entity_box(c)[0] for c in self._contents(es, held))]
+        sides = [2 * max(self._pour_half_sizes(c)) for c in self._contents(es, held)]
         spill = max(held_box.hx, held_box.hy) + self.config.pour_spill_sizes * max(sides, default=0.0)
         if min(sbox.hx, sbox.hy) < spill:
             raise PredictionError(f"{support.id} is too small to pour {held.id} on: the contents could slide over "

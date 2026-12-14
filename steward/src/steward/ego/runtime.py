@@ -836,6 +836,8 @@ class EgoRuntime:
                         # the new pipeline; what the gripper holds and the running skill are kept.
                         self.estimator.forget_objects()
                     self.perception_mode = mode
+                    for planner in self._arm_esims.values():
+                        planner.piper_detections = planner.arm.config if mode == "detections" else None
                     self.segmentation_preview.clear()
                     self._keyframe = {}
                     self._pose_sample = None

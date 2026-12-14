@@ -171,6 +171,29 @@ def test_place_into_open_drawer_docks_past_the_mouth():
     assert abs(math.cos(receipt["plan"]["yaw"] - front.yaw) + 1.0) < 0.2
 
 
+def test_piper_tries_a_farther_drawer_dock_only_when_the_nearest_pose_is_unreachable(monkeypatch):
+    from steward.ego.piper_arm import PiperArmConfig
+
+    model, scene = _drawer_place_scene()
+    planner = Esim(model)
+    params = {"on": "e:21"}
+    first = planner.predict(scene, "place", params)["plan"]
+    pitch = planner._grasp_pitch
+
+    def past_limit(reach, *args):
+        return pitch(reach, *args) if reach > first["reach"] + 0.01 else None
+
+    monkeypatch.setattr(planner, "_grasp_pitch", past_limit)
+    assert not planner.predict(scene, "place", params)["feasible"]
+    planner.piper_detections = PiperArmConfig()
+    second = planner.predict(scene, "place", params)
+    assert second["feasible"], second["issues"]
+    assert second["plan"]["reach"] == pytest.approx(first["reach"] + planner.config.dock_backoff_step)
+    assert second["plan"]["spot"] == pytest.approx(first["spot"])
+    monkeypatch.setattr(planner, "_grasp_pitch", lambda *args: None)
+    assert not planner.predict(scene, "place", params)["feasible"]
+
+
 def test_mouth_only_dock_uses_room_front_when_drawer_yaw_is_wrong():
     """``mouth_only`` reorients via ``_front``; a mis-yawed drawer track still docks on +x."""
     model, scene = _drawer_place_scene(drawer_yaw=math.pi / 2)

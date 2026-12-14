@@ -32,17 +32,22 @@
 
 高清 MP4 仓库直链：[`real2scene_npu/assets/ep091_3col_real_r2s_vctrl.mp4`](https://github.com/Garfield-kh/steward/blob/feat/dsh-real2sim-vision-ctrl/real2scene_npu/assets/ep091_3col_real_r2s_vctrl.mp4)
 
+### 场景 2：`ep052_v2`（Franka 机械臂：水槽内空心紫杯提起放到台面，`seed=3`）— 全链路 PASS
+
+- 左侧：DROID 真实机器人视频；中间：DSH 2.0 Real2Sim 纯 3D 仿真（凹陷水槽 + 16 墙空心紫杯）；右侧：独立 DSH 纯视觉 0-GT 闭环控臂（9 步一气呵成将紫杯提离水槽 30.8 cm 并稳放台面，右上角腕部相机清晰可见空心杯口）。
+- 实测指标：`pass = true` | 总动作数 `9` 步 | 抬升高度 `30.8 cm`（`0.3084 m`） | 放置误差 `7.9 cm`（`0.079 m`） | 障碍物碰撞 `0` 次 | 法证 GT 泄漏 `0` 次。
+
+![ep052 三列同框：左真实 | 中 DSH Real2Sim | 右 DSH 纯视觉 0-GT 闭环控臂](https://github.com/Garfield-kh/steward/blob/feat/dsh-real2sim-vision-ctrl/real2scene_npu/assets/ep052_3col_real_r2s_vctrl.gif?raw=true)
+
+高清 MP4 仓库直链：[`real2scene_npu/assets/ep052_3col_real_r2s_vctrl.mp4`](https://github.com/Garfield-kh/steward/blob/feat/dsh-real2sim-vision-ctrl/real2scene_npu/assets/ep052_3col_real_r2s_vctrl.mp4)
+
 ---
 
-## 二、其余 5 个场景 Real2Scene 2.0 全部重建成功展示（6/6 全过，0 偷看）
+## 二、其余 4 个场景 Real2Scene 2.0 全部重建成功展示（6/6 全过，0 偷看）
 
-以下 5 个场景均已由原版 DSH + 昇腾 NPU 零偷看自建完成，全部通过 4 阶段物理质检（零穿模、空心容器掉球全过、纯接触动作复现 PASS）及 Codex 独立双人复核；它们的纯视觉 0-GT 闭环控臂任务正于 `npu-13` 独立端口（`7461..7465`）并行执行中，跑完后将陆续升级为三列同框视频。
+以下 4 个场景均已由原版 DSH + 昇腾 NPU 零偷看自建完成，全部通过 4 阶段物理质检（零穿模、空心容器掉球全过、纯接触动作复现 PASS）及 Codex 独立双人复核；它们的纯视觉 0-GT 闭环控臂任务正于 `npu-13` 独立端口双路赛马并行执行中，每跑通一个即同步升级为三列同框视频。
 
-### 场景 2：`ep052_v2`（Franka：多物体桌面方块放紫垫）— Real2Sim PASS（放置误差 6.0 mm · 0 偷看）
-
-![ep052 双列对比：左真实 | 右 DSH 2.0 Real2Sim PASS](https://github.com/Garfield-kh/steward/blob/feat/dsh-real2sim-vision-ctrl/real2scene_npu/assets/ep052_2col_real_r2s.gif?raw=true)
-
-### 场景 3：`ep089_v2`（Franka：厨房水槽挡墙 + 空心杯移位）— Real2Sim PASS（空心杯 + 水槽边界全过 · 0 偷看）
+### 场景 3：`ep089_v2`（Franka：多物体桌面黑色适配器放到紫垫）— Real2Sim PASS（0 偷看）
 
 ![ep089 双列对比：左真实 | 右 DSH 2.0 Real2Sim PASS](https://github.com/Garfield-kh/steward/blob/feat/dsh-real2sim-vision-ctrl/real2scene_npu/assets/ep089_2col_real_r2s.gif?raw=true)
 
@@ -65,12 +70,12 @@
 | 场景 | 机械臂 | Real2Scene 2.0 重建（0 偷看） | 30 局多 seed 可控性压测 | DSH 纯视觉 0-GT 闭环控臂（`seed=3`） |
 | :--- | :--- | :--- | :--- | :--- |
 | `ep091_v2` | Franka Panda | PASS（19-geom 空心蓝杯） | 5/5 (100.0%) | PASS（抬升 22.5 cm · 误差 8.5 mm · 0 碰撞 · Codex 复核通过） |
-| `ep052_v2` | Franka Panda | PASS（放置误差 6.0 mm） | 5/5 (100.0%) | 7461 端口并行执行中（已进入抓取抬升） |
-| `ep089_v2` | Franka Panda | PASS（水槽挡墙 + 空心杯） | 5/5 (100.0%) | 7462 端口并行执行中 |
-| `mustard_v2` | Franka Panda | PASS（Hunyuan3D 芥末瓶） | 5/5 (100.0%) | 7463 端口并行执行中 |
-| `piper_pink_v2` | 双臂 AgileX Piper | PASS（3 空心容器 · 误差 2.6 mm） | 4/5 (80.0%) | 7464 端口并行执行中 |
-| `piper_orange_v2` | 双臂 AgileX Piper | PASS（2 空心容器） | 3/5 (60.0%) | 7465 端口并行执行中 |
-| 合计 | 2 类具身本体 | 6/6 (100.0%) · 16/16 空心容器 | 27/30 (90.0%) | 1/6 已 PASS，其余 5 路并行运行中 |
+| `ep052_v2` | Franka Panda | PASS（水槽 + 空心紫杯 · 误差 6.0 mm） | 5/5 (100.0%) | PASS（9 步 · 抬升 30.8 cm · 误差 7.9 cm · 0 碰撞 · 0 泄漏） |
+| `ep089_v2` | Franka Panda | PASS（多物体桌面 + 紫垫） | 5/5 (100.0%) | 7462/7472 双路赛马并行中 |
+| `mustard_v2` | Franka Panda | PASS（Hunyuan3D 芥末瓶） | 5/5 (100.0%) | 7463/7473 双路赛马并行中 |
+| `piper_pink_v2` | 双臂 AgileX Piper | PASS（3 空心容器 · 误差 2.6 mm） | 4/5 (80.0%) | 7464/7474 双路赛马并行中 |
+| `piper_orange_v2` | 双臂 AgileX Piper | PASS（2 空心容器） | 3/5 (60.0%) | 7465/7475 双路赛马并行中 |
+| 合计 | 2 类具身本体 | 6/6 (100.0%) · 16/16 空心容器 | 27/30 (90.0%) | 2/6 已 PASS（ep091 + ep052），其余 4 场景双路赛马中 |
 
 ---
 

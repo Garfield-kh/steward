@@ -58,7 +58,7 @@ In `phase1-sam`, the console's SAM segmentation panel shows each camera's latest
 
 `ego_predict` accepts `arm: "L"` or `arm: "R"` for `cobot-magic`. Prediction uses that arm’s geometry, and executing the receipt selects the same physical arm and gripper. Omitting `arm` retains the working arm, initially L. Predictions do not switch a running skill. Each gripper retains its own object load; release a drawer handle before switching arms. Single-arm bodies reject an explicit arm selection.
 
-In Phase 0, Cobot Magic and AgileX USD use the measured dimensions of a container and its contents to distinguish a lid from small pieces and reserve space for pouring. The planner keeps position uncertainty in collision checks. It leaves room to tilt the wrist when grasping the rim and tries a more distant approach if the first drawer approach is infeasible.
+In Phase 0, Cobot Magic and AgileX USD use measured dimensions to distinguish a lid from small pieces, grasp the outer rim and reserve space for pouring. When the fingers straddle the rim, they can take a piece inside only if the pinch point is over it. The planner keeps position uncertainty in collision checks. It leaves room to tilt the wrist and can change the approach distance or turn nearer the drawer when furniture blocks the usual turn.
 
 The Cobot head camera origins sit 0.33 m ahead of the base centre, beyond the lift carriage’s forward collision extent. Their base-fixed calibration keeps tabletop detections available while the carriage crosses camera height. Rebuild saved Cobot scenes to use the updated mount; previously captured camera evidence keeps its recorded calibration.
 

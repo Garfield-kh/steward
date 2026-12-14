@@ -801,7 +801,8 @@ class Esim:
             raise PredictionError(f"height {height:.2f} m is outside the lift range [{self.lift_min}, {self.lift_max}]")
         # A drawer only has one entry side. Try farther docks when the first posture or path fails.
         offsets = (0.0,)
-        if self.piper_detections is not None and (mouth_only or require_tilt):
+        piper_drawer = self.piper_detections is not None and (mouth_only or require_tilt)
+        if piper_drawer:
             offsets = (0.0, cfg.dock_backoff_step, 2 * cfg.dock_backoff_step)
         for extra, (edge, normal, depth, _) in itertools.product(offsets, candidates):
             if extra and best is not None:
@@ -891,6 +892,12 @@ class Esim:
                     (rx+(dock[0]-rx)*t, ry+(dock[1]-ry)*t), yaw, carry) is None
                     for t in np.linspace(0., 1., max(2, math.ceil(math.hypot(dock[0]-rx,dock[1]-ry)/.01)+1))))
             blocked = None if reuse_dock else self._turn_blocked(obstacles_dock, predock, self._sweep(carry))
+            if blocked and piper_drawer:
+                # A table behind the robot can block the turn at the usual distance.
+                # Retrace the final straight approach to find a clear, nearer turn.
+                nearer = self._retreat(obstacles_dock, dock, (nx, ny), yaw, carry, cfg.dock_backoff_step)
+                if nearer is not None and math.dist(nearer, dock) < cfg.predock_backoff:
+                    predock, blocked = nearer, None
             if blocked:
                 reasons.append(f"side {normal}: no room to turn at the pre-dock pose ({blocked})")
                 continue
@@ -1091,7 +1098,8 @@ class Esim:
         ``edge_grasp_inset`` inside its extent, the side nearest the robot first; with
         ``edge_grasp_first`` the sides come before the centre. A pourable container (an open box,
         carried with what lies in it) is taken by its rim only, whatever its size: closing over its
-        middle the fingers meet its contents."""
+        middle the fingers meet its contents. With Piper detections, aim at the measured
+        outer edge so the fingers straddle the wall even when pieces lie against it."""
         cfg = self.config
         points = [((tp[0], tp[1]), (0.0, 0.0))]
         box, _, _ = entity_box(target)
@@ -1100,9 +1108,10 @@ class Esim:
             return points
         rx, ry, _ = self._robot_xy_yaw(es)
         c, s = math.cos(box.yaw), math.sin(box.yaw)
+        inset = self._sigma_xy(target) if pourable and self.piper_detections is not None else cfg.edge_grasp_inset
         edges = []
         for lx, ly in ((box.hx, 0.0), (-box.hx, 0.0), (0.0, box.hy), (0.0, -box.hy)):
-            scale = max(math.hypot(lx, ly) - cfg.edge_grasp_inset, 0.0) / math.hypot(lx, ly)
+            scale = max(math.hypot(lx, ly) - inset, 0.0) / math.hypot(lx, ly)
             dx, dy = (c * lx - s * ly) * scale, (s * lx + c * ly) * scale
             edges.append(((tp[0] + dx, tp[1] + dy), (dx, dy)))
         edges.sort(key=lambda e: math.hypot(e[0][0] - rx, e[0][1] - ry))

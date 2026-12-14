@@ -4569,7 +4569,7 @@
     "steward/src/steward/ego/classify.py": "775df9643f963ecd0b5e2c3714e3bd12f748bb30b2cc34d4982da194029fa076",
     "steward/src/steward/ego/cobot_server.py": "edf85468390a0d8654fd767d8a94cad545c583d629f6582ddbf7cf9177c0cfe8",
     "steward/src/steward/ego/cobot_skills.py": "e30e65d31d81d8069535577658ec183cd5cb2642769b6ca5b2d190567d883e2e",
-    "steward/src/steward/ego/esim.py": "66c6690c7b4aaa8d07891b5de4253316b91bbba51ab21074ffddf7ab5ae1c4be",
+    "steward/src/steward/ego/esim.py": "7a17f81dda721d9a27f24423cf2d3cfee1652ebfa56e8cd5e576e7a0729f2363",
     "steward/src/steward/ego/estimator.py": "c1c5e825fb50bcf3b66d4be00c22c38de07b3ffcc9335b77ae9e747826bfb29f",
     "steward/src/steward/ego/fasten.py": "236891a18e439594a1e5a339dc6ffb1573979f0efcac6da3af21c3fdeb958f6e",
     "steward/src/steward/ego/fasten_geometry.py": "31393cfcb888fa266e2c179507f218b3be1ff760d2e63ab4fae4c3b0e4e4051e",
@@ -4591,7 +4591,7 @@
     "steward/src/steward/world/chat.py": "88d4b614d13fb7778c6bab040e182e1dca830603c2aaa8642f7758325adcd70d",
     "steward/src/steward/world/fastening.py": "b27bf53d73d19bd5ec6d8354e6f8aeb356ccd52ff96b09dfe994fa416db3080e",
     "steward/src/steward/world/sensor_cameras.py": "131f092df91b9ac2ce06700027e9b391c6031f7c3ed0d7356a004e94efd210dd",
-    "steward/src/steward/world/sim.py": "a134bf9801d5e8c67687a6f1a84eeb323245f419f382c63b73b340a1bf1183c5",
+    "steward/src/steward/world/sim.py": "6244be9fa431701688891adc1e094815bf46aedb06420a800442f53988d200cd",
     "steward/src/steward/world/world_view.py": "66e653ac4a137d341cb2bbbe3d7fec50e5e128c7660e611bb96363719d696be9"
   },
   "harness": {

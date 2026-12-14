@@ -1129,13 +1129,15 @@ class WorldSim:
         # gripper meets the topmost object under it first (a lid before the pieces in the box);
         # elsewhere the nearest one.
         walls = {ent_id for ent_id, _, _, _, wall in candidates if wall}
+        piper = self.perception.mode == "ideal" and self.template.entity(rs.entity_id).category.value in (
+            "cobot-magic", "agilex-usd")
         best, best_rank, best_d = None, None, None
         for ent_id, obb, d, centred, _ in candidates:
-            # Skip contents only when the fingers are not centred on them: a centred piece in a
-            # pourable box must still beat the box wall (flip-in-air picks were attaching w:box).
-            if container.get(ent_id) in walls and not centred:
-                continue
             over = _under(obb, grip)
+            # A Piper finger can catch the outside of the rim while a nearby piece is
+            # inside the capture radius. Only a pinch above the piece can take it through the rim.
+            if container.get(ent_id) in walls and (not centred or (piper and not over)):
+                continue
             top = obb.center[2] + obb.size[2] / 2 if over else -math.inf
             rank = (centred and (over or not walls), top, -d)
             if best_rank is None or rank > best_rank:

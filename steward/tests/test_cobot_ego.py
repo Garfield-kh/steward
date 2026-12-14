@@ -411,6 +411,8 @@ def test_the_twin_takes_the_puzzle_box_by_its_rim_tilted_and_pours_it_out_onto_t
         _receipt(api, "pick", {"target": lid["id"]})
         _receipt(api, "place", {"on": table["id"], "offset": [0.75, 0.0]})
         taken, _ = _receipt(api, "pick", {"target": box["id"]})
+        robot = next(iter(host.sim.robots.values()))
+        assert any(grip.attached == "w:box" for grip in robot.grippers.values()), "grasp the box by its rim"
         poured, _ = _receipt(api, "pour", {"on": table["id"], "offset": [-0.75, -0.05]})
         return taken["plan"], poured["plan"]
 

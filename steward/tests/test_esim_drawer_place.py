@@ -194,6 +194,32 @@ def test_piper_tries_a_farther_drawer_dock_only_when_the_nearest_pose_is_unreach
     assert not planner.predict(scene, "place", params)["feasible"]
 
 
+def test_piper_can_turn_nearer_the_drawer_when_the_table_blocks_the_normal_turn(monkeypatch):
+    from steward.ego.piper_arm import PiperArmConfig
+
+    model, scene = _drawer_place_scene()
+    planner = Esim(model)
+    planner.piper_detections = PiperArmConfig()
+    params = {"on": "e:21"}
+    original = planner.predict(scene, "place", params)["plan"]
+    blocked = planner._turn_blocked
+
+    def table(obstacles, xy, radius):
+        if math.dist(xy, original["predock"]) < 0.15:
+            return "table"
+        return blocked(obstacles, xy, radius)
+
+    monkeypatch.setattr(planner, "_turn_blocked", table)
+    receipt = planner.predict(scene, "place", params)
+    assert receipt["feasible"], receipt["issues"]
+    plan = receipt["plan"]
+    assert plan["dock"] == pytest.approx(original["dock"])
+    assert math.dist(plan["predock"], plan["dock"]) < planner.config.predock_backoff
+    assert plan["path"][-1] == pytest.approx(plan["predock"])
+    monkeypatch.setattr(planner, "_turn_blocked", lambda *args: "table")
+    assert not planner.predict(scene, "place", params)["feasible"]
+
+
 def test_mouth_only_dock_uses_room_front_when_drawer_yaw_is_wrong():
     """``mouth_only`` reorients via ``_front``; a mis-yawed drawer track still docks on +x."""
     model, scene = _drawer_place_scene(drawer_yaw=math.pi / 2)

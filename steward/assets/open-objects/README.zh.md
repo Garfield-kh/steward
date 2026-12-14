@@ -15,6 +15,12 @@
 | [tools/setup_libero_furniture.py](tools/setup_libero_furniture.py) | 缩放并导入 LIBERO 冰箱/柜子/灶台 |
 | [tools/compose_scenario.py](tools/compose_scenario.py) | 按 JSON 规格调用 `compose-scene` |
 | [tools/run_ego_task_video.py](tools/run_ego_task_video.py) | Phase-0 Ego 抓取放置并录 overview MP4 |
+| [tools/gs_compose.py](tools/gs_compose.py) | 解析 `gaussians.ply` 并按场景位姿拼合 |
+| [tools/dump_camera_pose.py](tools/dump_camera_pose.py) | 导出机器人 / 自由相机位姿供离线 GS |
+| [tools/dump_mesh_layer.py](tools/dump_mesh_layer.py) | 隐藏 GS 道具后导出 mesh RGB-D |
+| [tools/npu_hybrid_render.py](tools/npu_hybrid_render.py) | NPU 3DGS 道具 + 深度标定 hybrid |
+| [tools/npu_scene_render.py](tools/npu_scene_render.py) | 仅 GS 的 NPU 场景视图（调试） |
+| [tools/run_hybrid.sh](tools/run_hybrid.sh) | 一键：位姿 → mesh → hybrid |
 | [scenarios/](scenarios/) | 示例任务场景 / scenario JSON |
 | [workflow.sh](workflow.sh) | 一键：build-kitchen → 导入 → 家具 → compose |
 
@@ -30,6 +36,24 @@ PYTHONPATH=src MUJOCO_GL=egl .venv/bin/python \
 `oo-libero-ego` 在 steward 柜台/餐桌后方放置 LIBERO 家具（fixed），桌面放 open-objects 道具，并挂 `steward-bot` 跑 Ego。运行产物与导入库副本在 `var/`（已被 gitignore）。
 
 布置家具用的网格在 [libero/furniture/](libero/furniture/)。完整 arena XML 在 `libero/scenes/`，仅本机保留并已 gitignore。
+
+### Hybrid 3DGS 外观（任务道具）
+
+DISCOVERSE / EmbodiedGen 物体带已对齐的 `gaussians.ply`。对已 compose 的任务场景，hybrid 用 MuJoCo mesh 画房间/家具/机器人，再用 NPU 光栅化的 3DGS 合成可解析到 PLY 的道具（`discoverse/objects`、`embodiedgen/objects`；`ds-plate` 等连字符资产名对应 `ds_plate/`）。
+
+需要本机物体树（已 gitignore，用前恢复）、Ascend NPU + veld `gauss_splat`，以及已导入对应 MJCF 的 steward root：
+
+```sh
+# 更密的 GS 道具布局（可选；oo-libero-ego 同样可用）
+PYTHONPATH=src .venv/bin/python assets/open-objects/tools/compose_scenario.py \
+  --root var/steward-oo assets/open-objects/scenarios/oo-gs-kitchen.json
+
+# mesh 用 steward Python；NPU 步用 VELD_PY
+sh assets/open-objects/tools/run_hybrid.sh var/steward-oo oo-gs-kitchen
+# 产物：var/steward-oo/runs/hybrid-oo-gs-kitchen/{hybrid.png,hybrid_compare.png,gs_layer.png}
+```
+
+可设置 `VELD_ROOT`、`VELD_PY`；若 MuJoCo EGL 需在容器内跑，设 `DOCKER=<容器名>`。`--skip-mismatched` 会跳过目录中标记为 mesh↔GS 未对齐的条目。
 
 ## LIBERO 与 RoboCasa（精选十个）
 

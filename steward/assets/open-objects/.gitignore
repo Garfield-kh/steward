@@ -19,3 +19,5 @@ libero/scenes/
 # Tool scratch
 tools/__pycache__/
 **/scaled-libero/
+renders/
+logs/

@@ -15,6 +15,12 @@ Tracked code under this directory:
 | [tools/setup_libero_furniture.py](tools/setup_libero_furniture.py) | Scale + import LIBERO fridge/cabinets/stove |
 | [tools/compose_scenario.py](tools/compose_scenario.py) | `compose-scene` wrapper for JSON specs |
 | [tools/run_ego_task_video.py](tools/run_ego_task_video.py) | Phase-0 Ego pick/place + overview MP4 |
+| [tools/gs_compose.py](tools/gs_compose.py) | Resolve `gaussians.ply` and compose at scene poses |
+| [tools/dump_camera_pose.py](tools/dump_camera_pose.py) | Dump robot / free-camera pose for offline GS |
+| [tools/dump_mesh_layer.py](tools/dump_mesh_layer.py) | Mesh RGB-D with GS props hidden |
+| [tools/npu_hybrid_render.py](tools/npu_hybrid_render.py) | NPU 3DGS props + depth-calibrated hybrid |
+| [tools/npu_scene_render.py](tools/npu_scene_render.py) | GS-only NPU scene views (debug) |
+| [tools/run_hybrid.sh](tools/run_hybrid.sh) | One-shot pose → mesh dump → hybrid |
 | [scenarios/](scenarios/) | Example scene/scenario JSON for tasks |
 | [workflow.sh](workflow.sh) | One-shot: build-kitchen → import → furniture → compose |
 
@@ -30,6 +36,24 @@ PYTHONPATH=src MUJOCO_GL=egl .venv/bin/python \
 `oo-libero-ego` places LIBERO furniture (fixed) behind a steward counter/table, open-objects props on surfaces, and a `steward-bot` for Ego skills. Runs and imported library copies stay under `var/` (gitignored).
 
 Kitchen furniture meshes used by the setup tool live in [libero/furniture/](libero/furniture/) (arena-scale components). Full LIBERO arena XMLs under `libero/scenes/` stay local for vignette renders and are gitignored.
+
+### Hybrid 3DGS appearance (task props)
+
+DISCOVERSE / EmbodiedGen objects ship aligned `gaussians.ply`. For a composed task scene, hybrid rendering keeps MuJoCo mesh for room / furniture / robot and composites NPU-rasterised 3DGS for props that resolve a PLY under `discoverse/objects` or `embodiedgen/objects` (hyphen asset ids such as `ds-plate` map to `ds_plate/`).
+
+Requires local object trees (gitignored; restore before use), Ascend NPU + veld `gauss_splat`, and a steward root that already imported the matching MJCF assets:
+
+```sh
+# denser GS prop layout (optional; oo-libero-ego also works)
+PYTHONPATH=src .venv/bin/python assets/open-objects/tools/compose_scenario.py \
+  --root var/steward-oo assets/open-objects/scenarios/oo-gs-kitchen.json
+
+# mesh dump uses steward Python; NPU step uses VELD_PY
+sh assets/open-objects/tools/run_hybrid.sh var/steward-oo oo-gs-kitchen
+# outputs: var/steward-oo/runs/hybrid-oo-gs-kitchen/{hybrid.png,hybrid_compare.png,gs_layer.png}
+```
+
+Set `VELD_ROOT`, `VELD_PY`, and optionally `DOCKER=<container>` when MuJoCo EGL must run inside a container. `--skip-mismatched` drops catalogue entries whose mesh↔GS fit was marked unaligned.
 
 ## LIBERO and RoboCasa (curated ten)
 

@@ -94,6 +94,14 @@ class FakeClient:
         return self.reply(image, prompts)
 
 
+def _empty_crop_requests(calls):
+    """Each empty crop gets a second query for generic shapes at the same resolution."""
+    assert len(calls) % 2 == 0
+    primary, retries = calls[:len(calls) // 2], calls[len(calls) // 2:]
+    assert retries == [(shape, ["object", "block", "rectangle", "cylinder"]) for shape, _ in primary]
+    return [prompts for _, prompts in primary]
+
+
 def test_detections_of_one_object_merge_and_a_small_object_keeps_the_pixels_it_shares():
     shape = (60, 80)
     table, bowl = _box(shape, 30, 60, 0, 80), _box(shape, 25, 35, 30, 40)
@@ -218,7 +226,7 @@ def test_pistol_and_perfume_are_asked_only_inside_a_drawer_crop():
     Segmenter(cfg, client).segment(np.full((*shape, 3), 40, np.uint8))
     full = client.calls[0][1]
     assert "pistol" not in full and "perfume" not in full
-    crops = [prompts for _shape, prompts in client.calls[1:]]
+    crops = _empty_crop_requests(client.calls[1:])
     assert any("pistol" in prompts and "perfume" in prompts for prompts in crops)
     assert any("pistol" not in prompts for prompts in crops)
 
@@ -239,7 +247,7 @@ def test_a_drawer_that_already_fills_the_frame_is_still_asked_about_its_contents
                           crop_categories=("drawer",), crop_target_px=480, crop_max_scale=4.0, max_crops=2)
     client = FakeClient(reply)
     Segmenter(cfg, client).segment(np.full((*shape, 3), 40, np.uint8))
-    crops = [prompts for _shape, prompts in client.calls[1:]]
+    crops = _empty_crop_requests(client.calls[1:])
     assert crops and all("pistol" in prompts and "perfume" in prompts for prompts in crops)
 
 
@@ -267,7 +275,7 @@ def test_a_drawer_crop_includes_the_floor_and_a_table_crop_stays_at_the_top():
                           crop_depth=0.5, drawer_crop_depth=1.0, max_crops=2)
     Segmenter(cfg, FakeClient(reply)).segment(rgb)
     drawer_crops = [image for image, prompts in seen if "perfume" in prompts]
-    table_crops = [image for image, prompts in seen if image.shape[:2] != shape and "perfume" not in prompts]
+    table_crops = [image for image, prompts in seen if image.shape[:2] != shape and prompts == ["bowl"]]
     assert drawer_crops and any(int(image[:, :, 0].max()) > 150 for image in drawer_crops)
     assert table_crops
     assert all(int(image[:, :, 2].max()) < 80 for image in table_crops)
@@ -291,7 +299,7 @@ def test_a_sideboard_crop_is_asked_about_the_pistol():
                           crop_categories=("sideboard",), crop_target_px=480, crop_max_scale=4.0)
     client = FakeClient(reply)
     Segmenter(cfg, client).segment(np.full((*shape, 3), 40, np.uint8))
-    crops = [prompts for _shape, prompts in client.calls[1:]]
+    crops = _empty_crop_requests(client.calls[1:])
     assert crops and all("pistol" in prompts and "perfume" in prompts for prompts in crops)
 
 
@@ -384,7 +392,8 @@ def test_an_enlarged_crop_takes_its_pixels_from_the_frame_the_image_was_reduced_
 
     cfg = SegmenterConfig(vocabulary=VOCAB, crop_prompts=("bowl",), crop_target_px=4000, crop_max_scale=4.0)
     Segmenter(cfg, FakeClient(reply)).segment(np.zeros((*shape, 3), np.uint8), detail)
-    assert len(tiles) == 1
+    assert len(tiles) == 2
+    np.testing.assert_array_equal(tiles[1], tiles[0])
     # The window is rows 34..50 and columns 6..74 of the image; enlarged four times, it is that
     # window of the frame four times its size, pixel for pixel.
     assert np.array_equal(tiles[0], detail[34 * 4:50 * 4, 6 * 4:74 * 4])

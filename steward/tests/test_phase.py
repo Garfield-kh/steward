@@ -15,7 +15,7 @@ from steward.assets.generators import steward_bot
 from steward.authoring.service import AuthoringService
 from steward.ego.classify import classify
 from steward.ego.estimator import EgoEstimator
-from steward.ego.perception import box_of, decode_rgbd
+from steward.ego.perception import box_of, decimated, decode_rgbd
 from steward.ego.runtime import EgoRuntime, RobotLink
 from steward.ego.server import ego_api
 from steward.net import call
@@ -644,13 +644,18 @@ def test_phase1_keeps_the_far_edge_of_a_counter(kitchen_root):
         sim.data.qpos[sim.model.jnt_qposadr[jid]] = val
     sim.command("w:robot-1", {"base": [0.6, -2.2, 1.57]})
     mujoco.mj_forward(sim.model, sim.data)
-    est = EgoEstimator(robot_model=steward_bot().to_dict())
-    est.update_rgbd(decode_rgbd(sim.rgbd("w:robot-1")))
-    gt = sim.entity_obb("w:counter-1")
-    counter = min((t for t in est.tracks.values() if t.category == "counter"),
+    try:
+        frame = decode_rgbd(sim.rgbd("w:robot-1"))
+        gt = sim.entity_obb("w:counter-1")
+    finally:
+        sim.stop()
+    runtime = EgoRuntime(RobotLink("http://unused.invalid"), steward_bot().to_dict())
+    runtime.estimator.update_rgbd(decimated(frame, runtime._perception_rows(frame), runtime.config.depth_join))
+    counter = min((t for t in runtime.estimator.tracks.values() if t.category == "counter"),
                   key=lambda t: float(np.linalg.norm(t.pos - gt.center)))
     assert float(np.linalg.norm(counter.pos - gt.center)) < 0.12
     assert float(np.mean(np.abs(np.sort(counter.size) - np.sort(gt.size)))) < 0.05
+    assert counter.pos[1] + counter.size[1] / 2 == pytest.approx(gt.center[1] + gt.size[1] / 2, abs=0.05)
 
 
 def test_a_label_perception_never_reported_does_not_break_the_next_rgbd_frame(kitchen_root):

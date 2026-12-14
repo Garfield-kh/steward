@@ -4591,7 +4591,7 @@
     "steward/src/steward/world/chat.py": "88d4b614d13fb7778c6bab040e182e1dca830603c2aaa8642f7758325adcd70d",
     "steward/src/steward/world/fastening.py": "b27bf53d73d19bd5ec6d8354e6f8aeb356ccd52ff96b09dfe994fa416db3080e",
     "steward/src/steward/world/sensor_cameras.py": "131f092df91b9ac2ce06700027e9b391c6031f7c3ed0d7356a004e94efd210dd",
-    "steward/src/steward/world/sim.py": "6244be9fa431701688891adc1e094815bf46aedb06420a800442f53988d200cd",
+    "steward/src/steward/world/sim.py": "b3dc6a6faf57101821de8c83ac4ddeb3de6bcb7bacde15ce7111a94c275f47c4",
     "steward/src/steward/world/world_view.py": "66e653ac4a137d341cb2bbbe3d7fec50e5e128c7660e611bb96363719d696be9"
   },
   "harness": {

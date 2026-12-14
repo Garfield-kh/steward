@@ -157,7 +157,10 @@ class GraspConfig:
     handle_kd: float = 120.0
 
 
-def _at_edge(obb, point: np.ndarray, band: float = 0.03, finger: float = 0.015) -> bool:
+FINGER_THICKNESS_M = 0.015
+
+
+def _at_edge(obb, point: np.ndarray, band: float = 0.03, finger: float = FINGER_THICKNESS_M) -> bool:
     """Whether fingers closing at ``point`` close on an oriented box's edge, the wall between them:
     inside it no deeper than ``band`` (a gripper's width) from a side face -- deeper, they close on
     what lies inside it -- or outside it by no more than a finger's thickness."""
@@ -1134,11 +1137,11 @@ class WorldSim:
         best, best_rank, best_d = None, None, None
         for ent_id, obb, d, centred, _ in candidates:
             over = _under(obb, grip)
-            # A Piper finger can catch the outside of the rim while a nearby piece is
-            # inside the capture radius. Only a pinch above the piece can take it through the rim.
-            if container.get(ent_id) in walls and (not centred or (piper and not over)):
-                continue
             top = obb.center[2] + obb.size[2] / 2 if over else -math.inf
+            # A piece can be within the capture radius while the fingers straddle the rim.
+            # The Piper jaws must also overlap the piece and reach its top to lift it.
+            if container.get(ent_id) in walls and (not centred or (piper and grip[2] > top + FINGER_THICKNESS_M)):
+                continue
             rank = (centred and (over or not walls), top, -d)
             if best_rank is None or rank > best_rank:
                 best, best_rank, best_d = ent_id, rank, d

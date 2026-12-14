@@ -192,6 +192,16 @@ def test_piper_grasps_the_outer_rim_even_when_a_piece_is_within_the_capture_radi
         sim._try_attach(rs, grip, link)
         assert grip.attached == "w:box"
         sim._release(rs, grip)
+        # The pinch is directly above a piece by the wall, still at rim height.
+        pinch[0] += 0.016
+        pinch[1] -= 0.031
+        sim._try_attach(rs, grip, link)
+        assert grip.attached == "w:box"
+        sim._release(rs, grip)
+        pinch[2] = sim._entity_pose("w:piece-00")["p"][2]
+        sim._try_attach(rs, grip, link)
+        assert grip.attached.startswith("w:piece-")
+        sim._release(rs, grip)
         pinch[:] = sim._entity_pose("w:piece-00")["p"]
         sim._try_attach(rs, grip, link)
         assert grip.attached == "w:piece-00"

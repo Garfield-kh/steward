@@ -109,12 +109,7 @@ def _patch(monkeypatch, rt):
     monkeypatch.setattr(runtime, "decimated", lambda rgbd, rows, join: rgbd)
 
 
-def _skill_poll_loses_its_keyframe(monkeypatch, flag):
-    monkeypatch.setenv("STEWARD_STALE_FRAME_FIX", "1")
-    if flag:
-        monkeypatch.setenv("STEWARD_KEYFRAME_REDRAW_FIX", "1")
-    else:
-        monkeypatch.delenv("STEWARD_KEYFRAME_REDRAW_FIX", raising=False)
+def _skill_poll_loses_its_keyframe(monkeypatch):
     rt = Rt()
     _patch(monkeypatch, rt)
     rt.frames = [_frame(100.0)]
@@ -131,23 +126,13 @@ def _skill_poll_loses_its_keyframe(monkeypatch, flag):
     return rt
 
 
-def test_without_the_flag_the_dropped_keyframe_stays_booked(monkeypatch):
-    rt = _skill_poll_loses_its_keyframe(monkeypatch, False)
-    assert rt.fused == [100.0] and rt.body == [131.4, 131.8]  # nothing segmented again before t=161
-    assert rt._keyframe["head_camera"]["stamp"] == 131.0
-    assert "redrawn" not in rt.segmentation
-
-
-def test_with_the_flag_the_next_poll_draws_the_view_again(monkeypatch, capsys):
-    rt = _skill_poll_loses_its_keyframe(monkeypatch, True)
+def test_the_next_poll_draws_the_view_again(monkeypatch):
+    rt = _skill_poll_loses_its_keyframe(monkeypatch)
     assert rt.segmented == [100.0, 131.0, 131.8] and rt.fused == [100.0, 131.8]
     assert rt.segmentation["redrawn"] == 1
-    assert "[KEYFRAME_REDRAW] head_camera keyframe of t=131.00" in capsys.readouterr().err
 
 
-def test_a_keyframe_fused_in_time_is_untouched_with_the_flag(monkeypatch):
-    monkeypatch.setenv("STEWARD_STALE_FRAME_FIX", "1")
-    monkeypatch.setenv("STEWARD_KEYFRAME_REDRAW_FIX", "1")
+def test_a_keyframe_fused_in_time_is_untouched(monkeypatch):
     rt = Rt()
     _patch(monkeypatch, rt)
     rt.frames = [_frame(100.0), _frame(100.4), _frame(130.0)]
@@ -155,8 +140,7 @@ def test_a_keyframe_fused_in_time_is_untouched_with_the_flag(monkeypatch):
     assert rt.fused == [100.0, 130.0] and rt.body == [100.4] and "redrawn" not in rt.segmentation
 
 
-def test_a_slot_booked_by_a_newer_keyframe_is_kept(monkeypatch):
-    monkeypatch.setenv("STEWARD_KEYFRAME_REDRAW_FIX", "1")
+def test_a_slot_booked_by_a_newer_keyframe_is_kept():
     rt = Rt()
     rt.estimator.stamp = 140.0
     newer = {"stamp": 139.0}
@@ -165,10 +149,9 @@ def test_a_slot_booked_by_a_newer_keyframe_is_kept(monkeypatch):
     assert rt._keyframe["head_camera"] is newer and "redrawn" not in rt.segmentation
 
 
-def test_off_the_helper_changes_nothing(monkeypatch):
-    monkeypatch.delenv("STEWARD_KEYFRAME_REDRAW_FIX", raising=False)
+def test_an_unbooked_camera_leaves_other_slots_alone():
     rt = Rt()
     header = {"stamp": 131.0}
     rt._keyframe["head_camera"] = header
-    rt._redraw_stale_keyframe(_frame(131.0), [({"camera": "head_camera", "header": header}, None)])
+    rt._redraw_stale_keyframe(_frame(131.0), [({"camera": "wide_camera", "header": header}, None)])
     assert rt._keyframe == {"head_camera": header} and "redrawn" not in rt.segmentation

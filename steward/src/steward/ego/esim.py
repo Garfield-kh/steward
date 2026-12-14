@@ -652,15 +652,13 @@ class Esim:
     def _opening(self, es: SceneState, drawer: Entity) -> float:
         """How far ``drawer`` sticks out of its host, for place/open planning.
 
-        Geometric protrusion alone reads 0 cm when the host box is missing or mis-seated. A drawer
+        Prefer the measured panel opening. With only geometric protrusion, a drawer
         the robot pulled open carries ``state_vars.pulledOpen`` from the estimator; floor the
         opening to :attr:`EsimConfig.drawer_pull` until a push clears that flag.
         """
-        if os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1":
-            # The estimator's panel-based opening.
-            measured = (getattr(drawer, "state_vars", None) or {}).get("drawerOpening")
-            if measured is not None and isinstance(measured.value, dict):
-                return float(measured.value["openingM"])
+        measured = (getattr(drawer, "state_vars", None) or {}).get("drawerOpening")
+        if measured is not None and isinstance(measured.value, dict):
+            return float(measured.value["openingM"])
         furniture = [entity_box(e)[0] for e in es.entities
                      if e.id not in (drawer.id, es.self_id) and self._affords(e, "support-surface")]
         geometric = protrusion(self._front(es, drawer), furniture)
@@ -2901,7 +2899,7 @@ class Esim:
                     # landing from 2 cm onto a 6 mm boss bounces off it and tips).
                     release_gap = .002
                     feature = getattr(held, 'state_vars', {}).get('toolFeature')
-                    if (os.environ.get('STEWARD_HELD_SCREW_LENGTH_FIX') == '1' and feature is not None
+                    if (feature is not None
                             and any(w.get('reason') == 'measured_length_at_grasp'
                                     for w in (feature.value or {}).get('warnings') or [])):
                         # A held screw sized from its depth-camera box
@@ -4675,7 +4673,7 @@ class Esim:
         box = self._front(es, drawer)
         opening = self._opening(es, drawer)
         front_inner = box.hx - 0.05
-        measured = (getattr(drawer, "state_vars", None) or {}).get("drawerOpening") if os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1" else None
+        measured = (getattr(drawer, "state_vars", None) or {}).get("drawerOpening")
         if (measured is not None and isinstance(measured.value, dict) and measured.value.get("panelAlongM") is not None
                 and math.cos(box.yaw - float(measured.value.get("axisYaw", box.yaw))) > 0.9):
             # The open part ends at the observed front panel, not
@@ -4722,18 +4720,21 @@ class Esim:
         _, bottom, top = entity_box(drawer)
         box = self._front(es, drawer)
         n = tuple(params["axis"]) if params.get("axis") else (math.cos(box.yaw), math.sin(box.yaw))
-        # A look along the open drawer can shift the estimated box. The handle just pulled, moved
-        # by that pull, is the one to push back.
+        opening = self._opening(es, drawer)
         if params.get("handle"):
             handle = [float(v) for v in params["handle"]]
         else:
             handle = [box.cx + n[0] * (box.hx - 0.015), box.cy + n[1] * (box.hx - 0.015), (bottom + top) / 2]
-            # Open only (or STEWARD_DRAWER_OPENING_FIX=1 for open drawers): a swollen drawer box
-            # can put the planned handle past the real face on empty air. Close must push the handle
-            # that still sticks out — clamping it to the carcass face then driving
-            # ``distance ≈ opening`` parks the end pose inside the host.
-            opening_fix = os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1"
-            if skill == "open" or opening_fix:
+            measured = drawer.state_vars.get("drawerOpening")
+            panel = measured.value.get("panelAlongM") if measured is not None else None
+            if panel is not None and opening >= 0.08:
+                axis = float(measured.value["axisYaw"])
+                if n[0] * math.cos(axis) + n[1] * math.sin(axis) > 0.9:
+                    offset = float(panel) + 0.01 - (handle[0] * n[0] + handle[1] * n[1])
+                    handle[0] += offset * n[0]
+                    handle[1] += offset * n[1]
+            elif skill == "open":
+                # A swollen box can put an unobserved handle beyond the furniture face.
                 host = self._drawer_furniture(es, drawer)
                 if host is not None:
                     hbox = self._front(es, host)
@@ -4743,24 +4744,10 @@ class Esim:
                         side = hbox.cx * lateral[0] + hbox.cy * lateral[1]
                         along = handle[0] * n[0] + handle[1] * n[1]
                         face = hbox.cx * hn[0] + hbox.cy * hn[1] + hbox.hx + 0.02
-                        out = self._opening(es, drawer) if opening_fix else 0.0
-                        measured = (getattr(drawer, "state_vars", None) or {}).get("drawerOpening") if out >= 0.08 else None
-                        panel = measured.value.get("panelAlongM") if measured is not None else None
-                        if out >= 0.08:
-                            # Opt-in, STEWARD_DRAWER_OPENING_FIX: an open
-                            # drawer's handle is out by its opening, at its observed front panel. Put back
-                            # on the furniture face, the push of that opening drove the base into the
-                            # furniture ("end pose ... collides with" the cabinet) whenever the pull's own
-                            # record was lost.
-                            if panel is not None and math.cos(box.yaw - float(measured.value.get("axisYaw", box.yaw))) > 0.9:
-                                along = float(panel) + 0.01
-                            else:
-                                along = face + out
-                        elif along > face + 0.03:
+                        if along > face + 0.03:
                             along = face
                         handle[0] = n[0] * along + lateral[0] * side
                         handle[1] = n[1] * along + lateral[1] * side
-        opening = self._opening(es, drawer)
         if skill == "open":
             if opening > 0.2:
                 raise PredictionError(f"{drawer.id} is already open ({opening * 100:.0f} cm)")

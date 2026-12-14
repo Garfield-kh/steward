@@ -1377,28 +1377,17 @@ class EgoRuntime:
 
     def _arm_moved(self, last: dict, frame: dict) -> bool:
         """Whether arm motion or any gripper's state changed enough for a near-camera keyframe."""
-        if os.environ.get("STEWARD_DUAL_GRIPPER_FIX") == "1":
-            # A dual-arm body sends ``grippers`` per link and
-            # no ``gripper`` summary, so the segmented (rgbd-segmenter) keyframe test raised KeyError
-            # on every poll and froze perception. Compare each gripper the frames report.
-            grips, wass = dict(frame.get("grippers") or {}), dict(last.get("grippers") or {})
-            if "gripper" in frame or "gripper" in last:
-                grips[""], wass[""] = frame.get("gripper") or {}, last.get("gripper") or {}
-            for lid in set(grips) | set(wass):
-                grip, was = grips.get(lid) or {}, wass.get(lid) or {}
-                if (grip.get("state") != was.get("state")
-                        or any(bool(grip.get(key)) != bool(was.get(key)) for key in ("holding", "holdingHandle"))):
-                    return True
-        else:
-            grips = frame.get("grippers") or {"gripper": frame["gripper"]}
-            previous = last.get("grippers") or {"gripper": last["gripper"]}
-            if grips.keys() != previous.keys():
+        current, previous = dict(frame.get("grippers") or {}), dict(last.get("grippers") or {})
+        if "gripper" in frame or "gripper" in last:
+            current[""] = frame.get("gripper") or {}
+            previous[""] = last.get("gripper") or {}
+        if current.keys() != previous.keys():
+            return True
+        for link, grip in current.items():
+            was = previous[link]
+            if (grip.get("state") != was.get("state")
+                    or any(bool(grip.get(k)) != bool(was.get(k)) for k in ("holding", "holdingHandle"))):
                 return True
-            for lid, grip in grips.items():
-                was = previous[lid]
-                if (grip.get("state") != was.get("state")
-                        or any(bool(grip.get(key)) != bool(was.get(key)) for key in ("holding", "holdingHandle"))):
-                    return True
         for jid, kind in self._arm_joints.items():
             if jid not in frame["joints"] or jid not in last["joints"]:
                 continue
@@ -1665,41 +1654,23 @@ class EgoRuntime:
     def _redraw_stale_keyframe(self, frame: dict, pairs: list) -> None:
         """Return a discarded keyframe's slot so the next poll can segment the view. Leave a slot already
         booked by a newer frame alone."""
-        if os.environ.get("STEWARD_KEYFRAME_REDRAW_FIX") != "1":
-            return
         for rgbd, _whole in pairs:
             camera, header = rgbd["camera"], rgbd["header"]
             booked = self._keyframe.get(camera)
             if booked is not None and (booked is header or booked.get("stamp") == header.get("stamp")):
                 del self._keyframe[camera]
                 self.segmentation["redrawn"] = int(self.segmentation.get("redrawn", 0)) + 1
-                print(f"[KEYFRAME_REDRAW] {camera} keyframe of t={float(header['stamp']):.2f} overtaken by a body-only "
-                      f"update (estimate at t={float(self.estimator.stamp):.2f}): dropped, drawn again on the next poll",
-                      file=sys.stderr, flush=True)
 
     def _stale_frame(self, frame: dict) -> bool:
-        """Opt-in, STEWARD_STALE_FRAME_FIX=1: whether ``frame`` is an older
-        frame of this episode that another poll overtook, to be skipped rather than taken for a reset.
-        With a remote segmenter one poll can take seconds of wall time, while a skill's own poll
-        (screw_holes, inspect) fuses a newer frame. The slow poll's frame then has an older stamp and
-        :meth:`_new_episode` saw the clock go back. In cobot-drive-screws phase1-sam the Ego
-        state was rebuilt from scratch twice, at t=73 (32 -> 10 objects, esVersion back to 18) and
-        t=88 (24 -> 2, esVersion 6), and the recipe found no board. A real reset numbers a new episode
-        or sets the clock back further than 5 s.
+        """Skip out-of-order updates within a numbered episode.
 
-        A world that numbers its episodes (the sim takes a new number on every load and reset) never
-        sets the clock back within one, so there an older frame of the same episode is stale however
-        far back it lies: screw-board phase1-sam still rebuilt the Ego state from scratch
-        three times (t=379, 680 and 984, esVersion back to 2-4, the board e:8 -> e:7 -> e:10 -> gone)
-        when a remote SAM poll, which can now also wait out STEWARD_SAM_RETRY_FIX's 2/5/10 s retries,
-        fell more than 5 s behind a skill's own poll."""
-        if os.environ.get("STEWARD_STALE_FRAME_FIX") != "1":
-            return False
-        if self._episode is not None and frame.get("episode") != self._episode:
+        Without episode numbers, a clock rollback of at least five seconds signals a reset.
+        A change in numbering always goes through the normal episode transition.
+        """
+        if frame.get("episode") != self._episode:
             return False
         lag = float(self.estimator.stamp) - float(frame["stamp"])
-        numbered = self._episode is not None and frame.get("episode") is not None
-        if 1e-6 < lag and (lag < 5.0 or numbered):
+        if lag > 1e-6 and (self._episode is not None or lag < 5.0):
             self.stale_frames_skipped = getattr(self, "stale_frames_skipped", 0) + 1
             return True
         return False

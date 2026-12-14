@@ -6,15 +6,10 @@ import numpy as np
 import pytest
 
 
-def _held(monkeypatch, flag: bool, shift, length=0.16, category="electric_screwdriver"):
+def _held(shift, length=0.16, category="electric_screwdriver"):
     from steward.assets.generators import steward_bot
     from steward.ego.estimator import EgoEstimator, Track
 
-    monkeypatch.setenv("STEWARD_HELD_TOOL_BOX_FIX", "1")
-    if flag:
-        monkeypatch.setenv("STEWARD_HELD_DRIVER_REFIT_FIX", "1")
-    else:
-        monkeypatch.delenv("STEWARD_HELD_DRIVER_REFIT_FIX", raising=False)
     est = EgoEstimator(robot_model=steward_bot().to_dict())
     grip = np.asarray(est.gripper_position(), float)
     size = np.array([0.16, 0.035, 0.039]) if category == "electric_screwdriver" else np.array([0.016, 0.016, 0.06])
@@ -35,13 +30,8 @@ def _held(monkeypatch, flag: bool, shift, length=0.16, category="electric_screwd
             np.asarray(ent.pose.value["p"], float))
 
 
-def test_far_shaft_swells_the_box_without_the_flag(monkeypatch):
-    size, _, _ = _held(monkeypatch, False, [0.25, 0.5, 0.1])
-    assert max(size) > 0.5, size
-
-
-def test_far_shaft_is_recentred_with_the_flag(monkeypatch):
-    size, feat, centre = _held(monkeypatch, True, [0.25, 0.5, 0.1])
+def test_far_shaft_is_recentred():
+    size, feat, centre = _held([0.25, 0.5, 0.1])
     assert max(size) < 0.30 and sorted(size)[1] < 0.10, size
     mid = (np.asarray(feat["tip"]) + np.asarray(feat["head"])) / 2
     assert np.linalg.norm(mid - centre) < 1e-6
@@ -49,21 +39,21 @@ def test_far_shaft_is_recentred_with_the_flag(monkeypatch):
     assert abs(feat["lengthM"] - 0.16) < 1e-6
 
 
-def test_overlong_shaft_is_clipped_with_the_flag(monkeypatch):
-    size, feat, _ = _held(monkeypatch, True, [0.0, 0.0, 0.0], length=0.9)
+def test_overlong_shaft_is_clipped():
+    size, feat, _ = _held([0.0, 0.0, 0.0], length=0.9)
     assert feat["lengthM"] == pytest.approx(1.3 * 0.16)
     assert max(size) < 0.30, size
 
 
 @pytest.mark.parametrize("shift", [[0.0, 0.0, 0.0], [0.02, -0.02, 0.01]])
-def test_a_shaft_on_the_held_pose_is_unchanged(monkeypatch, shift):
-    a, fa, _ = _held(monkeypatch, False, shift)
-    b, fb, _ = _held(monkeypatch, True, shift)
-    assert b == pytest.approx(a, abs=1e-9)
-    assert fb["tip"] == pytest.approx(fa["tip"]) and fb["source"] == fa["source"]
+def test_a_shaft_on_the_held_pose_is_unchanged(shift):
+    size, feature, centre = _held(shift)
+    assert feature["tip"] == pytest.approx(centre + shift + [0.08, 0, 0])
+    assert feature["source"] == "grasp_relative_plus_encoders"
+    assert size == pytest.approx([0.20, 0.04, 0.04] + 2 * np.abs(shift))
 
 
-def test_a_held_screw_is_left_alone(monkeypatch):
-    a, fa, _ = _held(monkeypatch, False, [0.2, 0.0, 0.0], length=0.06, category="toy_screw")
-    b, fb, _ = _held(monkeypatch, True, [0.2, 0.0, 0.0], length=0.06, category="toy_screw")
-    assert b == pytest.approx(a, abs=1e-9) and fb == fa
+def test_a_held_screw_is_left_alone():
+    _, feature, centre = _held([0.2, 0.0, 0.0], length=0.06, category="toy_screw")
+    assert feature["tip"] == pytest.approx(centre + [0.2, 0, 0.03])
+    assert feature["head"] == pytest.approx(centre + [0.2, 0, -0.03])

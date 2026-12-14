@@ -1,4 +1,4 @@
-"""Opt-in drawer opening from the observed front panel."""
+"""Drawer opening from the observed front panel."""
 import types
 
 import numpy as np
@@ -8,8 +8,6 @@ from steward.ego import esim as esim_mod
 from steward.ego.esim import Esim
 from steward.ego.estimator import EgoEstimator, Track
 from steward.ego.planner import Box2D
-
-FLAG = "STEWARD_DRAWER_OPENING_FIX"
 
 
 def _track(tid, category, pos, size, yaw=0.0, observations=20):
@@ -37,33 +35,24 @@ def _scene(smear=False):
     return _estimator(*tracks), drawer
 
 
-def test_swollen_open_drawer_reads_its_panel(monkeypatch):
+def test_swollen_open_drawer_reads_its_panel():
     est, drawer = _scene()
-    monkeypatch.delenv(FLAG, raising=False)
-    assert est.drawer_opening(drawer) == pytest.approx(0.39, abs=0.01)  # the box front, 9 cm past the panel
-    monkeypatch.setenv(FLAG, "1")
     assert est.drawer_opening(drawer) == pytest.approx(0.30, abs=0.005)
 
 
-def test_a_smear_across_the_room_is_not_the_drawer_host(monkeypatch):
+def test_a_smear_across_the_room_is_not_the_drawer_host():
     est, drawer = _scene(smear=True)
-    if "support-surface" not in est.tracks["e:9"].affordances:
-        pytest.skip("unknown boxes are not support surfaces here")
-    monkeypatch.delenv(FLAG, raising=False)
-    assert est.drawer_opening(drawer) == 0.0
-    monkeypatch.setenv(FLAG, "1")
     assert est.drawer_opening(drawer) == pytest.approx(0.30, abs=0.005)
 
 
-def test_the_panel_moves_with_the_drawer(monkeypatch):
+def test_the_panel_moves_with_the_drawer():
     est, drawer = _scene()
-    monkeypatch.setenv(FLAG, "1")
     est._translate_track(drawer, np.array([0.30, 0.0, 0.0]))  # pushed shut
     assert drawer.front[0] == pytest.approx(2.455)
     assert est.drawer_opening(drawer) == pytest.approx(0.0, abs=0.005)
-    monkeypatch.delenv(FLAG, raising=False)
     est._translate_track(drawer, np.array([-0.30, 0.0, 0.0]))
-    assert drawer.front[0] == pytest.approx(2.455)  # off: the panel stays where it was seen
+    assert drawer.front[0] == pytest.approx(2.155)
+    assert est.drawer_opening(drawer) == pytest.approx(0.30, abs=0.005)
 
 
 def test_esim_reads_the_measured_opening_and_places_up_to_the_panel(monkeypatch):
@@ -76,23 +65,19 @@ def test_esim_reads_the_measured_opening_and_places_up_to_the_panel(monkeypatch)
     monkeypatch.setattr(sim, "_contents", lambda es, d, exclude=None: [], raising=False)
     monkeypatch.setattr(esim_mod, "entity_box", lambda e: (front, 0.55, 0.77))
     held = types.SimpleNamespace(id="e:30")
-    monkeypatch.setenv(FLAG, "1")
     assert sim._opening(None, drawer) == pytest.approx(0.30)
     spot, area, _bottom, _issues = sim._drawer_spot(None, drawer, held, 0.04)
     assert 2.155 + 0.04 < spot[0] < 2.455  # in the part that is out, short of the panel
-    monkeypatch.delenv(FLAG, raising=False)
+    drawer.state_vars.clear()
     monkeypatch.setattr(sim, "_opening", lambda es, d: 0.30, raising=False)
     spot, _area, _bottom, _issues = sim._drawer_spot(None, drawer, held, 0.04)
-    assert spot[0] > 2.455  # off: the open part is counted from the seated box, inside the carcass
+    assert spot[0] > 2.455  # Without a panel, measure from the box.
 
 
-def test_a_carcass_recentred_on_the_open_drawer_keeps_the_shut_front(monkeypatch):
+def test_a_carcass_recentred_on_the_open_drawer_keeps_the_shut_front():
     est, drawer = _scene()
-    monkeypatch.setenv(FLAG, "1")
     est._translate_track(drawer, np.array([0.30, 0.0, 0.0]))  # seen shut: the panel on the face
     assert est.drawer_opening(drawer) == pytest.approx(0.0, abs=0.005)
     est._translate_track(drawer, np.array([-0.30, 0.0, 0.0]))  # pulled out again
     est.tracks["e:1"].pos = est.tracks["e:1"].pos + np.array([-0.22, 0.0, 0.0])  # carcass box moved onto it
     assert est.drawer_opening(drawer) == pytest.approx(0.30, abs=0.005)
-    monkeypatch.delenv(FLAG, raising=False)
-    assert est.drawer_opening(drawer) == pytest.approx(0.17, abs=0.01)  # off: the box past the moved carcass

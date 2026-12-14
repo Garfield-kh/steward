@@ -2352,8 +2352,7 @@ class EgoEstimator:
                         continue
                     if float(np.linalg.norm(a.pos - b.pos)) > 0.5 * max(a.footprint, b.footprint) + 0.05:
                         continue
-                    if os.environ.get("STEWARD_BOARD_TRACK_FIX") == "1" and (_part_in_holed_body(a, b)
-                                                                           or _swells_holed_body(a, b)):
+                    if _part_on_board(a, b) or _swells_board(a, b):
                         # The driver parked against the board, or a strip
                         # boxed beside it, shares a few surfaces with it; unioned in, the board swelled to 0.5-0.7 m
                         # and was folded into the table as a furniture duplicate (label, id and holes lost).
@@ -2441,8 +2440,7 @@ class EgoEstimator:
                         continue
                     if float(np.linalg.norm(a.pos - b.pos)) > 0.5 * max(a.footprint, b.footprint) + 0.05:
                         continue
-                    if os.environ.get("STEWARD_BOARD_TRACK_FIX") == "1" and (_part_in_holed_body(a, b)
-                                                                           or _swells_holed_body(a, b)):
+                    if _part_on_board(a, b) or _swells_board(a, b):
                         # The driver parked against the board, or a strip
                         # boxed beside it, shares a few surfaces with it; unioned in, the board swelled to 0.5-0.7 m
                         # and was folded into the table as a furniture duplicate (label, id and holes lost).
@@ -2545,7 +2543,7 @@ class EgoEstimator:
                     continue  # a pistol or perfume in the drawer is not a second name for the drawer front
                 if float(np.linalg.norm(a.pos[:2] - b.pos[:2])) > 0.08:
                     continue
-                if os.environ.get("STEWARD_BOARD_TRACK_FIX") == "1" and _part_in_holed_body(a, b):
+                if _part_on_board(a, b):
                     # A screw standing in a board hole is a second
                     # object, not a second name for the board; folding the board into the tighter screw
                     # lost the board's track, its label and its holes.
@@ -2616,14 +2614,13 @@ class EgoEstimator:
                     # of a bottle is tighter than the bottle. The box seen more often has the views
                     # its size and colour are taken from.
                     keep, drop = (a, b) if a.observations > b.observations else (b, a)
-                elif (os.environ.get("STEWARD_BOARD_TRACK_FIX") == "1"
-                      and _holed_body(a) != _holed_body(b)
-                      and (a if _holed_body(a) else b).observations >= ESTABLISHED_VIEWS):
+                elif (_is_screw_board(a) != _is_screw_board(b)
+                      and (a if _is_screw_board(a) else b).observations >= ESTABLISHED_VIEWS):
                     # A mask over the board and the screws
                     # standing in it is boxed like the board but 9 cm tall, so _tighter kept it and the
                     # board's track, label and holes ended (screw-board phase1: the board e:15, 922
                     # views, folded into a "bowl" e:2571 of 0.29 x 0.21 x 0.09 m). The board is the object.
-                    keep, drop = (a, b) if _holed_body(a) else (b, a)
+                    keep, drop = (a, b) if _is_screw_board(a) else (b, a)
                     self.board_merge_kept = getattr(self, "board_merge_kept", 0) + 1
                 elif a.observations >= ESTABLISHED_VIEWS and b.observations <= 2:
                     keep, drop = a, b  # one view beside an established box is a partial view of it
@@ -2699,12 +2696,9 @@ class EgoEstimator:
                     continue
                 if not _boxes_meet(a, b, 0.20):
                     continue
-                if os.environ.get("STEWARD_SIDEBOARD_SPAN_FIX") == "1" and (
-                        max(a.footprint, b.footprint) > 2.0
+                if (max(a.footprint, b.footprint) > 2.0
                         or float(np.linalg.norm(a.pos[:2] - b.pos[:2])) + (a.footprint + b.footprint) / 2 > 2.2):
-                    # Opt-in: two pieces that would together be longer than any sideboard are not
-                    # one. A long unknown smear along a wall otherwise swallows the sideboard and
-                    # then everything it meets, until one "unknown" box spans the room.
+                    # A wall-length fragment can overlap several distinct cabinets.
                     continue
                 keep, drop = (a, b) if a.observations >= b.observations else (b, a)
                 keep.voxels = self._union(keep.voxels, drop.voxels)
@@ -4567,8 +4561,7 @@ class EgoEstimator:
                 continue
             if track.id in self._opened_drawers and self.drawer_opening(track) >= 0.08:
                 continue
-            if (os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1" and track.front is not None
-                    and self.drawer_opening(track) >= 0.08):
+            if track.front is not None and self.drawer_opening(track) >= 0.08:
                 continue  # Its front panel is out: a new track of the open drawer
             host = self._furniture_of(track)
             if host is None or host.category not in ("sideboard", "cabinet"):
@@ -4856,7 +4849,7 @@ class EgoEstimator:
             if len(points) > self.config.points_per_cloud:
                 points = points[self._rng.choice(len(points), self.config.points_per_cloud, replace=False)]
             board_box = ((track.voxels, track.span, track.pos.copy(), track.size.copy(), float(track.yaw))
-                         if os.environ.get("STEWARD_BOARD_BOX_FIX") == "1" else None)
+                         if track.observations >= ESTABLISHED_VIEWS and _is_screw_board(track) else None)
             steady_box = ((track.voxels, track.span, track.pos.copy(), track.size.copy(), float(track.yaw))
                           if os.environ.get("STEWARD_BOARD_STEADY_FIX") == "1" and track.label == "screw_board"
                           and not track.held and not track.carried else None)
@@ -4865,7 +4858,6 @@ class EgoEstimator:
                 track.span = _larger_span(track.span, seg.span)
             self._rebuild_geometry(track, cam_p, seg.range)
             if board_box is not None and _holed_box_cut(track, board_box[3]):
-                # Opt-in, STEWARD_BOARD_BOX_FIX=1: see _holed_box_cut.
                 track.voxels, track.span, track.pos, track.size, track.yaw = board_box
                 self.board_box_kept = getattr(self, "board_box_kept", 0) + 1
             if steady_box is not None and _board_jumped(track, steady_box[2]):
@@ -5013,7 +5005,7 @@ class EgoEstimator:
             if len(points) > self.config.points_per_cloud:
                 points = points[self._rng.choice(len(points), self.config.points_per_cloud, replace=False)]
             board_box = ((track.voxels, track.span, track.pos.copy(), track.size.copy(), float(track.yaw))
-                         if os.environ.get("STEWARD_BOARD_BOX_FIX") == "1" else None)
+                         if track.observations >= ESTABLISHED_VIEWS and _is_screw_board(track) else None)
             steady_box = ((track.voxels, track.span, track.pos.copy(), track.size.copy(), float(track.yaw))
                           if os.environ.get("STEWARD_BOARD_STEADY_FIX") == "1" and track.label == "screw_board"
                           and not track.held and not track.carried else None)
@@ -5022,7 +5014,6 @@ class EgoEstimator:
                 track.span = _larger_span(track.span, seg.span)
             self._rebuild_geometry(track, cam_p, seg.range)
             if board_box is not None and _holed_box_cut(track, board_box[3]):
-                # Opt-in, STEWARD_BOARD_BOX_FIX=1: see _holed_box_cut.
                 track.voxels, track.span, track.pos, track.size, track.yaw = board_box
                 self.board_box_kept = getattr(self, "board_box_kept", 0) + 1
             if steady_box is not None and _board_jumped(track, steady_box[2]):
@@ -5967,10 +5958,8 @@ class EgoEstimator:
 
         def _adopt_tip_roll(self, track: Track, quat: list[float]) -> None:
             """Update ``track.tip_roll`` from a detection quat with snap + two-view hysteresis."""
-            # Opt-in, STEWARD_SCREW_TIP_FIX=1: a head-down toy screw
-            # stays head-down (pi) instead of snapping to tip-down.
-            keep_pi = track.flip_upside_down or (os.environ.get("STEWARD_SCREW_TIP_FIX") == "1"
-                                                 and track.category == "toy_screw")
+            # A screw standing on its head has the opposite insertion direction.
+            keep_pi = track.flip_upside_down or track.category == "toy_screw"
             snapped = self._snap_tip_roll(tip_roll_from_quat(quat), keep_upside_down=keep_pi)
             if snapped is None:
                 return
@@ -6484,20 +6473,7 @@ class EgoEstimator:
                 track.held_grasp_geometry['graspWrist'] = {
                     k:float((joints or self.joints).get(k, 0.)) for k in ('wrist_roll','wrist_pitch')}
             feature = (pregrasp if grasp_endpoints.enabled() and pregrasp else track.tool_feature or geometry)
-            if (os.environ.get("STEWARD_HELD_SCREW_LENGTH_FIX") == "1" and feature and track.category == "toy_screw"
-                    and feature.get("source") == "catalogue_pose_estimate"):
-                # The catalogue endpoints give every toy screw the
-                # 22 mm airplane screw's length, and the held screw's box is built from them (16 x 16 x
-                # 38 mm). The 66 mm board screw was then released 2.7 cm too low for a tip-down insert,
-                # its tip pushed into the board, and it sprang off. Use the length measured along the same
-                # axis while it stood whole before the grasp when that is clearly longer.
-                measured = float(np.max(track.size))
-                if feature["lengthM"] + 0.01 < measured < 0.15:
-                    axis, centre = np.asarray(feature["axis"], float), np.asarray(track.pos, float)
-                    feature = {**feature, "tip": (centre - axis * measured / 2).tolist(),
-                               "head": (centre + axis * measured / 2).tolist(), "lengthM": measured,
-                               "warnings": [*feature.get("warnings", []),
-                                            dict(reason="measured_length_at_grasp", lengthM=round(measured, 4))]}
+            feature = _measured_screw_feature(track, feature)
             if os.environ.get("STEWARD_SAM_BOARD_PRIOR_FIX") == "1" and feature and track.category == "toy_screw":
                 feature = _standing_screw_feature(track, feature, self.stamp)
             track.held_tool_feature = transform_feature(feature, rot.T, -rot.T @ closed_at) if feature else None
@@ -6628,20 +6604,7 @@ class EgoEstimator:
             from steward.ego.fasten_geometry import transform_feature, nominal_tool
             feature = track.tool_feature or nominal_tool(track.category, track.pos, track.size,
                                                          matrix_from_quat(quat_from_yaw(track.yaw)), self.stamp)
-            if (os.environ.get("STEWARD_HELD_SCREW_LENGTH_FIX") == "1" and feature and track.category == "toy_screw"
-                    and feature.get("source") == "catalogue_pose_estimate"):
-                # The catalogue endpoints give every toy screw the
-                # 22 mm airplane screw's length, and the held screw's box is built from them (16 x 16 x
-                # 38 mm). The 66 mm board screw was then released 2.7 cm too low for a tip-down insert,
-                # its tip pushed into the board, and it sprang off. Use the length measured along the same
-                # axis while it stood whole before the grasp when that is clearly longer.
-                measured = float(np.max(track.size))
-                if feature["lengthM"] + 0.01 < measured < 0.15:
-                    axis, centre = np.asarray(feature["axis"], float), np.asarray(track.pos, float)
-                    feature = {**feature, "tip": (centre - axis * measured / 2).tolist(),
-                               "head": (centre + axis * measured / 2).tolist(), "lengthM": measured,
-                               "warnings": [*feature.get("warnings", []),
-                                            dict(reason="measured_length_at_grasp", lengthM=round(measured, 4))]}
+            feature = _measured_screw_feature(track, feature)
             if os.environ.get("STEWARD_SAM_BOARD_PRIOR_FIX") == "1" and feature and track.category == "toy_screw":
                 feature = _standing_screw_feature(track, feature, self.stamp)
             track.held_tool_feature = transform_feature(feature, rot.T, -rot.T @ closed_at) if feature else None
@@ -7202,29 +7165,23 @@ class EgoEstimator:
     def drawer_opening(self, drawer: Track) -> float:
         """How far a drawer sticks out of the furniture holding it, along the drawer's front axis.
 
-        After the robot pulls a drawer out (:attr:`_pulled_open`), a missing or mis-seated host can
-        make :func:`protrusion` read 0 cm while the drawer is still open. Floor the opening to the
-        remembered pull until :meth:`shift` records a push shut.
+        Use the panel and its host when available. A remembered pull sets the minimum
+        opening when no host can be identified.
         """
+        opening = self._panel_opening(drawer)
+        if opening is not None:
+            return opening
         furniture = [_box2d(t) for t in self.tracks.values()
                      if t.id != drawer.id and "support-surface" in t.affordances]
-        if os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1":
-            opening = self._drawer_opening_fix(drawer)
-            if opening is not None:
-                return opening
         geometric = protrusion(self.front(drawer), furniture)
         if drawer.id in self._pulled_open:
             return max(geometric, DRAWER_REMEMBERED_OPEN_M)
         return geometric
 
-    def _drawer_opening_fix(self, drawer: Track) -> float | None:
-        """Opt-in, STEWARD_DRAWER_OPENING_FIX=1: the opening is the observed front panel (:attr:`Track.front`, moved with every pull or
-        push the robot makes) past the front of the furniture piece the drawer sits in, not the
-        fused box past any support surface. Views along an open drawer swell its box by up to
-        10 cm toward the room (an open drawer read 0.35 m while out 0.30 m), and a long smear
-        boxed across the room as a support surface reached past the furniture front and made the
-        drawer read 0 cm. Only a cabinet, sideboard or counter is the drawer's host. None when
-        no such host holds the drawer's back end."""
+    def _panel_opening(self, drawer: Track) -> float | None:
+        """Measure the front panel relative to its host, using a known shut position when available."""
+        if drawer.front is None:
+            return None
         box = self.front(drawer)
         n = np.array([math.cos(box.yaw), math.sin(box.yaw)])
         back = (box.cx - n[0] * (box.hx - 0.03), box.cy - n[1] * (box.hx - 0.03))
@@ -7232,8 +7189,6 @@ class EgoEstimator:
                  and _box2d(t).contains(back[0], back[1], inflate=0.05)]
         if not hosts:
             return None
-        if drawer.front is None:
-            return protrusion(box, [_box2d(t) for t in hosts])
         host = max(hosts, key=lambda t: t.observations)
         reach = max(float(c @ n) for c in _box2d(host).corners())
         along = float(np.asarray(drawer.front, float)[:2] @ n)
@@ -7380,13 +7335,7 @@ class EgoEstimator:
                 self.stale_flip_records_dropped = getattr(self, 'stale_flip_records_dropped', 0) + 1
             track.var = np.maximum(track.var, 0.02**2)
             track.voxels = None
-            if os.environ.get("STEWARD_RELEASE_SPAN_FIX") == "1":
-                # The span is the box where the object was last seen
-                # before the carry (screw-board phase1: the screw e:10 released into hole_2 kept the span of its pick
-                # spot 0.45 m away). _small_observations_apart then called every view at the release spot
-                # another piece, a new track took them, and the seat check never saw e:10 (_unmark_held
-                # clears the span the same way).
-                track.span = None
+            track.span = None  # The pre-grasp span belongs to the pick site.
             track.interface_motion_at = float(self.stamp)
             track.interface_last_geometry = None
             track.interface_views.clear()
@@ -7503,13 +7452,7 @@ class EgoEstimator:
             # the object replaces it, rather than an unobserved spot standing as an observation.
             track.predicted_spot = track.pos.copy()
             track.voxels = None
-            if os.environ.get("STEWARD_RELEASE_SPAN_FIX") == "1":
-                # The span is the box where the object was last seen
-                # before the carry (screw-board phase1: the screw e:10 released into hole_2 kept the span of its pick
-                # spot 0.45 m away). _small_observations_apart then called every view at the release spot
-                # another piece, a new track took them, and the seat check never saw e:10 (_unmark_held
-                # clears the span the same way).
-                track.span = None
+            track.span = None  # The pre-grasp span belongs to the pick site.
             track.interface_motion_at = float(self.stamp)
             track.interface_last_geometry = None
             track.interface_views.clear()
@@ -7711,7 +7654,7 @@ class EgoEstimator:
         rows = [(row[0] + step, *row[1:]) for row in track.recent]
         track.recent.clear()
         track.recent.extend(rows)
-        if track.front is not None and os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1":
+        if track.front is not None:
             # The front panel moves with the drawer.
             track.front = track.front + step[:2]
 
@@ -8131,23 +8074,9 @@ class EgoEstimator:
                         feature['source'] = 'grasp_relative_plus_encoders'
                         feature['grip'] = self.gripper_position(self.held_gripper,
                             (self_frame or {}).get('joints'), (self_frame or {}).get('odometry')).tolist()
-                        if os.environ.get('STEWARD_HELD_DRIVER_REFIT_FIX') == '1':
-                            feature = _refit_held_feature(feature, np.asarray(ent.pose.value['p'], float), track.category)
+                        feature = _refit_held_feature(feature, np.asarray(ent.pose.value['p'], float), track.category)
                     if feature and track.held:
-                        centre = np.asarray(ent.pose.value['p'])
-                        ends = np.array([feature['tip'], feature['head']])
-                        rel = ends - centre
-                        if os.environ.get('STEWARD_HELD_TOOL_BOX_FIX') == '1':
-                            # The box size is read in the frame of
-                            # the entity's heading (Box2D: yaw, sx/2, sy/2), so measure the tool's xy extent
-                            # along that heading, not along the world axes; z stays the world height. A
-                            # driver held with its shaft along world y (yaw 90) was sized [0.05, 0.21] and so
-                            # modelled with its shaft along x: every place near the robot-side edge was
-                            # refused as overhanging it ("within 0.11 m of the edge").
-                            yaw_ = yaw_from_quat(ent.pose.value['q'])
-                            cy_, sy_ = math.cos(yaw_), math.sin(yaw_)
-                            rel = np.column_stack([cy_*rel[:, 0] + sy_*rel[:, 1], -sy_*rel[:, 0] + cy_*rel[:, 1], rel[:, 2]])
-                        ent.rigid.links[0].geometry['collision'][0]['size'] = (2*np.max(abs(rel),axis=0)+2*feature['radiusM']).tolist()
+                        ent.rigid.links[0].geometry['collision'][0]['size'] = _held_tool_size(ent.pose.value, feature)
                     if feature:
                         ent.state_vars['toolFeature'] = Est(value=feature, src='observed' if
                             not track.held and feature.get('source') == 'rgbd_endpoint_width' else 'inferred')
@@ -8184,12 +8113,9 @@ class EgoEstimator:
                         and self.grasp_misses(track.id) >= 2):
                     # The planner does not keep room for it.
                     ent.state_vars['graspMisses'] = Est(value=self.grasp_misses(track.id), src='observed')
-                if (track is not None and track.category == "drawer"
-                        and os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1"):
-                    # The planner reads the opening measured here.
+                if track is not None and track.category == "drawer" and track.front is not None:
                     dbox = self.front(track)
-                    panel = None if track.front is None else float(
-                        np.asarray(track.front, float)[:2] @ np.array([math.cos(dbox.yaw), math.sin(dbox.yaw)]))
+                    panel = float(np.asarray(track.front, float)[:2] @ np.array([math.cos(dbox.yaw), math.sin(dbox.yaw)]))
                     ent.state_vars['drawerOpening'] = Est(value={'openingM': float(self.drawer_opening(track)),
                                                                  'panelAlongM': panel, 'axisYaw': float(dbox.yaw)},
                                                           src='observed')
@@ -8225,23 +8151,9 @@ class EgoEstimator:
                         feature['source'] = 'grasp_relative_plus_encoders'
                         feature['grip'] = self.gripper_position(track.held_by,
                             (self_frame or {}).get('joints'), (self_frame or {}).get('odometry')).tolist()
-                        if os.environ.get('STEWARD_HELD_DRIVER_REFIT_FIX') == '1':
-                            feature = _refit_held_feature(feature, np.asarray(ent.pose.value['p'], float), track.category)
+                        feature = _refit_held_feature(feature, np.asarray(ent.pose.value['p'], float), track.category)
                     if feature and track.held:
-                        centre = np.asarray(ent.pose.value['p'])
-                        ends = np.array([feature['tip'], feature['head']])
-                        rel = ends - centre
-                        if os.environ.get('STEWARD_HELD_TOOL_BOX_FIX') == '1':
-                            # The box size is read in the frame of
-                            # the entity's heading (Box2D: yaw, sx/2, sy/2), so measure the tool's xy extent
-                            # along that heading, not along the world axes; z stays the world height. A
-                            # driver held with its shaft along world y (yaw 90) was sized [0.05, 0.21] and so
-                            # modelled with its shaft along x: every place near the robot-side edge was
-                            # refused as overhanging it ("within 0.11 m of the edge").
-                            yaw_ = yaw_from_quat(ent.pose.value['q'])
-                            cy_, sy_ = math.cos(yaw_), math.sin(yaw_)
-                            rel = np.column_stack([cy_*rel[:, 0] + sy_*rel[:, 1], -sy_*rel[:, 0] + cy_*rel[:, 1], rel[:, 2]])
-                        ent.rigid.links[0].geometry['collision'][0]['size'] = (2*np.max(abs(rel),axis=0)+2*feature['radiusM']).tolist()
+                        ent.rigid.links[0].geometry['collision'][0]['size'] = _held_tool_size(ent.pose.value, feature)
                     if feature:
                         ent.state_vars['toolFeature'] = Est(value=feature, src='observed' if
                             not track.held and feature.get('source') == 'rgbd_endpoint_width' else 'inferred')
@@ -8262,12 +8174,9 @@ class EgoEstimator:
                         and self.grasp_misses(track.id) >= 2):
                     # The planner does not keep room for it.
                     ent.state_vars['graspMisses'] = Est(value=self.grasp_misses(track.id), src='observed')
-                if (track is not None and track.category == "drawer"
-                        and os.environ.get("STEWARD_DRAWER_OPENING_FIX") == "1"):
-                    # The planner reads the opening measured here.
+                if track is not None and track.category == "drawer" and track.front is not None:
                     dbox = self.front(track)
-                    panel = None if track.front is None else float(
-                        np.asarray(track.front, float)[:2] @ np.array([math.cos(dbox.yaw), math.sin(dbox.yaw)]))
+                    panel = float(np.asarray(track.front, float)[:2] @ np.array([math.cos(dbox.yaw), math.sin(dbox.yaw)]))
                     ent.state_vars['drawerOpening'] = Est(value={'openingM': float(self.drawer_opening(track)),
                                                                  'panelAlongM': panel, 'axisYaw': float(dbox.yaw)},
                                                           src='observed')
@@ -8957,13 +8866,7 @@ def _printed_fragment(sheet: np.ndarray, points: np.ndarray) -> bool:
 
 
 def _hand_tool_apart(a: np.ndarray, b: np.ndarray) -> bool:
-    """Opt-in, ``STEWARD_TOOL_APART_FIX``: a hand tool lying among
-    small parts (the electric screwdriver, 16 cm long, beside the screw board's screws) is longer
-    than the 12 cm small-hardware limit, so nothing kept a screw beside it from joining its track;
-    the driver then grew to 17 x 14 cm and was picked with the screw. Two measured boxes, at least
-    one of them longer than 12 cm and neither longer than 26 cm or taller than 8 cm, are two pieces
-    when their oriented footprints stand more than 1 cm apart (separating-axis test: the axis-aligned
-    test sees a diagonal tool's box as far wider than the tool)."""
+    """Separate a tool from nearby parts when the oriented footprints have a 1 cm gap."""
     rects = []
     for span in (a, b):
         centre, size, yaw = box_of(span)
@@ -8983,33 +8886,27 @@ def _hand_tool_apart(a: np.ndarray, b: np.ndarray) -> bool:
     return gap > 0.01
 
 
-def _part_in_holed_body(a: Track, b: Track) -> bool:
-    """Opt-in, STEWARD_BOARD_TRACK_FIX=1: whether two raised tracks a few
-    centimetres apart are two objects rather than two names for one: the agent named them differently,
-    or the wider one is a body with screw holes (a screw board) at least 1.4 x the other's footprint,
-    or a flat piece twice the other's footprint that the other stands up out of (a seated screw)."""
-    if a.label and b.label and a.label != b.label:
-        return True
-    big, small = (a, b) if a.footprint >= b.footprint else (b, a)
-    ratio = big.footprint / max(small.footprint, 0.01)
-    # A second name for the board boxes about the board (ratio near 1); the driver parked on it is 0.155 m
-    # against the board's 0.27 m (the board e:20, 2506 views, was folded into it).
-    if ratio >= 1.4 and (screw_holes(big.category) or screw_holes(big.perceived_category)):
-        return True
-    return ratio >= 2.0 and float(big.size[2]) < 0.04 and float(small.size[2]) >= float(big.size[2]) + 0.02
+def _part_on_board(a: Track, b: Track) -> bool:
+    """Keep hardware separate from a larger board, including an uncertain flat board under a screw."""
+    board, part = (a, b) if a.footprint >= b.footprint else (b, a)
+    ratio = board.footprint / max(part.footprint, 0.01)
+    if _is_screw_board(board):
+        return ratio >= 1.4 or bool(part.label and part.label != "screw_board")
+    # A plate-like view can still have evidence for the board underneath a seated screw.
+    return (board.label is None and board.category_counts.get("screw_board", 0) > 0
+            and part.category == "toy_screw" and ratio >= 2.0
+            and float(board.size[2]) < 0.04 and float(part.size[2]) >= float(board.size[2]) + 0.02)
 
 
-def _holed_body(t: Track) -> bool:
-    """Opt-in, STEWARD_BOARD_TRACK_FIX=1: a body with screw holes (a screw
-    board): its category, which is the agent's label when there is one."""
-    return bool(screw_holes(t.category))
+def _is_screw_board(track: Track) -> bool:
+    """Assembly components can also have holes but require ordinary multi-view fusion."""
+    return track.category == "screw_board"
 
 
-def _swells_holed_body(a: Track, b: Track) -> bool:
-    """Opt-in, STEWARD_BOARD_TRACK_FIX=1: whether unioning the two clouds
-    would make a body with screw holes (a screw board) longer in plan than 1.25 x its prototype."""
+def _swells_board(a: Track, b: Track) -> bool:
+    """Check whether a surface merge would exceed the expected board footprint."""
     for body, other in ((a, b), (b, a)):
-        if not screw_holes(body.category) or body.voxels is None or other.voxels is None:
+        if not _is_screw_board(body) or body.voxels is None or other.voxels is None:
             continue
         proto = prototype(body.category)
         if proto is None:
@@ -9071,13 +8968,8 @@ def _confirm_rgbd_tip(track: Track, m: dict) -> None:
 
 
 def _holed_box_cut(track: Track, before: np.ndarray) -> bool:
-    """Opt-in, STEWARD_BOARD_BOX_FIX=1: whether one fused view cut the box
-    of an established body with screw holes (a screw board) that fitted its prototype by more than 3 cm.
-    The screw seated at one end of the board shrank the board's box from 0.287 to 0.212 m in one
-    rebuild and moved its centre 5 cm (World board unmoved), so every hole read
-    from the board pose, prior or fitted, was 5 cm off the seated screw and the seat check failed. A
-    board that is pushed keeps its size; only a cut is undone."""
-    proto = prototype(track.category) if screw_holes(track.category) else None
+    """Detect a single view that cuts over 3 cm from an established, prototype-sized board."""
+    proto = prototype(track.category) if _is_screw_board(track) else None
     if proto is None or track.observations < ESTABLISHED_VIEWS:
         return False
     long_p, short_p = max(float(proto[0]), float(proto[1])), min(float(proto[0]), float(proto[1]))
@@ -9183,11 +9075,35 @@ def _vote_median(row: list) -> tuple[np.ndarray, float]:
 HELD_FEATURE_GAP_M = 0.04  # a held tool's grasp-frame shaft whose middle lies this far off the held pose is stale
 
 
+def _measured_screw_feature(track: Track, feature: dict | None) -> dict | None:
+    """Extend catalogue endpoints for a longer observed screw, preserving measured endpoints."""
+    if not feature or track.category != "toy_screw" or feature.get("source") != "catalogue_pose_estimate":
+        return feature
+    # A wide, flat view can include the mounting boss. Only a distinct long axis
+    # supports replacing the catalogue length.
+    _, width, measured = sorted(float(d) for d in track.size)
+    if not max(width, feature["lengthM"]) + 0.01 < measured < 0.15:
+        return feature
+    half = np.asarray(feature["axis"], float) * (measured / 2)
+    return {**feature, "tip": (track.pos - half).tolist(), "head": (track.pos + half).tolist(),
+            "lengthM": measured, "warnings": [*feature.get("warnings", []),
+                                             dict(reason="measured_length_at_grasp", lengthM=round(measured, 4))]}
+
+
+def _held_tool_size(pose: dict, feature: dict) -> list[float]:
+    """Size the collision box in the heading frame used for the tool footprint."""
+    rel = np.asarray([feature["tip"], feature["head"]], float) - pose["p"]
+    yaw = yaw_from_quat(pose["q"])
+    c, s = math.cos(yaw), math.sin(yaw)
+    rel[:, :2] = rel[:, :2] @ np.array([[c, -s], [s, c]])
+    return (2 * (np.max(np.abs(rel), axis=0) + feature["radiusM"])).tolist()
+
+
 def _refit_held_feature(feature: dict, centre: np.ndarray, category: str) -> dict:
     """Re-centre a displaced or implausibly long driver shaft on the held pose before carrying it in the
     gripper frame."""
     if category != 'electric_screwdriver':
-        return feature  # a held screw keeps the length measured at the grasp (STEWARD_HELD_SCREW_LENGTH_FIX)
+        return feature  # a held screw keeps the length measured at the grasp
     tip, head = np.asarray(feature['tip'], float), np.asarray(feature['head'], float)
     length = float(np.linalg.norm(head - tip))
     proto = prototype(category)
@@ -9427,33 +9343,32 @@ def _kept_board(track: Track) -> bool:
 def _small_observations_apart(a: np.ndarray | None, b: np.ndarray | None) -> bool:
     """Disjoint measured boxes of small hardware must survive proximity-based fusion.
 
-    Use full-resolution observation corners, before prior completion or voxel rounding.
-    A two-centimetre gap allowance accommodates small viewpoint/depth errors; larger
-    objects retain the existing fragment-merging policy. Missing geometry is not evidence
-    of separation. This also gates association, so a track cannot walk onto its neighbour.
+    Compare small parts by gap and centre distance. Longer hand tools require an oriented
+    footprint check. Missing geometry alone cannot distinguish objects.
     """
     if a is None or b is None:
         return False
-    if os.environ.get("STEWARD_TOOL_APART_FIX") == "1" and _hand_tool_apart(a, b):
-        return True
     alo, ahi = a.min(0), a.max(0)
     blo, bhi = b.min(0), b.max(0)
-    for extent in (ahi - alo, bhi - blo):
-        if max(extent[:2]) > 0.12 or extent[2] > 0.08:
-            return False
+    da, db = ahi - alo, bhi - blo
+    if max(da[2], db[2]) > 0.08:
+        return False
+    # Only fit oriented boxes if a span could contain a 12–26 cm hand tool.
+    if max(da[0], da[1], db[0], db[1]) > 0.26 * math.sqrt(2):
+        return False
+    # Two opposite corners describe bounds but cannot establish a shaft heading.
+    if (min(len(a), len(b)) >= 4 and max(da[:2] @ da[:2], db[:2] @ db[:2]) > 0.12 ** 2
+            and _hand_tool_apart(a, b)):
+        return True
+    if max(da[0], da[1], db[0], db[1]) > 0.12:
+        return False
     gap = np.maximum(alo[:2] - bhi[:2], blo[:2] - ahi[:2])
     if np.any(gap > 0.02):
         return True
-    if os.environ.get("STEWARD_SMALL_PARTS_APART_FIX") == "1":
-        # Parts laid out in a row (the screw board's
-        # screws, 5-8 cm apart and about 5 cm across) leave less than the 2 cm gap allowance
-        # between their boxes. Two views of one small piece agree on its centre to well within
-        # its size, so centres further apart than 60 % of the larger extent (at least 3 cm) are
-        # two pieces, which neither association nor the duplicate merges may join.
-        reach = max(0.03, 0.6 * float(max(np.max(ahi[:2] - alo[:2]), np.max(bhi[:2] - blo[:2]))))
-        centre_a, centre_b = (alo[:2] + ahi[:2]) / 2, (blo[:2] + bhi[:2]) / 2
-        return bool(float(np.linalg.norm(centre_a - centre_b)) > reach)
-    return False
+    # A row of small screws can have gaps below the 2 cm allowance.
+    reach = max(0.03, 0.6 * max(da[0], da[1], db[0], db[1]))
+    delta = (alo[:2] + ahi[:2] - blo[:2] - bhi[:2]) / 2
+    return bool(delta @ delta > reach * reach)
 
 
 def _voxelize(points: np.ndarray) -> np.ndarray:
@@ -9464,7 +9379,7 @@ def _points(voxels: np.ndarray) -> np.ndarray:
     return (voxels.astype(np.float64) + 0.5) * VOXEL
 
 
-# Opt-in, STEWARD_DRAWER_OPENING_FIX: the furniture a drawer sits in.
+# Categories that can contain a drawer.
 DRAWER_HOSTS = ("cabinet", "sideboard", "counter")
 
 

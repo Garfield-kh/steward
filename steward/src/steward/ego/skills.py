@@ -1843,11 +1843,8 @@ class SkillExecutor:
                        float(handle[2])],
             "axis": [float(axis[0]), float(axis[1])], "distance": abs(opened)}
         released = plan.get("releasedAt")
-        if released is not None and os.environ.get("STEWARD_DRAWER_PULL_HANDLE_FIX") == "1":
-            # Opt-in, STEWARD_DRAWER_PULL_HANDLE_FIX=1: the handle
-            # is where the gripper let it go, not the planned one moved by the pull: the grasp
-            # probes along the arm found the cabinet handle 9 cm from the plan, and the close went
-            # back to the planned spot ("missed the handle of e:3 at (2.28, ...)") four times.
+        if released is not None:
+            # A grasp probe can find the handle away from its planned position.
             self._pulls[plan["drawer"]]["handle"][:2] = [float(released[0]), float(released[1])]
 
     def _close(self, job: Job, plan: dict) -> None:
@@ -3299,9 +3296,7 @@ class SkillExecutor:
             g0 = self._gripper_xy()
             self._ramp_joint("reach", float(plan["pullReach"]), plan["distance"] / self.config.drawer_speed)
             g1 = self._gripper_xy()
-            if os.environ.get("STEWARD_DRAWER_PULL_HANDLE_FIX") == "1":
-                # Where the handle is now, for :meth:`_remember_pull`.
-                plan["releasedAt"] = [float(v) for v in g1]
+            plan["releasedAt"] = [float(v) for v in g1]
             self._command({"gripper": "open"})
             self._wait(self.config.handle_release_wait_s)
             moved = float((g1[0] - g0[0]) * plan["axis"][0] + (g1[1] - g0[1]) * plan["axis"][1])
@@ -3311,9 +3306,7 @@ class SkillExecutor:
             self._translate_to(start['x'] + travel * plan['axis'][0], start['y'] + travel * plan['axis'][1],
                                plan["yaw"], self.config.drawer_speed)
             end = self._state()["odometry"]
-            if os.environ.get("STEWARD_DRAWER_PULL_HANDLE_FIX") == "1":
-                # Where the handle is now, for :meth:`_remember_pull`.
-                plan["releasedAt"] = [float(v) for v in self._gripper_xy()]
+            plan["releasedAt"] = [float(v) for v in self._gripper_xy()]
             self._command({"gripper": "open"})
             self._wait(self.config.handle_release_wait_s)
             moved = (end["x"] - start["x"]) * plan["axis"][0] + (end["y"] - start["y"]) * plan["axis"][1]

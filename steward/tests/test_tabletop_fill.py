@@ -18,4 +18,3 @@ def test_the_elevation_reference_drops_toward_a_lower_plane(monkeypatch):
     assert _elevation_ref(-0.761, planes[:1], up) == -0.761
     monkeypatch.delenv("STEWARD_TABLETOP_FILL_FIX")
     assert _elevation_ref(-0.761, planes, up) == -0.761
-

@@ -1122,6 +1122,12 @@ def screw_board_spec() -> dict:
     }
 
 
+SCREW_BOARD_JUDGE = "screw-matchfree-2026-12-07"
+"""Screw-board goals match upright screws to holes one-to-one within 2.5 cm, without measuring screw
+yaw."""
+SCREW_BOARD_RULES = ("yawFree", "matchFree")
+
+
 def screw_board_goal() -> dict:
     """Each screw seated on one of the board's four holes (tip-down, upright)."""
     offsets = [[0.07, 0.05], [0.07, -0.05], [-0.07, 0.05], [-0.07, -0.05]]
@@ -1129,9 +1135,12 @@ def screw_board_goal() -> dict:
         "kind": "relative-poses",
         "upright": True,
         "tolerance": {"positionM": 0.025, "yawDeg": 45.0},
+        "judgeVersion": SCREW_BOARD_JUDGE,
+        "judgeRules": list(SCREW_BOARD_RULES),
         "entities": ["w:board", "w:screw-0", "w:screw-1", "w:screw-2", "w:screw-3"],
         "constraints": [
-            {"a": "w:board", "b": f"w:screw-{i}", "offset": list(offsets[i])}
+            {"a": "w:board", "b": f"w:screw-{i}", "offset": list(offsets[i]), "yawFree": True,
+             "matchGroup": "screws", "name": f"hole_{i}"}
             for i in range(4)
         ],
     }

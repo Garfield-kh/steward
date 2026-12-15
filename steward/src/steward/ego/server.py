@@ -112,6 +112,12 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         if body_controls:
             body["controls"] = runtime.body_controls.fields
             body["maxBlockActions"] = runtime.config.block_max_actions
+            if hasattr(runtime, "refresh_camera"):
+                body["refreshCamera"] = True
+            if hasattr(runtime, "surface_landmarks"):
+                body["surfaceLandmarks"] = True
+                if _assembly_enabled() and identity.embodiment == "steward-bot":
+                    body["assemblyMeasurements"] = True
             if hasattr(runtime, "print_grid"):
                 body["printGrid"] = True
             body["feedbackSignals"] = {"tcpFrame": "base (+X forward, +Y left, +Z up)",
@@ -167,6 +173,8 @@ def _routes(runtime: EgoRuntime) -> dict:
         ("GET", "/body/feedback"): lambda q, b: controls.feedback(),
         ("POST", "/body/camera"): lambda q, b: runtime.observe_camera(b["camera"]),
     } if controls is not None else {}
+    if controls is not None and hasattr(runtime, "refresh_camera"):
+        block_routes[("POST", "/body/camera/refresh")] = lambda q, b: runtime.refresh_camera(b["camera"])
     if controls is not None and hasattr(runtime, "print_grid"):
         block_routes[("POST", "/body/print-grid")] = lambda q, b: runtime.print_grid(b["side"], b["widthM"])
 

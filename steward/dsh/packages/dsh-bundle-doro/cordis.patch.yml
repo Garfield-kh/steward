@@ -29,6 +29,7 @@
   config:
     retryPolicy:
       mode: normal
+      maxRetries: !!js "process.env.STEWARD_ASSEMBLY_PROFILE === 'toy' ? 8 : undefined"
       retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]
 - id: tools
   config:
@@ -49,7 +50,18 @@
       config:
         maxModelCalls: !!js "Number(process.env.DORO_MAX_MODEL_CALLS ?? process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').defaultMaxModelCalls)"
         waitSeconds: 180
+        retryPositionM: 0.02
         maxObservationAgeS: 30
+        fit:
+          clearanceM: 0.24
+          toleranceM: 0.0006
+          releaseGapM: 0.002
+          dwellS: 0.4
+        work:
+          offerFastening: true
+          aisleM: 0.5
+          partRiseM: 0.032
+          turnOffsetDeg: 10
         memoryDirectory: !!js "(process.env.DSH_HOME || process.cwd()) + '/doro-memory'"
         memoryFile: !!js "process.env.DORO_MEMORY_FILE || ''"
         experienceFile: !!js "process.env.DORO_EXPERIENCE_FILE || ''"

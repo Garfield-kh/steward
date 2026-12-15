@@ -127,6 +127,22 @@ def test_a_woken_loop_that_renews_its_hold_keeps_the_clock_past_the_lease(kitche
         sim.stop()
 
 
+def test_perception_can_renew_while_rendering_owns_the_world_lock(kitchen_scene):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sim = WorldSim(kitchen_scene)
+    sim.wait_until(hold="perception")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with sim.lock:
+            sim._holds["perception"].seen = -math.inf
+            assert sim._hold_limit() == math.inf
+            pool.submit(sim.renew, "perception").result(timeout=5)
+            assert sim._hold_limit() == sim._step_now()
+    sim.release("perception")
+    sim.renew("perception")
+    assert sim._hold_limit() == math.inf
+
+
 def test_with_freeze_idle_the_world_steps_only_while_a_caller_waits_for_time_to_pass(kitchen_scene):
     sim = WorldSim(kitchen_scene, speed=math.inf, freeze_idle=True)
     sim.start()

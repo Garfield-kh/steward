@@ -15,7 +15,31 @@ import time
 
 from .config import ConfigError, Secret, provider_config
 from .providers import make
-from .doro_evaluation import goal_groups, trajectory_metrics
+from .doro_evaluation import feedback_json, goal_groups, toy_efficiency, toy_evidence, trajectory_metrics
+
+
+EXPERIENCE_SCOPE = (
+    "Each new episode starts from a fresh scene. Keep completed steps and object poses in episode Memory. "
+    "Write each transferable lesson as observable preconditions, action, verification and recovery. "
+    "Label an untested recovery as a hypothesis and name the observation that would test it. "
+    "Compare attempted methods by the intended object, support, and post-release evidence at a later exposure. "
+    "For repeated failures, name one changed condition and its distinguishing measurement. "
+    "For assembly, report each kit's pose checks separately and require independent fastening evidence for each screw. "
+    "Use assemblySnapshots when present. If poseGoal.largestPossibleGroup is smaller than poseGoal.entities, "
+    "the pose checks cannot connect all entities. Keep that scoring limitation out of operating instructions. "
+    "A hole axisZ near +1 means the opening faces up. Two upward wheel openings "
+    "on the same side indicate a successful side roll, even if upright template checks fail. Keep the orientation lesson "
+    "separate from seating, alignment and authorizedConnection. Describe the visible cues in the experience. "
+    "Check bodyTiltDeg, bodyTouchesTable and attachedPartsTouchingTable after release. A fully connected toy "
+    "can still rest upside down. Keep attachment, orientation and wheel or landing-gear support distinct. "
+    "When assemblyEfficiency is present, compare net connected and aligned holes per 100 model calls on matching tasks. "
+    "In executionContinuations, proposed counts readyPlan offers after Execute and withMotion counts those "
+    "acknowledged later with at least one completed action. A motion can still fail. Identify avoidable calls after a new "
+    "exposure in work, missed recovery opportunities and visual signals that distinguish them. Never treat a "
+    "pressReview as a World event. Only recommend operations available in the observed tool schema. "
+    "Write reusable operating instructions in the language of the prior experience. Leave out version labels, "
+    "episode summaries, step numbers and verifier field names. The controller sees only its tools and sensors."
+)
 
 
 def register_doro_round(subparsers) -> None:
@@ -46,7 +70,7 @@ def register_doro_round(subparsers) -> None:
     compare.add_argument("--model", required=True, help="one Doro model for all episodes")
     compare.add_argument("--scenarios", nargs="+", default=["test-size-select", "test-protected-glass", "report-blue-bowl"])
     compare.add_argument("--seeds", type=int, nargs="+", default=[17])
-    compare.add_argument("--max-model-calls", type=int, default=100)
+    compare.add_argument("--max-model-calls", type=int, help="per-task Doro budget, defaults to the selected profile")
     compare.add_argument("--timeout-s", type=float, default=900)
     compare.add_argument("--output", type=Path)
     compare.set_defaults(fn=run_comparison)
@@ -58,23 +82,50 @@ def _save(path: Path, document: dict) -> None:
     temporary.replace(path)
 
 
-def _verifier_evidence(row: dict) -> dict:
+def _toy_feedback(value):
+    """Keep each decision's result, checks and face measurements without repeating scene inventories."""
+    for field in ("currentSkill", "dropped", "timing", "phaseTiming", "log", "scope", "perception",
+                  "observationAccounting", "predictedTcpInBase"):
+        value.pop(field, None)
+    if "objects" in value:
+        value["observedTracks"] = {o["id"]: [o.get("category"), o.get("on")] for o in value.pop("objects")
+                                   if o.get("observedAt") == value.get("cameraSnapshot", {}).get("t") and "id" in o}
+    if "visible" in value:
+        value["visibleCategories"] = [o.get("category") for o in value.pop("visible")]
+    if "surfaceLandmarks" in value:
+        regions = value.pop("surfaceLandmarks").get("regions", [])
+        value["measuredFaces"] = [{key: region[key] for key in ("regionIndex", "spanM", "clipped", "rimPair")
+                                  if key in region} for region in regions if region.get("rimPair")]
+
+
+def _verifier_evidence(row: dict, directory: Path | None = None) -> dict:
     """Read the agent's decisions and tool feedback alongside the independent World checks."""
     outcome = row["doroOutcome"]
     with Path(outcome["memoryFile"]).open(encoding="utf-8") as stream:
         trajectory = [entry for line in stream if (entry := json.loads(line))["type"] in ("decision", "feedback")]
+    progress = trajectory_metrics(trajectory)
+    toy = row.get("scenario") == "toy-assembly"
+    assembly = toy_evidence(directory) if toy and directory else None
+    efficiency = toy_efficiency(assembly, outcome.get("modelCalls"))
+    if efficiency:
+        progress["assemblyEfficiency"] = efficiency
     for entry in trajectory:
         if entry["type"] == "feedback" and entry.get("status") == "completed":
             for block in entry["content"]:
-                if block.get("type") == "text" and '"fromMemory"' in block["text"]:
-                    value = json.loads(block["text"])
-                    if "fromMemory" in value:
-                        del value["fromMemory"]  # The source step appears separately in this trajectory.
-                        block["text"] = json.dumps(value, ensure_ascii=False)
+                if block.get("type") == "text" and (toy or '"fromMemory"' in block["text"]):
+                    value = feedback_json(block["text"])
+                    if value is None:
+                        block["text"] = json.dumps({"feedbackUnavailable": "Only a truncated preview was retained."})
+                        continue
+                    value.pop("fromMemory", None)  # The source step appears separately in this trajectory.
+                    if toy:
+                        _toy_feedback(value)
+                    block["text"] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return {"task": row["task"], "scenarioTask": row.get("scenarioTask", row["task"]),
             "initialGoal": row.get("initialGoal"), "sample": row.get("sample", "after_settling"),
             "seed": row.get("seed"), "status": row["status"], "goal": row["goal"],
-            "checksByRole": goal_groups(row["goal"]), "progress": trajectory_metrics(trajectory),
+            "checksByRole": goal_groups(row["goal"]), "progress": progress,
+            **({"assemblySnapshots": assembly} if toy else {}),
             "exit": outcome["reason"], "trajectory": trajectory}
 
 
@@ -163,7 +214,7 @@ def review_experience(args):
             raise ConfigError(f"{path}: cannot read terminal Memory: {error}") from error
         if not matched:
             raise ConfigError(f"{path}: terminal decision does not match Memory")
-        episodes.append(_verifier_evidence(row))
+        episodes.append(_verifier_evidence(row, path.parent))
     model, advisor = _verifier(STEWARD_DIR)
     reply = advisor.complete("Revise the reusable Experience in the input. Return just the revised plain text. "
                              "Compare each decision and its feedback to independent World outcomes and constraints. "
@@ -171,7 +222,7 @@ def review_experience(args):
                              "Use initialGoal when available to distinguish prior state from effects of this turn. "
                              "Record the applicable conditions, observable signal and adjustment. A failed episode "
                              "can justify avoiding an ineffective probe. Include successful procedures only if "
-                             "independently confirmed. Omit task IDs, coordinates and simulator-only information.",
+                             "independently confirmed. Omit task IDs, coordinates and simulator-only information. " + EXPERIENCE_SCOPE,
                              json.dumps({"experience": prior, "episodes": episodes}, ensure_ascii=False))
     if not reply.text.strip():
         raise ConfigError("Verifier returned empty experience")
@@ -247,7 +298,7 @@ def run_round(args: argparse.Namespace) -> int:
                     "Distinguish command arrival, observed goal effects and missing signals. Treat repeated "
                     "unobservable probes as evidence to change measurement. Failed trajectories can support "
                     "conditional negative lessons; describe a successful method only when independently confirmed. "
-                    "Separate completion and continuous constraints. Omit episode-specific IDs, coordinates and hidden ground truth.",
+                    "Separate completion and continuous constraints. Omit episode-specific IDs, coordinates and hidden ground truth. " + EXPERIENCE_SCOPE,
                     json.dumps({"policy": policy, "experience": experience, "episodes": evidence}, ensure_ascii=False))
                 try:
                     revision = json.loads(reply.text)
@@ -293,11 +344,12 @@ def _harness_digest(checkout, bundle):
 def run_comparison(args):
     """Cross two frozen Steward installations with two experience files on matched tasks."""
     from steward.cli import STEWARD_DIR
-    from steward.doro import read_policy
+    from steward.doro import DEFAULT_MAX_MODEL_CALLS, read_policy
     from .doro_evaluation import REPORT_TASK, prepare_report_task, score_report
 
+    limit = DEFAULT_MAX_MODEL_CALLS if args.max_model_calls is None else args.max_model_calls
     if (len(set(args.seeds)) != len(args.seeds) or len(set(args.scenarios)) != len(args.scenarios)
-            or not math.isfinite(args.timeout_s) or args.timeout_s <= 0 or args.max_model_calls < 1):
+            or not math.isfinite(args.timeout_s) or args.timeout_s <= 0 or limit < 1):
         raise ConfigError("supply unique tasks and seeds, a positive timeout and a positive model budget")
     old, new = args.baseline_steward.resolve(), (args.candidate_steward or STEWARD_DIR).resolve()
     if old == new:
@@ -311,7 +363,7 @@ def run_comparison(args):
     harnesses = {checkout: (bundle, _harness_digest(checkout, bundle)) for checkout, bundle in zip((old, new), bundles, strict=True)}
     root = Path(tempfile.mkdtemp(prefix="ablation-", dir=_output_parent(args.output, STEWARD_DIR)))
     path = root / "comparison.json"
-    data = {"model": args.model, "maxModelCalls": args.max_model_calls, "seeds": args.seeds,
+    data = {"model": args.model, "maxModelCalls": limit, "seeds": args.seeds,
             "scenarios": args.scenarios, "status": "running", "groups": {}}
     policy = read_policy(args.policy)
     original = args.baseline_experience.read_text(encoding="utf-8") if args.baseline_experience else ""
@@ -334,7 +386,7 @@ def run_comparison(args):
                 for seed in args.seeds:
                     directory = root / f"{group}-{scenario}-{seed}"
                     env = {"PYTHONPATH": str(checkout / "src"), "DORO_MODEL": args.model,
-                           "DORO_MAX_MODEL_CALLS": str(args.max_model_calls)}
+                           "DORO_MAX_MODEL_CALLS": str(limit)}
                     row = _episode(directory, policy_file, checkout / "var/dsh/doro-bot", scenario, seed,
                                    args.timeout_s, environment=env,
                                    prepare_world=prepare_report_task if scenario == REPORT_TASK else None)

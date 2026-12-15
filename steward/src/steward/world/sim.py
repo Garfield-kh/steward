@@ -24,6 +24,7 @@ import io
 import itertools
 import json
 import math
+import os
 import queue
 import threading
 import time
@@ -156,7 +157,10 @@ class GraspConfig:
     handle_kd: float = 120.0
 
 
-def _at_edge(obb, point: np.ndarray, band: float = 0.03, finger: float = 0.015) -> bool:
+FINGER_THICKNESS_M = 0.015
+
+
+def _at_edge(obb, point: np.ndarray, band: float = 0.03, finger: float = FINGER_THICKNESS_M) -> bool:
     """Whether fingers closing at ``point`` close on an oriented box's edge, the wall between them:
     inside it no deeper than ``band`` (a gripper's width) from a side face -- deeper, they close on
     what lies inside it -- or outside it by no more than a finger's thickness."""
@@ -304,6 +308,9 @@ class WorldSim:
             # 50 ms of simulated time even when the physics cannot keep up with the requested speed.
             self.max_batch = 25
             self.perception = perception or PerceptionConfig()
+            # Opt-in, STEWARD_HOLE_FRAME_FIX=1: reports detected screw-hole
+            # markers about the detection pose (the OBB centre) instead of the body origin. Read once here.
+            self._hole_frame_fix = os.environ.get("STEWARD_HOLE_FRAME_FIX") == "1"
             self.grasp = grasp or GraspConfig()
             self.fasten = fasten if fasten is not None else FastenConfig.from_env()
             self.support_fixture = enabled_from_env() if support_fixture is None else support_fixture
@@ -338,6 +345,9 @@ class WorldSim:
             # 50 ms of simulated time even when the physics cannot keep up with the requested speed.
             self.max_batch = 25
             self.perception = perception or PerceptionConfig()
+            # Opt-in, STEWARD_HOLE_FRAME_FIX=1: reports detected screw-hole
+            # markers about the detection pose (the OBB centre) instead of the body origin. Read once here.
+            self._hole_frame_fix = os.environ.get("STEWARD_HOLE_FRAME_FIX") == "1"
             self.grasp = grasp or GraspConfig()
             self.fasten = fasten if fasten is not None else FastenConfig.from_env()
             self._seed = seed
@@ -1081,6 +1091,16 @@ class WorldSim:
         grip = np.asarray(self.grasp_point(rs.entity_id, gripper_link)["p"])
         relations = [r for r in self._relations() if r.type == "supported-by"
                      and r.a["entity"] not in self._fastening.component(r.b["entity"])]
+        if os.environ.get("STEWARD_MUTUAL_SUPPORT_FIX") == "1":
+            # Of two entities 'supporting' each other (posts in
+            # holes), only the higher one rests on the other.
+            pairs = {(r.a["entity"], r.b["entity"]) for r in relations}
+
+            def _cz(eid: str) -> float:
+                return float(self.entity_obb(eid).center[2])
+
+            relations = [r for r in relations if (r.b["entity"], r.a["entity"]) not in pairs
+                         or _cz(r.a["entity"]) >= _cz(r.b["entity"])]
         supporting = {r.b["entity"] for r in relations if self.template.entity(r.a["entity"]).rigid.root.value == "free"}
         container = {r.a["entity"]: r.b["entity"] for r in relations}
         candidates = []
@@ -1112,14 +1132,16 @@ class WorldSim:
         # gripper meets the topmost object under it first (a lid before the pieces in the box);
         # elsewhere the nearest one.
         walls = {ent_id for ent_id, _, _, _, wall in candidates if wall}
+        piper = self.perception.mode == "ideal" and self.template.entity(rs.entity_id).category.value in (
+            "cobot-magic", "agilex-usd")
         best, best_rank, best_d = None, None, None
         for ent_id, obb, d, centred, _ in candidates:
-            # Skip contents only when the fingers are not centred on them: a centred piece in a
-            # pourable box must still beat the box wall (flip-in-air picks were attaching w:box).
-            if container.get(ent_id) in walls and not centred:
-                continue
             over = _under(obb, grip)
             top = obb.center[2] + obb.size[2] / 2 if over else -math.inf
+            # A piece can be within the capture radius while the fingers straddle the rim.
+            # The Piper jaws must also overlap the piece and reach its top to lift it.
+            if container.get(ent_id) in walls and (not centred or (piper and grip[2] > top + FINGER_THICKNESS_M)):
+                continue
             rank = (centred and (over or not walls), top, -d)
             if best_rank is None or rank > best_rank:
                 best, best_rank, best_d = ent_id, rank, d
@@ -1567,6 +1589,9 @@ class WorldSim:
                     renderer.update_scene(self.data, camera=self.robot_camera_name(robot_id, sensor["id"]))
                     self._shade(renderer)
                     rgb = renderer.render().copy()
+                    if os.environ.get("STEWARD_SEG_NOMSAA_FIX") == "1":
+                        renderer = self._segmentation_renderer(width, height)
+                        renderer.update_scene(self.data, camera=self.robot_camera_name(robot_id, sensor["id"]))
                     renderer.enable_depth_rendering()
                     try:
                         depth = renderer.render().copy()
@@ -1592,6 +1617,15 @@ class WorldSim:
                 renderer.update_scene(self.data, camera=self.robot_camera_name(robot_id, sensor["id"]))
                 self._shade(renderer)
                 rgb = renderer.render().copy()
+                if os.environ.get("STEWARD_SEG_NOMSAA_FIX") == "1":
+                    # A multisampled framebuffer resolves the
+                    # id colours of an edge pixel to their mean, which decodes to an unrelated geom: a
+                    # few stray pixels of the screwdriver's id far out between two screws. In the
+                    # 480x360 wide camera they stretched the driver's cloud along the view by 0.2 m.
+                    # Depth and segmentation render without multisampling instead, so both are the
+                    # pixel centre's.
+                    renderer = self._segmentation_renderer(width, height)
+                    renderer.update_scene(self.data, camera=self.robot_camera_name(robot_id, sensor["id"]))
                 renderer.enable_depth_rendering()
                 depth = renderer.render().copy()
                 renderer.disable_depth_rendering()
@@ -1613,6 +1647,20 @@ class WorldSim:
                 depth_mm[(depth < near) | (depth > far)] = 0
         return _npz({"camera": np.array(sensor["id"]), "rgb": rgb, "depth": depth_mm,
                      "fovy": np.float32(sensor["intrinsics"]["fovy"]), "header": np.array(json.dumps(header)), **masks})
+
+    def _segmentation_renderer(self, width: int, height: int) -> mujoco.Renderer:
+        """A renderer of this size whose framebuffer has no
+        multisampling, for the depth and segmentation passes (``STEWARD_SEG_NOMSAA_FIX``); kept with
+        the others so it is closed with them."""
+        key = (width, height, "segmentation")
+        if key not in self._renderers:
+            samples = self.model.vis.quality.offsamples
+            self.model.vis.quality.offsamples = 0
+            try:
+                self._renderers[key] = mujoco.Renderer(self.model, height, width)
+            finally:
+                self.model.vis.quality.offsamples = samples
+        return self._renderers[key]
 
     def _geom_parts(self, robot_id: str) -> tuple[np.ndarray, np.ndarray]:
         """Per geom: the index of the perception part it belongs to (-1 for the floor and the
@@ -1718,6 +1766,13 @@ class WorldSim:
                    "pose": {"p": noisy_p, "q": noisy_q}, "size": size, "range": rng_m,
                    "color": "clear" if alpha < 0.5 else color, "camera": sensor["id"]}
             holes = self._screw_holes(ent, links)
+            if holes and self._hole_frame_fix:
+                # The detection pose is the OBB centre (root axes); markers are authored about the body
+                # origin, which for the catalogue parts is the bottom centre. Laid on a side, that
+                # vertical offset turns into a sideways hole error (car body: 30 mm).
+                root = self._entity_pose(ent.id)
+                off = matrix_from_quat(root["q"]).T @ (np.asarray(obb.center) - np.asarray(root["p"]))
+                holes = [{**h, "p": [round(float(v - o), 4) for v, o in zip(h["p"], off)]} for h in holes]
             if holes:
                 det["screwHoles"] = holes
             dets.append(det)

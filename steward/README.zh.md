@@ -20,6 +20,8 @@ Cobot 按物理夹爪分别跟踪持物。显式 `arm` 选择工作手，不会�
 
 用[机器人测试场景](docs/robot-test-scenarios/README.zh.md)在仿真中分别评估感知、操作和导航。
 
+[Steward 默认行为与可选设置](docs/opt-in-flags.md)介绍了感知与操作逻辑、螺丝板评分规则以及影响结果可比性的仿真设置。
+
 共享的机器人 Harness 会话归属于场景中的第一个机器人；思考预览与全文读取使用该机器人的实际 ID，其他机器人不会继承此会话。
 
 可选的[分割辅助 CPU 定位实验](docs/localization/README.zh.md)使用 RGB-D、语义掩膜和 EKF。给 `steward up` 或支持的 pytest 动作用例添加 `--localization-experiment`，可同时启用累计里程计漂移和融合定位反馈。用 `--odom-drift` 或 `--apply-localization` 可分别启用，两项默认关闭。
@@ -40,6 +42,10 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
+`shuttle` 任务在每次搬运前检查哪些台面已被占用。若抽屉的估计范围与柜顶物体重叠，且物体中心位于柜子或餐边柜的顶面上方、水平投影落在顶面内，任务会将该物体计入柜顶。
+
+`chores` 任务在抽屉突出柜体大于 2 厘米且小于 5 厘米时短推一次。推后复查滑轨开度是否在 2 厘米内，使用 Phase 0 检测结果时扣除把手突出的 3.5 厘米。叠碗时，若跟踪到的物体类别和颜色同时变化，任务会重新观察原定位置，核对尺寸、类别和颜色后再抓取。
+
 点击任一预览面板或用 Tab 聚焦：WASD 水平移动共用视角，Shift 加速，拖动原地转头，滚轮缩放。松开按键、焦点离开预览或按 Escape 停止移动，预设视角可回到场景中心。这些操作不移动机器人或其传感器相机。
 
 robot-1 控制台的“当前思考”为每个分块标明模型步骤，用分隔线区分正文和后续工具调用，并突出最近一步。突出显示表示最近记录的步骤，不代表模型仍在生成。每段不超过2000字符时原样显示，超出时保留末尾2000字符、标明已截断，并提供展开／收起入口。全文通过 `GET /console/thinking?robot=<id>&entry=<id>` 按需读取；同一记录的展开状态在轮询刷新时保留，离开可见记录窗口后清除。读取失败保留预览并提供重试；场景重置后，旧会话也不能通过全文接口读取。
@@ -51,6 +57,8 @@ robot-1 控制台的“当前思考”为每个分块标明模型步骤，用分
 在 `phase1-sam` 下，控制台的「SAM 分割结果」面板显示每台相机最近完成的感知关键帧，叠加彩色实例掩码、类别分数和采集时的仿真时间。结果取自合并和裁剪后的 SAM 输出，不含深度补充和剥离；实例编号仅属于本帧，不是持久轨迹编号。读取预览不会调用 SAM。分割失败时保留最近完成的图像并显示错误；切换感知模式或重置 Episode 时清空。`GET /ego/segmentation?camera=head_camera` 提供预览，由 `/console/segmentation?robot=w:robot-1&camera=head_camera` 转发；`after=<frame-id>` 省略未变化的图像像素。
 
 `cobot-magic` 的 `ego_predict` 接受 `arm: "L"` 或 `arm: "R"`：预测使用对应臂的几何，执行收据时选择同一物理臂及夹爪。省略 `arm` 会沿用工作臂，初始为 L。预测不会切换正在执行的技能。每个夹爪独立保留持物；换臂前需要释放抽屉把手。单臂本体拒绝显式选臂。
+
+在 Phase 0 中，Cobot Magic 和 AgileX USD 使用实测尺寸区分盒盖和小件、抓取盒沿外缘并为倾倒预留空间。夹爪跨在盒沿上时，只有夹取点位于盒内小件正上方且夹爪触及小件顶部时才能抓走它。如果盒盖边缘比机械臂的最小伸距更近，底盘会先后退。精确抓取盒沿时，机械臂使用跟踪到的盒子位置，在闭合前核对伸距和手腕倾角。倾倒时，机械臂根据盒子侧边和远端的下降量抬升，避免盒子碰到桌面。规划器在碰撞检查中计入位置不确定性。机器人可以调整转身位置，已经正对抽屉且全程无障碍时可以直接靠近。
 
 Cobot 头部相机光心位于底盘中心前方 0.33 m，超出升降机构碰撞盒前沿；相机标定固定于底盘，升降机构经过相机高度时仍可检测桌面物体。已有 Cobot 场景需重新生成以采用此安装位置；历史相机证据沿用其已记录标定。
 
@@ -261,11 +269,11 @@ steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
 
 在 GitHub 的 `master` 分支保护中，将 Actions 检查 `steward checks passed` 设为 PR 合入必需项。[默认测试清单](tests/core_tests.json)选取 Steward 的 HTTP 和运行时接口、内置场景、感知阶段及机器人资产用例，包括随库提供的 AgileX 网格和原生 USD 导入。toy 测试集运行[装配测试清单](tests/assembly_profile_tests.json)中的专用用例。两个测试集和真实 SAM 检查都必须通过，跳过或预期失败也会阻止合入。
 
-基础场景测试检查加载、仿真推进、任务下发和框架行为。机器人扩展功能和 Skill 执行用例在 `Steward extensions` 中运行。Python 测试套件在 Ubuntu 上使用 Mesa 软件 EGL 进行离屏渲染，并加载原生 USD 插件。
+基础场景测试检查加载、仿真推进、任务下发和框架行为。机器人扩展功能和 Skill 执行用例在 `Steward extensions` 中运行。Python 测试套件在 Ubuntu 上使用 Mesa 软件 EGL 进行离屏渲染，并加载原生 USD 插件。CI 从 Ubuntu 的签名软件源安装渲染库。
 
 真实 SAM 检查会向[配置中的 SAM 服务](config/perception-services.toml)发送一张合成图，要求 Steward 客户端解码出尺寸与原图一致的非空掩码。客户端在请求掩码时还会请求提示词标签和置信度分数。服务不可达或响应不兼容都会阻止合入。基础测试也验证 Python NovelAnything 客户端调用 `/api/health` 并要求响应明确报告就绪。
 
-`Steward extensions` 独立报告必需清单之外的 Python 用例、RSI、Steward Harness 和 Skill 的测试结果。该检查在分支保护中设为可选。使用真实 SAM 的定位实验和真实 Skill 测试仍需手动启用。[Steward CI 工作流](../.github/workflows/ci-steward.yml)
+`Steward extensions` 将 Cobot Magic 任务、AgileX USD 任务、家务和拼图、其余 Python 扩展测试分为四组并行运行。最后一组还运行 RSI、Steward Harness 和 Skill 测试。分支保护将这四组检查设为可选。使用真实 SAM 的定位实验和真实 Skill 测试仍需手动启用。[Steward CI 工作流](../.github/workflows/ci-steward.yml)
 
 ## Windows
 

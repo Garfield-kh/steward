@@ -20,6 +20,8 @@ A held-driver `drive_screw` plans from the grasp-relative bit endpoint using the
 
 Use the [robot test scenarios](docs/robot-test-scenarios/README.md) to compare perception, manipulation, and navigation in simulation.
 
+See [Steward defaults and optional settings](docs/opt-in-flags.md) for perception and manipulation behavior, screw-board scoring, and the simulation settings that affect comparisons.
+
 The shared robot Harness session belongs to the scenario’s first robot; thinking previews and full-text reads use that robot’s actual ID. Other robots do not inherit its session.
 
 The optional [segmentation-assisted CPU localization experiment](docs/localization/README.md) uses RGB-D, semantic masks and an EKF. Add `--localization-experiment` to `steward up` or a compatible pytest motion case to enable cumulative odometry drift and fused-pose feedback together. Use `--odom-drift` or `--apply-localization` to enable one independently. Both default to off.
@@ -40,6 +42,10 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
+The `shuttle` mission checks which surfaces are occupied before each move. When the estimated drawer overlaps an object on the cabinet or sideboard, the mission counts the object on the furniture if its center lies above the top and within the top’s footprint.
+
+The `chores` mission uses a short push when the drawer protrudes by more than 2 cm but less than 5 cm. After a push it checks the 2 cm limit on slide travel, subtracting the 3.5 cm handle overhang included in Phase 0 detections. When the tracked item changes both category and color, the mission looks again at its planned position and checks its size, category and color before picking it up.
+
 Focus either preview with a click or Tab: WASD moves the shared view horizontally, Shift accelerates, dragging turns in place, and scrolling zooms. Release the keys, leave the preview or press Escape to stop. Presets recenter the view. These controls do not move the robot or its sensor cameras.
 
 The robot-1 console's current-thinking panel labels each block with its model step, separates the text from subsequent tool calls, and highlights the latest step. The highlight identifies the latest recorded step, not whether the model is still generating. Blocks up to 2,000 characters appear unchanged; longer blocks show the last 2,000 characters with a truncation label and expand/collapse controls. Full text loads on demand from `GET /console/thinking?robot=<id>&entry=<id>`; expansion survives polling for the same entry and clears when that entry leaves the visible window. A failed load retains the preview and offers retry; episode resets exclude old sessions from full-text reads too.
@@ -51,6 +57,8 @@ The robot has two head RGB-D cameras: `head_camera` looks ahead; the short-focal
 In `phase1-sam`, the console's SAM segmentation panel shows each camera's latest completed keyframe with coloured instance masks, category scores and source simulation time. It uses the merged and cropped SAM results before depth filling and peeling; instance numbers belong to that frame, not persistent tracks. Preview reads do not invoke SAM. Failures retain the last completed image with an error; phase changes and episode resets clear it. `GET /ego/segmentation?camera=head_camera` serves the preview, relayed by `/console/segmentation?robot=w:robot-1&camera=head_camera`; `after=<frame-id>` omits unchanged image pixels.
 
 `ego_predict` accepts `arm: "L"` or `arm: "R"` for `cobot-magic`. Prediction uses that arm’s geometry, and executing the receipt selects the same physical arm and gripper. Omitting `arm` retains the working arm, initially L. Predictions do not switch a running skill. Each gripper retains its own object load; release a drawer handle before switching arms. Single-arm bodies reject an explicit arm selection.
+
+In Phase 0, Cobot Magic and AgileX USD use measured dimensions to distinguish a lid from small pieces, grasp the outer rim and reserve space for pouring. When the fingers straddle the rim, they can take a piece inside only when the pinch point is over it and the fingers reach its top. If the lid is closer than the arm's minimum reach, the base backs up before the arm extends. For a precise rim grasp, the arm uses the tracked box position and verifies its reach and wrist pitch before closing. When pouring, the arm raises the far edge as well as the side edge to keep the box clear of the table. The planner keeps position uncertainty in collision checks. It can change where it turns or approach a drawer directly when already aligned and the entire path is clear.
 
 The Cobot head camera origins sit 0.33 m ahead of the base centre, beyond the lift carriage’s forward collision extent. Their base-fixed calibration keeps tabletop detections available while the carriage crosses camera height. Rebuild saved Cobot scenes to use the updated mount; previously captured camera evidence keeps its recorded calibration.
 
@@ -261,11 +269,11 @@ Remove `--dry-run` to run the two batches sequentially with the installed Ego Ha
 
 On pull requests to `master`, require the GitHub Actions check `steward checks passed` in branch protection. The [default test manifest](tests/core_tests.json) selects the Steward HTTP and runtime interfaces, shipped scenarios, perception phases and robot assets, including the bundled AgileX meshes and native USD import. The toy suite runs the profile-specific tests in [the assembly test manifest](tests/assembly_profile_tests.json). Both suites and the live SAM check must pass without skips or expected failures.
 
-Core scenario tests check loading, simulation, task dispatch and framework behavior. Robot extensions and Skill execution tests run in `Steward extensions`. On Ubuntu, the Python test suites use Mesa software EGL for offscreen rendering alongside the native USD plugin.
+Core scenario tests check loading, simulation, task dispatch and framework behavior. Robot extensions and Skill execution tests run in `Steward extensions`. On Ubuntu, the Python test suites use Mesa software EGL for offscreen rendering alongside the native USD plugin. CI installs the rendering libraries from Ubuntu's signed package archives.
 
 The live SAM check sends a synthetic image to the [configured SAM service](config/perception-services.toml) and requires the Steward client to decode a nonempty mask at the original image size. The client requests prompt labels and confidence scores alongside the masks. An outage or incompatible response blocks merging. The core suite also checks that the Python NovelAnything client probes `/api/health` and requires a ready response.
 
-`Steward extensions` reports independent results for Python tests outside the required manifests, RSI, and the Steward Harness and Skill tests. Leave this check optional in branch protection. Live SAM localization experiments and live Skill tests remain opt-in. [Steward CI workflow](../.github/workflows/ci-steward.yml)
+`Steward extensions` runs the Cobot Magic tasks, AgileX USD tasks, chores and puzzles, and remaining Python extensions in four parallel jobs. The last group also runs RSI and the Steward Harness and Skill tests. Leave these jobs optional in branch protection. Live SAM localization experiments and live Skill tests remain opt-in. [Steward CI workflow](../.github/workflows/ci-steward.yml)
 
 ## Windows
 

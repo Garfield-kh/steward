@@ -127,10 +127,10 @@ def test_the_runtime_keeper_runs_one_process_of_the_right_kind_per_robot(kitchen
     class FakeProcess:
         def __init__(self, args, robot_url, out_dir, *, embodiment, api_port, task=None,
                      mission_config=None, action_cameras=False, body_controls=False):
-            self.body_controls = body_controls
-            self.action_cameras = action_cameras
             self.embodiment, self.api_port, self.task = embodiment, api_port, task
             self.mission_config = dict(mission_config or {})
+            self.action_cameras = action_cameras
+            self.body_controls = body_controls
             self.url = f"http://ego/{embodiment}/{api_port}"
             robot = call("GET", f"{robot_url}/identity")
             identities[self.url] = EgoIdentity.create(robot["robotId"], embodiment, skills=("pick",))
@@ -165,6 +165,7 @@ def test_the_runtime_keeper_runs_one_process_of_the_right_kind_per_robot(kitchen
         keeper.reconcile(host)
         assert started[0].action_cameras is False
         assert [(p.embodiment, p.api_port, p.task) for p in started] == [("steward-bot", 7420, None)]
+        assert not started[0].body_controls and not started[0].action_cameras
         assert host.ego_apis == {"w:robot-1": started[0].url}
 
         # Through the real load path: departing runtimes stop while the old world is still up,
@@ -206,6 +207,11 @@ def test_the_runtime_keeper_runs_one_process_of_the_right_kind_per_robot(kitchen
         assert started[-1] is not prior and started[-1].action_cameras
         assert started[-1].embodiment == prior.embodiment
         assert host.primary_ego.identity.instance == identities[started[-1].url].instance
+        assert started[-1].body_controls and started[-1].action_cameras
+
+        keeper.args.doro_continuous_cameras = True
+        keeper.reconcile(host)
+        assert started[-1].body_controls and not started[-1].action_cameras
     finally:
         keeper.stop()
         host.stop()

@@ -15,6 +15,7 @@ class Rt:
     """The parts of EgoRuntime that ``_poll_once`` touches, around the real poll, stale and redraw code."""
 
     _poll_once = EgoRuntime._poll_once
+    _fuse_camera_frames = EgoRuntime._fuse_camera_frames
     _stale_frame = EgoRuntime._stale_frame
     _new_episode = EgoRuntime._new_episode
     _redraw_stale_keyframe = EgoRuntime._redraw_stale_keyframe

@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-`upstream-defaults.json` 以[上游 Steward 批量 A/B 测试合入版本](https://github.com/hengliao1972/steward/pull/54)为基线，覆盖机器人与 Cobot 模型、运行时与紧固默认值、带抽屉的 sideboard、螺钉驱动调用轨迹、默认分支 AST 指纹，以及 Harness 工具和相机参考。AST 指纹包含上游 Ego 身份绑定、持物检测和带纹理的 MJCF 资产，以及 SAM 元数据请求和聊天取消。读取存在缩进缺陷的旧参考时，生成器也可修正无抽屉 sideboard 的返回语句。
+[合入 #73 后的 Steward 默认值](https://github.com/hengliao1972/steward/pull/73)和 [Doro 本体控制](https://github.com/hengliao1972/steward/pull/71)共同确定 `upstream-defaults.json` 的参考数据。该文件记录两种机器人模型、运行时与紧固默认值、餐边柜几何、螺钉驱动调用轨迹、默认分支 AST 指纹，以及 Harness 工具和相机。视觉资源路径以 `steward/assets` 为基准。跨 CPU 架构比较 Cobot 胶囊体四元数时，允许的绝对误差为一个机器精度单位。
 
 将 `STEWARD_REFERENCE_REF` 设为已确认的上游 Git 引用。从仓库根目录执行以下命令，需要 Python 3.11、NumPy、pytest 和 Node.js。
 

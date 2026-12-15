@@ -477,8 +477,20 @@ def _make_test_segmenter(sam_url: str, extra_vocab: dict[str, str] | None = None
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-def test_single_frame_promotion_sam3_chunking_and_dynamic_prompts(monkeypatch, tmp_path):
-    monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
+def test_single_frame_promotion_sam3_chunking_and_dynamic_prompts(tmp_path):
+    """Start the runtime in a clean interpreter so imports from other tests cannot mask a dependency."""
+    import subprocess
+
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), STEWARD_EGO_ENGINE="universal", PYTHONDONTWRITEBYTECODE="1")
+    code = (
+        "import sys; from pathlib import Path; "
+        "from test_universal_runtime import _check_single_frame_promotion; "
+        "_check_single_frame_promotion(Path(sys.argv[1]))"
+    )
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=ROOT / "tests", env=env, check=True)
+
+
+def _check_single_frame_promotion(tmp_path):
     scene_objs = [
         {
             "mask_key": "mickey",
@@ -514,12 +526,10 @@ def test_single_frame_promotion_sam3_chunking_and_dynamic_prompts(monkeypatch, t
         many_vocab["box"] = "box"
         seg = _make_test_segmenter(sam_url, extra_vocab=many_vocab)
 
-        had_mujoco = "mujoco" in sys.modules
         from steward.cli import _start_ego
         runtime, api = _start_ego(robot_url, 0, tmp_path / "ego", segmenter=seg, body="vlabench-franka")
         try:
-            if not had_mujoco:
-                assert "mujoco" not in sys.modules
+            assert "mujoco" not in sys.modules
             assert "steward.ego.estimator" not in sys.modules
             assert "steward.ego.esim" not in sys.modules
             assert "steward.ego.skills" not in sys.modules
@@ -6533,14 +6543,3 @@ def test_round11_hinged_cabinet_open_partial_warning_and_close_flush_seat(tmp_pa
         assert any(c.get("contact_stop_xy") is not None for c in planar_calls)
     finally:
         port.stop()
-
-
-
-
-
-
-
-
-
-
-

@@ -53,6 +53,11 @@ export function printWorkspace(grid, self) {
     staging: at(lid[wide], lid[cross] < mid[cross] ? hi[cross] - grid.pitchM : lo[cross] + grid.pitchM, z + 0.008) }
 }
 
+/** Only reliable correspondences can establish or disprove a registered position. */
+export function registeredPositions(board) {
+  return new Map(board.tiles.filter(reliable).map(tile => [JSON.stringify([tile.row, tile.col]), tile.aligned]))
+}
+
 /** Compare observed tile centres and headings with the intended grid, retaining ambiguous cells. */
 export function boardReport(grid, center) {
   const tiles = grid.tiles.map(tile => {

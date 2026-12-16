@@ -9,12 +9,14 @@ from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
 
+from steward.assembly_profile import enabled as assembly_enabled
+
 _catalog_path = Path(__file__).with_name("doro_models.json")
 if not _catalog_path.is_file():
     _catalog_path = Path(__file__).resolve().parents[2] / "dsh/packages/dsh-bundle-doro/models.json"
 _catalog = json.loads(_catalog_path.read_text(encoding="utf-8"))
 DEFAULT_MODEL = _catalog["default"]
-DEFAULT_MAX_MODEL_CALLS = _catalog["defaultMaxModelCalls"]
+DEFAULT_MAX_MODEL_CALLS = _catalog["toyMaxModelCalls" if assembly_enabled() else "defaultMaxModelCalls"]
 RESPONSES_MODELS = tuple(_catalog["responses"])
 DEEPSEEK_MODELS = tuple(_catalog["deepseek"])
 GEMINI_MODELS = tuple(_catalog["gemini"])

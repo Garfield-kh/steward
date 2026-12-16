@@ -179,3 +179,13 @@ def test_harness_default_and_profile_match_reference_sources():
     assert actual == expected
     recorded = json.loads(Path(__file__).with_name('expected').joinpath('assembly-tool-surface.json').read_text())
     assert surface(ROOT / relative_tools, ROOT / relative_parser, STEWARD_ASSEMBLY_PROFILE='toy') == recorded
+
+
+def test_doro_call_budget_tracks_the_selected_profile():
+    script = """
+import json
+from steward.doro import DEFAULT_MAX_MODEL_CALLS, DoroTask
+print(json.dumps([DEFAULT_MAX_MODEL_CALLS, DoroTask.__dataclass_fields__['max_model_calls'].default]))
+"""
+    assert run(script) == [100, 100]
+    assert run(script, STEWARD_ASSEMBLY_PROFILE="toy") == [300, 300]

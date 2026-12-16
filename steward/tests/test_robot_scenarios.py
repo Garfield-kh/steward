@@ -336,7 +336,7 @@ def _clean_table(rig):
 
 
 def _restock_box(rig):
-    rig.place("lid", "stage", z=0.75)
+    rig.place("lid", "stage", x=-0.18, y=-0.28, z=0.75)
     rig.sim.step_seconds(0.12)
     rig.place("red", "target")
     rig.sim.step_seconds(0.12)
@@ -478,6 +478,28 @@ def test_a_resealed_box_cannot_skip_the_lid_staging_and_drawer_sequence(tmp_path
     assert states["red-shipped"] == states["box-packed"] == states["lid-replaced"] == "met"
     assert states["lid-staged"] == states["drawer-opened"] == "pending"
     assert not report["complete"]
+
+
+def test_restock_accepts_off_center_staging_and_detects_a_dislodged_lid(authoring):
+    name = "test-covered-stock-replenishment"
+    authoring.ensure_scenario(name)
+    scenario = authoring.load_scenario(name)
+    sim = WorldSim(scenario["sceneState"], goal=scenario["goal"])
+    try:
+        rig = _Evidence(sim)
+        rig.place("lid", "stage", x=-0.18, y=-0.28, z=0.75)
+        sim.step_seconds(0.12)
+        rig.place("red", "target", x=0.08)
+        sim.step_seconds(0.12)
+        checks = {c["id"]: c["status"] for c in sim.goal_progress()["checks"]}
+        assert checks["lid-staged"] == checks["lid-stays-staged-until-drawer-closes"] == "met"
+        assert checks["red-shipped-before-restock"] == checks["red-shipped"] == "pending"
+        rig.place("lid", "stage", x=-0.18, y=-0.28, z=1.1)
+        rig.frame()
+        checks = {c["id"]: c["status"] for c in sim.goal_progress()["checks"]}
+        assert checks["lid-stays-staged-until-drawer-closes"] == "violated"
+    finally:
+        sim.stop()
 
 
 def test_a_directed_carton_does_not_pass_without_shifting_the_load_while_held(authoring):

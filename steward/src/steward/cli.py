@@ -1211,7 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--doro-continuous-cameras", action="store_true",
                            help="render Doro camera observations at every perception tick")
             p.add_argument("--doro-experience", type=Path, help="read-only verifier experience for Doro")
-            p.add_argument("--doro-max-model-calls", type=int, help="maximum model decisions per Doro task (default 100)")
+            p.add_argument("--doro-max-model-calls", type=int, help="maximum model decisions per Doro task (default 300 in the toy profile, otherwise 100)")
             p.add_argument("--batch-report", type=Path, help=argparse.SUPPRESS)
             p.add_argument("--dispatch-task", action=argparse.BooleanOptionalAction, default=True,
                            help="start the robot's Ego Harness on the scenario's task, in a new conversation, "

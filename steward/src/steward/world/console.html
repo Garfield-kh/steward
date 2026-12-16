@@ -884,7 +884,7 @@ function doroCallHtml(entry, ordinal) {
     ? `<div class="doro-block thinking-text">${esc(block.text)}</div>`
     : `<div class="doro-block"><strong>${esc(block.name || '工具调用')}</strong><pre>${esc(block.arguments)}</pre></div>`).join('');
   return `<article class="thinking-entry"><div class="thinking-head"><span class="thinking-step">第 ${ordinal} 次调用</span>`
-    + `<span class="thinking-status">第 ${esc(entry.turn)} 轮 · 步骤 ${esc(entry.step)}${entry.model ? ' · ' + esc(entry.model) : ''}</span>`
+    + `<span class="thinking-status">第 ${esc(entry.turn)} 轮 · 步骤 ${esc(entry.step)}${entry.model ? ' · ' + esc(doroModelName(entry.model)) : ''}</span>`
     + (status ? `<span class="thinking-error">${status}</span>` : '') + '</div>'
     + (blocks && entry.blocks.some(b => b.type === 'tool-call' || b.text) ? blocks : '<span class="task">本次调用没有返回正文或工具调用。</span>') + '</article>';
 }
@@ -1262,6 +1262,13 @@ function renderTarget() {
 }
 const effortNames = { none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
 const modelPreference = 'steward.doro.model';
+const doroModelNames = new Map([
+  ['deepseek-flash', 'DeepSeek-V4.1-Flash'],
+  ['deepseek-v4-pro', 'DeepSeek-V4-Pro'],
+]);
+function doroModelName(id) {
+  return doroModelNames.get(id) ?? id;
+}
 function renderDoroEfforts() {
   const model = $('doroModel').value;
   const levels = chatState.agents.robot.modelOptions.models[model];
@@ -1287,6 +1294,7 @@ function renderDoroOptions(agent) {
   panel.dataset.catalog = signature;
   const select = $('doroModel');
   const models = Object.keys(options.models);
+  const modelOption = id => new Option(doroModelName(id), id);
   if (options.featured?.length) {
     const groups = [['OpenAI 主力模型', options.featured], ['DeepSeek', options.deepseek || []], ['Google Gemini', options.gemini || []]];
     const grouped = new Set(groups.flatMap(([, ids]) => ids));
@@ -1294,11 +1302,11 @@ function renderDoroOptions(agent) {
     select.replaceChildren(...groups.filter(([, ids]) => ids.length).map(([label, ids]) => {
       const group = document.createElement('optgroup');
       group.label = label;
-      group.append(...ids.map(id => new Option(id, id)));
+      group.append(...ids.map(modelOption));
       return group;
     }));
   } else {
-    select.replaceChildren(...models.map(id => new Option(id, id)));
+    select.replaceChildren(...models.map(modelOption));
   }
   const saved = localStorage.getItem(modelPreference);
   select.value = models.includes(saved) ? saved : options.default;

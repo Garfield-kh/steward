@@ -2,7 +2,8 @@
 import catalog from './models.json' with { type: 'json' }
 
 /** Per-task default shared by the console and standalone Doro profiles. */
-export const defaultMaxModelCalls = catalog.defaultMaxModelCalls
+export const defaultMaxModelCalls = process.env.STEWARD_ASSEMBLY_PROFILE === 'toy'
+  ? catalog.toyMaxModelCalls : catalog.defaultMaxModelCalls
 
 /**
  * Select the route and initial effort for a new or resumed Doro session.

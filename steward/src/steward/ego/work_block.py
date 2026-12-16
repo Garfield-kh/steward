@@ -47,15 +47,28 @@ class BodyControls:
             self.fields["extend"] = {"metres": number("Absolute arm extension (m).", self.limits["reach"])}
             axes = [axis for axis in ("wrist_yaw", "wrist_roll") if axis in self.limits]
             self.fields["turn_wrist"] = {"axis": {"type": "string", "enum": axes}, "radians": number("Absolute joint angle (rad).")}
+            if getattr(runtime, "shaft_alignment", False):
+                self.fields["turn_wrist"]["alignShaft"] = {
+                    "type": "string", "enum": ["wideLeft", "wideRight"], "required": False,
+                    "description": "With open level jaws, refine nominal wrist_yaw from one visible resting shaft. "
+                                   "Choose its wide end along wrist +Y (left) or -Y (right). Stops on ambiguity.",
+                }
             for action in ("set_lift", "turn_wrist", "extend"):
                 self.fields[action]["durationS"] = {
                     **number("Interpolate the joint setpoint over simulated seconds.", {"lo": 0.05, "hi": runtime.config.block_settle_s}),
                     "required": False,
                 }
-            self.fields["turn_wrist"]["holdS"] = {
-                **number("Hold the measured wrist angle for simulated seconds.", {"lo": 0, "hi": runtime.config.block_settle_s}),
-                "required": False,
-            }
+                self.fields[action]["holdS"] = {
+                    **number("Maintain the joint command after arrival for simulated seconds.",
+                             {"lo": 0, "hi": runtime.config.block_settle_s}),
+                    "required": False,
+                }
+            for action in ("set_lift", "extend"):
+                self.fields[action]["toleranceM"] = {
+                    **number("Positive encoder tolerance in metres. Set for fine placement with measured load correction.",
+                             {"lo": 0, "hi": runtime.config.block_linear_tol_m}),
+                    "required": False,
+                }
         pose_fields = {"frame": {"type": "string", "enum": ["base"]},
                        "position": vector(3, "Absolute pinch point [x,y,z] in base coordinates (m)."),
                        "orientation": vector(4, "Absolute tool orientation as a unit quaternion [w,x,y,z].")}
@@ -107,7 +120,11 @@ class BodyControls:
                         raise ValueError(f"{key} outside the body's limits")
                 if "orientation" in step and abs(math.hypot(*step["orientation"]) - 1) > 1e-5:
                     raise ValueError("orientation must be a unit quaternion")
+                if step.get("toleranceM") == 0:
+                    raise ValueError("toleranceM must be positive")
                 if name == "turn_wrist":
+                    if "alignShaft" in step and step["axis"] != "wrist_yaw":
+                        raise ValueError("alignShaft requires wrist_yaw")
                     limits = self.limits[step["axis"]]
                     if not limits["lo"] <= step["radians"] <= limits["hi"]:
                         raise ValueError(f"{step['axis']} outside joint limits")
@@ -190,6 +207,8 @@ class BodyControls:
             except (ValueError, RuntimeError, SkillFailed) as exc:
                 return {"checked": checks, "feasible": False, "actionIndex": index + 1, "reason": str(exc)}
         return {"checked": checks, "feasible": True,
+                **({"shaftAlignment": "Preview uses nominal yaw. Execute remeasures before closing."}
+                   if any("alignShaft" in a for a in actions) else {}),
                 **({"predictedTcpInBase": self.planar.pose(joints)} if self.planar else {}),
                 "scope": "Checks action parameters, navigation paths and available IK. Predicted TCP is kinematic. Surface contact is unobserved. Check grasp and placement after execution."}
 
@@ -310,6 +329,8 @@ class BodyControls:
             targets = {"lift": step["metres"]}
         elif name == "extend":
             targets = {"reach": step["metres"]}
+        elif "alignShaft" in step:
+            targets = {"wrist_yaw": self._shaft_yaw(job, step)}
         else:
             targets = {step["axis"]: step["radians"]}
 
@@ -324,19 +345,65 @@ class BodyControls:
                     return False
             return True
 
-        if "durationS" in step or "holdS" in step:
+        if "durationS" in step or "holdS" in step or "toleranceM" in step:
             def paced_move():
                 if "durationS" in step:
                     executor._ramp_joints(targets, step["durationS"])
                 else:
                     runtime.link.command({"joints": targets})
                 self._settle(arrived)
+                if "toleranceM" in step:
+                    self._fine_slide(next(iter(targets)), step["metres"], step["toleranceM"])
                 if step.get("holdS"):
                     executor._wait(step["holdS"])
 
             self._guard_motion(paced_move, hold_position)
         else:
             self._move({"joints": targets}, arrived, hold_position)
+
+    def _shaft_yaw(self, job, step):
+        """Refine an empty-hand approach, keeping the prescribed direction of the subsequent roll."""
+        runtime = self.runtime
+        body = runtime.link.proprioception()
+        hand = body["grippers"][runtime.arm.geometry.gripper]
+        if (hand["state"] != "open" or hand["holding"] or hand.get("holdingHandle")
+                or abs(body["joints"]["wrist_roll"]) > runtime.config.block_angular_tol_rad):
+            raise SkillFailed("Open and level the empty hand before measuring a resting shaft.")
+        sample = runtime.shaft_at_pinch()
+        self._check_active()
+        x, y, _ = sample["towardWideInBase"]
+        offset = math.pi / 2 if step["alignShaft"] == "wideLeft" else -math.pi / 2
+        yaw = math.remainder(math.atan2(y, x) - offset, math.tau)
+        limits = self.limits["wrist_yaw"]
+        sample.update(actionIndex=job.postcondition["actionIndex"], nominalRad=step["radians"], targetRad=yaw)
+        job.postcondition.setdefault("shaftAlignments", []).append(sample)
+        if not limits["lo"] <= yaw <= limits["hi"] or abs(yaw - step["radians"]) > math.pi / 2:
+            raise SkillFailed("The observed shaft requires a different approach. Inspect the ends before regrasping.")
+        return yaw
+
+    def _fine_slide(self, joint, target, tolerance):
+        """Correct steady encoder error within one ordinary arrival tolerance of the target."""
+        link = self.runtime.link
+        config = self.runtime.config
+        limits = self.limits[joint]
+        low = max(limits["lo"], target - config.block_linear_tol_m)
+        high = min(limits["hi"], target + config.block_linear_tol_m)
+        sample = link.proprioception()
+        deadline = sample["stamp"] + config.block_settle_s
+        command = target
+        while sample["stamp"] < deadline:
+            previous = sample["joints"][joint]
+            self.executor._tick()
+            self._check_active()
+            sample = link.proprioception()
+            actual = sample["joints"][joint]
+            if abs(actual - previous) > tolerance / 2:
+                continue
+            if max(abs(target - actual), abs(target - previous)) <= tolerance:
+                return
+            command = min(high, max(low, command + target - actual))
+            link.command({"joints": {joint: command}})
+        raise SkillFailed(f"{joint} did not settle within {tolerance:g} m. Check clearance and encoder position.")
 
     def _move(self, command, arrived, hold):
         def issue_and_settle():

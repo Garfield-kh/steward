@@ -106,12 +106,7 @@ test('Doro profile replays a task, enforces single decisions and ends at Exit or
   assert.equal(requests.filter(path => path.endsWith('/ego/observe')).length, 0)
 })
 
-test('Gemini receives six native functions and the signed observation on the next decision', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'doro-gemini-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const model = 'gemini-4-hydrogen'
-  const signature = Buffer.from('signed-observe').toString('base64')
-  const calls = []
+async function observationServer(t, generate) {
   const jpeg = await readFile(join(import.meta.dirname, '../../src/steward/assets/images/cat.jpg'), 'base64')
   const server = createServer(async (req, res) => {
     if (req.method === 'GET') {
@@ -130,17 +125,68 @@ test('Gemini receives six native functions and the signed observation on the nex
       res.end(JSON.stringify({ camera: 'head', t: 7, visible: [], jpeg }))
       return
     }
-    calls.push({ url: new URL(req.url, 'http://localhost'), key: req.headers['x-goog-api-key'], body: JSON.parse(data) })
+    generate(req, res, JSON.parse(data))
+  })
+  server.listen(0, '127.0.0.1')
+  t.after(async () => { server.closeAllConnections(); await new Promise(done => server.close(done)) })
+  await once(server, 'listening')
+  const endpoint = 'http://127.0.0.1:' + server.address().port
+  return endpoint
+}
+
+test('Sys-2 replays an observation and Exit through the normal Doro tool checks', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'doro-sys2-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const replies = JSON.parse(await readFile(join(import.meta.dirname, 'snapshots/doro-decisions/sys2.json'), 'utf8'))
+  const calls = []
+  const endpoint = await observationServer(t, (req, res, body) => {
+    calls.push({ path: req.url, auth: req.headers.authorization, body })
+    res.end(JSON.stringify({ complete: true, text: JSON.stringify(replies[calls.length - 1]) }))
+  })
+  const env = { ...process.env, DSH_HOME: join(root, 'home'), DORO_MEMORY_FILE: join(root, 'memory.jsonl'),
+    DORO_MAX_MODEL_CALLS: '2', NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' }
+  for (const key of ['DORO_MODEL', 'DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'GOOGLE_API_KEY', 'GEMINI_API_KEY']) delete env[key]
+  await installDoroProfile(env.DSH_HOME)
+  const patch = join(root, 'sys2.json')
+  await writeFile(patch, JSON.stringify([
+    { id: 'steward-ego-runtime', config: { endpoint, owner: 'operator' } },
+    { id: 'agent-default-model', config: { provider: 'sys-2', model: 'sys-2' } },
+    { insert: [{ id: 'steward-sys-2', name: new URL('../sys2.js', import.meta.url).href, config: { endpoint: endpoint + '/3dvlm/' } }] },
+  ]))
+  await launchProfile(['--profile', 'doro', '--patch', patch, '--json', 'Observe the robot state.'], root, env)
+  assert.equal(calls.length, 2)
+  for (const { path, auth, body } of calls) {
+    assert.equal(path, '/3dvlm/generate')
+    assert.equal(auth, undefined)
+    assert.equal(body.thinking, false)
+    assert.equal(body.tools, undefined)
+    assert.match(body.question, /Return exactly one JSON object/)
+    assert.match(body.question, /Observe the robot state/)
+  }
+  assert.equal(calls[0].body.layout, 'text_only')
+  assert.equal(calls[1].body.layout, 'single_image')
+  assert.match(calls[1].body.images[0], /^data:image\/[^;]+;base64,.+/)
+  assert.match(calls[1].body.question, /"tool":"Observe"/)
+  const rows = (await readFile(env.DORO_MEMORY_FILE, 'utf8')).trim().split('\n').map(JSON.parse)
+  assert.deepEqual(rows.filter(row => row.type === 'decision').map(row => row.content[0].name), ['Observe', 'Exit'])
+  assert.equal(rows.at(-1).reason, 'completed')
+  assert.equal(rows.at(-1).modelCalls, 2)
+})
+
+test('Gemini receives six native functions and the signed observation on the next decision', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'doro-gemini-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const model = 'gemini-4-hydrogen'
+  const signature = Buffer.from('signed-observe').toString('base64')
+  const calls = []
+  const endpoint = await observationServer(t, (req, res, body) => {
+    calls.push({ url: new URL(req.url, 'http://localhost'), key: req.headers['x-goog-api-key'], body })
     const functionCall = calls.length === 1 ? { name: 'Observe', args: { source: 'sensors', camera: 'head' } }
       : { name: 'Exit', args: { reason: 'completed', summary: 'Observed the robot state.' } }
     res.setHeader('content-type', 'text/event-stream')
     const candidate = { content: { role: 'model', parts: [{ functionCall, thoughtSignature: signature }] }, finishReason: 'STOP' }
     res.end('data: ' + JSON.stringify({ candidates: [candidate] }) + '\n\n')
   })
-  server.listen(0, '127.0.0.1')
-  t.after(async () => { server.closeAllConnections(); await new Promise(done => server.close(done)) })
-  await once(server, 'listening')
-  const endpoint = 'http://127.0.0.1:' + server.address().port
   const env = { ...process.env, DSH_HOME: join(root, 'home'), GEMINI_API_KEY: 'test-gemini-key',
     DORO_MODEL: model, DORO_GEMINI_BASE_URL: endpoint + '/v1beta',
     DORO_MEMORY_FILE: join(root, 'memory.jsonl'), NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1' }

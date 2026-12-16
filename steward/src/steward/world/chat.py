@@ -36,6 +36,8 @@ from steward.ego.skill_catalog import PUBLIC_SKILLS
 from steward.embodiments import EMBODIMENTS
 from steward.net import HttpError, call
 
+SYS2_MODEL = "sys-2"
+
 WORLD_BRIEF = (
     "你是 Steward 的 World Harness 操作员助手。一个世界仿真正在运行（机器人正在执行任务），"
     "操作员会用自然语言要求对 World State 做运行中的增量修改：移动、添加或删除物体与家具。\n"
@@ -544,10 +546,12 @@ class HarnessChat:
             messages = [e.to_dict() for e in self._entries if e.id > since]
             if robot and target == self._robot_target:
                 agents["robot"].update(robot)
+            for agent in agents.values():
+                agent["modelOptions"] = {"default": "", "models": {"": (), SYS2_MODEL: ()}}
             if self.controller == "doro-bot":
                 default = self._doro_default_model()
                 agents["robot"]["defaultMaxModelCalls"] = self._doro_budget()
-                agents["robot"]["modelOptions"] = {"default": default, "models": chat_models(default),
+                agents["robot"]["modelOptions"] = {"default": default, "models": chat_models(default) | {SYS2_MODEL: ()},
                                                    "featured": RESPONSES_MODELS, "deepseek": DEEPSEEK_MODELS, "gemini": GEMINI_MODELS}
         return {"agents": agents, "messages": messages}
 
@@ -625,10 +629,26 @@ class HarnessChat:
 
     def _model_patch(self, key: str, model: str | None, effort: str | None) -> str:
         """Resolve one message's choice to an isolated headless-runner overlay."""
-        if model is None and effort is None:
+        if model == SYS2_MODEL:
+            if effort is not None:
+                raise HttpError(400, "Sys-2 不支持设置思考强度。")
+            plugin = (self.config.cwd / "dsh" / "sys2.js").resolve().as_uri()
+            patch = (
+                f"- id: agent-default-model\n  config: {{provider: sys-2, model: {SYS2_MODEL}}}\n"
+                "- id: session-title-llm\n  disabled: true\n"
+                "- insert:\n    - id: steward-sys-2\n"
+                f"      name: {json.dumps(plugin)}\n"
+                "      config:\n"
+                "        endpoint: !!js \"process.env.STEWARD_SYS2_BASE_URL || 'https://linxlab-research.com/3dvlm'\"\n"
+            )
+            if self.agents[key].profile == "ego":
+                patch += ("- id: steward-ego-reflection\n  config:\n"
+                          "    effort: {act: '', instruction: '', recover: '', shallow: '', deep: '', checkpoint: ''}\n")
+            return patch
+        if effort is None and (model is None or (model == "" and self.agents[key].profile != "doro")):
             return ""
         if key != "robot" or self.controller != "doro-bot":
-            raise HttpError(400, "模型和思考强度仅适用于 Doro 对话。")
+            raise HttpError(400, "请选择当前对话支持的模型和思考强度。")
         default = self._doro_default_model()
         models = chat_models(default)
         if model is None:
@@ -661,12 +681,15 @@ class HarnessChat:
             self._check_selected(key, controller)
             if max_model_calls is not None and agent.profile != "doro":
                 raise HttpError(400, "模型调用上限仅适用于 Doro 任务")
+            if agent.profile == "doro":
+                settings = load_env_file(self.config.env_file) | os.environ
+                if model is None and settings.get("DORO_MODEL") == SYS2_MODEL:
+                    model = SYS2_MODEL
             model_patch = self._model_patch(key, model, reasoning_effort)
             reason = self.unavailable_reason(key)
             if reason:
                 raise HttpError(503, reason)
-            if key == "robot" and self.controller == "doro-bot":
-                settings = load_env_file(self.config.env_file) | os.environ
+            if agent.profile == "doro" and model != SYS2_MODEL:
                 key_env = api_key_env(model or settings.get("DORO_MODEL") or DEFAULT_MODEL, settings)
                 if not settings.get(key_env):
                     raise HttpError(503, f"请在服务器环境变量或 steward/.env 中配置 {key_env}，再发送消息。")

@@ -275,6 +275,40 @@ def _robot_ego(calls: list, identity=None) -> JsonServer:
     return JsonServer(routes).start()
 
 
+@pytest.mark.parametrize("target,profile", [("world", "world-task"), ("robot", "ego"), ("robot", "doro")])
+def test_console_routes_sys2_without_keys_and_restores_the_profile_default(tmp_path, monkeypatch, target, profile):
+    for key in ("DORO_MODEL", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    home = _home(tmp_path, "home", profile)
+    (home / "profiles" / profile / "package.json").write_text("{}")
+    ego = _robot_ego([])
+    try:
+        cfg = ChatConfig(dsh=_fake_dsh(tmp_path), cwd=tmp_path, env_file=tmp_path / ".env",
+                         world_home=home, robot_home=home, doro_home=home, ego_api=ego.url,
+                         controller="doro-bot" if profile == "doro" else "robot-1")
+        chat = HarnessChat(cfg, lambda: "unused")
+        options = chat.state()["agents"][target]["modelOptions"]
+        assert options["models"]["sys-2"] == () and options["default"] != "sys-2"
+        with pytest.raises(HttpError, match="思考强度"):
+            chat.send(target, "invalid", model="sys-2", reasoning_effort="high")
+        chat.send(target, "hello", model="sys-2")
+        _wait_idle(chat, target)
+        assert chat.turn_status(target)[1] is None
+        patch = (home / "patch.yml").read_text()
+        assert "provider: sys-2" in patch and "sys2.js" in patch and "reasoningEffort" not in patch
+        assert ("steward-ego-reflection" in patch) == (profile == "ego")
+        if profile == "doro":
+            with pytest.raises(HttpError, match="OPENAI_API_KEY"):
+                chat.send(target, "needs default key")
+            monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+        chat.send(target, "use default")
+        _wait_idle(chat, target)
+        assert "sys-2" not in (home / "patch.yml").read_text()
+        assert "--session-id\nsession-1" in (home / "argv").read_text()
+    finally:
+        ego.stop()
+
+
 def test_doro_switches_model_and_effort_on_the_next_turn_in_the_same_session(tmp_path, monkeypatch):
     home = _home(tmp_path, "doro-bot", "doro")
     (home / "profiles/doro/package.json").write_text("{}")

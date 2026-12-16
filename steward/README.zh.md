@@ -42,9 +42,13 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
+`shuttle` 任务在每次搬运前检查哪些台面已被占用。若抽屉的估计范围与柜顶物体重叠，且物体中心位于柜子或餐边柜的顶面上方、水平投影落在顶面内，任务会将该物体计入柜顶。
+
+`chores` 任务在抽屉突出柜体大于 2 厘米且小于 5 厘米时短推一次。推后复查滑轨开度是否在 2 厘米内，使用 Phase 0 检测结果时扣除把手突出的 3.5 厘米。叠碗时，若跟踪到的物体类别和颜色同时变化，任务会重新观察原定位置，核对尺寸、类别和颜色后再抓取。
+
 点击任一预览面板或用 Tab 聚焦：WASD 水平移动共用视角，Shift 加速，拖动原地转头，滚轮缩放。松开按键、焦点离开预览或按 Escape 停止移动，预设视角可回到场景中心。这些操作不移动机器人或其传感器相机。
 
-控制台的“当前思考”为每个分块标明模型步骤，用分隔线区分正文和后续工具调用，并突出最近一步。突出显示表示最近记录的步骤，不代表模型仍在生成。每段不超过2000字符时原样显示，超出时保留末尾2000字符、标明已截断，并提供展开／收起入口。全文通过 `GET /console/thinking?robot=<id>&entry=<id>` 按需读取；同一记录的展开状态在轮询刷新时保留，离开可见记录窗口后清除。读取失败保留预览并提供重试；场景重置后，旧会话也不能通过全文接口读取。
+robot-1 控制台的“当前思考”为每个分块标明模型步骤，用分隔线区分正文和后续工具调用，并突出最近一步。突出显示表示最近记录的步骤，不代表模型仍在生成。每段不超过2000字符时原样显示，超出时保留末尾2000字符、标明已截断，并提供展开／收起入口。全文通过 `GET /console/thinking?robot=<id>&entry=<id>` 按需读取；同一记录的展开状态在轮询刷新时保留，离开可见记录窗口后清除。读取失败保留预览并提供重试；场景重置后，旧会话也不能通过全文接口读取。
 
 聊天回合预算包含向 Harness 进程发送提示词的时间。操作员取消机器人回合时，Steward 会先请求停止动作，再交还机器人控制权。
 
@@ -53,6 +57,8 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 在 `phase1-sam` 下，控制台的「SAM 分割结果」面板显示每台相机最近完成的感知关键帧，叠加彩色实例掩码、类别分数和采集时的仿真时间。结果取自合并和裁剪后的 SAM 输出，不含深度补充和剥离；实例编号仅属于本帧，不是持久轨迹编号。读取预览不会调用 SAM。分割失败时保留最近完成的图像并显示错误；切换感知模式或重置 Episode 时清空。`GET /ego/segmentation?camera=head_camera` 提供预览，由 `/console/segmentation?robot=w:robot-1&camera=head_camera` 转发；`after=<frame-id>` 省略未变化的图像像素。
 
 `cobot-magic` 的 `ego_predict` 接受 `arm: "L"` 或 `arm: "R"`：预测使用对应臂的几何，执行收据时选择同一物理臂及夹爪。省略 `arm` 会沿用工作臂，初始为 L。预测不会切换正在执行的技能。每个夹爪独立保留持物；换臂前需要释放抽屉把手。单臂本体拒绝显式选臂。
+
+在 Phase 0 中，Cobot Magic 和 AgileX USD 使用实测尺寸区分盒盖和小件、抓取盒沿外缘并为倾倒预留空间。夹爪跨在盒沿上时，只有夹取点位于盒内小件正上方且夹爪触及小件顶部时才能抓走它。如果盒盖边缘比机械臂的最小伸距更近，底盘会先后退。精确抓取盒沿时，机械臂使用跟踪到的盒子位置，在闭合前核对伸距和手腕倾角。倾倒时，机械臂根据盒子侧边和远端的下降量抬升，避免盒子碰到桌面。规划器在碰撞检查中计入位置不确定性。机器人可以调整转身位置，已经正对抽屉且全程无障碍时可以直接靠近。
 
 Cobot 头部相机光心位于底盘中心前方 0.33 m，超出升降机构碰撞盒前沿；相机标定固定于底盘，升降机构经过相机高度时仍可检测桌面物体。已有 Cobot 场景需重新生成以采用此安装位置；历史相机证据沿用其已记录标定。
 
@@ -65,6 +71,101 @@ Cobot 头部相机光心位于底盘中心前方 0.33 m，超出升降机构碰�
 AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿及从实测关节状态出发的 IK 连续性，但不代替完整碰撞或动力学规划。操作成功且双手空闲时，双臂各六个关节归零后任务才完成，升降轴和夹爪开度保持不变。任一手持物或抓着把手时不归位；失败和停止也不启动归位。归位失败与已完成的动作分别报告。
 
 传入 `--misnames-config ''` 会禁用名称映射。缺少映射时切换到 `phase0-misnamed` 会被拒绝，当前世界和后续 Episode 保留原感知级别。
+
+## Doro 控制器
+
+在内层 `steward/` 目录运行 `./scripts/setup-dsh-profiles.sh`（Windows 使用 `./scripts/setup-dsh-profiles.ps1`）。在服务器环境或 `steward/.env` 中配置所选模型的密钥。OpenAI 使用 `OPENAI_API_KEY`，DeepSeek 使用 `DEEPSEEK_API_KEY`，Google Gemini 使用 `GEMINI_API_KEY`。Gemini 也接受 `GOOGLE_API_KEY`，两个 Google 密钥同时存在时优先用后者。Doro 默认使用 `gpt-6.2-sol`，可用 `DORO_MODEL` 更改。四个 OpenAI 主力模型使用 Responses，其他 OpenAI 预设使用 Chat Completions。OpenAI 网关通过 `DORO_OPENAI_BASE_URL` 配置。Gemini 使用原生流式 GenerateContent 和函数调用。Gemini 网关通过 `DORO_GEMINI_BASE_URL` 配置，地址包含 API 版本，默认是 `https://generativelanguage.googleapis.com/v1beta`。服务器环境变量优先于文件。控制台对话优先使用 `var/runtime/bin` 中的 Node，未安装时使用服务的 `PATH`。启动器失败时，对话框会显示错误。
+
+```sh
+.venv/bin/steward up --controller doro-bot --scenario test-size-select --no-dispatch-task
+```
+
+打开终端输出的控制台地址，切到机器人对话并发送任务。启用自动派发时，加载场景会向当前控制器发送场景任务。在 **智能体** 中选择控制器并点击 **加载** 即可切换。切换会结束当前机器人回合并开启新仿真局。Doro 固定使用 Phase 1 的 RGB-D 和匿名实例掩码。它的配置、会话和工作区位于 `var/dsh/doro-bot/`。可用 `--doro-harness` 指定其他 DSH 目录，用 `--doro-policy <文件>` 试用已保存的纯文本策略。
+
+Doro 控制台的“Doro 模型输出”按轮次和步骤展示当前会话的每次调用。每次返回后会追加完整正文、工具名和原始参数，并标记中断或未完成的调用。刷新页面可重读记录。控制台重启后，在开始新会话前可查看最近一次会话的输出。
+
+每次任务在同一局仿真中运行。Doro 在启动时读取本体实例的传感器、关节限位、可用手臂和动作。每次模型调用只能选择 `Plan`、`Explore`、`Reflect`、`Observe`、`Execute` 或 `Exit` 中的一项。Plan 预检有序的 `actions` 数组。`navigate` 动作必须提供 `x` 和 `y`。省略 `yaw` 时，目标朝向默认为当前朝向。Execute 将数组提交给同一本体实例，并返回已完成动作数和执行到的动作序号（从 1 起）。结果附带本体当前可读取的编码器和夹爪反馈。失败或停止时，该动作可能已部分执行，继续前可用 Observe 读取编码器和夹爪状态。一次回复请求多个工具时，整组请求都会被拒绝。已有策略文件请改用这六个决策名。
+
+Plan 可用 `verify` 指定对齐、靠近、持物、放置或表面接触。当 Execute 的动作及顺序与最近一次可行的 Plan 一致时，自动沿用该检查，返回计划步骤、剩余调用次数和证据判定（`met`、`not_met` 或 `unknown`）。移动臂报告底盘坐标系下实测关节对应的夹取点，工作块在操作夹爪后记录手部反馈。缺少接触信号、目标被遮挡或位置误差过大时返回 `unknown`。连续检查未成功且证据没有变化时，提示更换观测方法。放置检查省略 `toleranceM` 时，以观测到物体位于指定支撑面上为准；指定该值时，还要满足到支撑面中心的距离要求。把本工位交付和下一工位抓取分成两个动作块，松爪后可用 `Observe({"source":"state","verify":{"kind":"placed","target":"e:4","support":"e:9"}})` 根据 Ego 轨迹和夹爪反馈复核放置结果。将示例中的两个 ID 换成本次观测到的物体和支撑面。
+
+模型可以在 Reflect 中用 `distill: {"name":"release-on-tray","when":"手中杯子已到可见托盘上方","steps":[6]}` 为本局技能命名。模型按复用顺序为每个阶段选一个已成功执行且有观测证据的 Execute 步骤。后续 Observe 的放置检查可以核实已记录的释放步骤。拼片落格可由 Reflect 复测盘面确认。保存成功返回 `taskSkill.stages`，无法保存时返回 `skillIssue`。单阶段技能可直接用名称调用 `Plan.skill`，多阶段用从 1 开始的 `stage` 选择，每次换阶段前核对反馈。按参数清单顺序在 `values` 中填入当前的数值和向量。自动搬运根据当前盘面计算动作。每个通过预检的计划由 Execute 执行一次。下一任务开始时清空本局技能。
+
+Doro v8 在本轮内比较已核实的结果。放置检查确认物体及其支撑物，后续状态观测可以发现物体换了支撑物。配准结果提供独立的对齐检查。`progress` 中的 `gained` 表示首次确认，`missing` 表示当前测量无法判断，`lost` 表示测得已确认的结果受损，`restored` 表示修复。若同组没有新增确认，修复后的同一结果再次受损会触发 `cycles`。两次相同动作块的结果都未知时，即使中间执行过其他动作，也可能触发复查。
+
+恢复流程要求 Explore 时，先取得新观测再说明如何改变操作，或用 Explore 实测、比较接近方案。只提交文字说明仍会限制运动。若反复受损时采用了相似的接近方式，Plan 和 Execute 会拒绝相似的重试，直到同组首次确认另一项结果。可改用其他接近方式或推进独立目标。对于可比较的抓取指令，Doro 配置中的 `retryPositionM` 指定指令坐标的距离容差，默认 0.02 米。仅改变放置位置不会改变抓取点。警告标出可能造成影响的步骤。遮挡和跟踪身份变化会使原因难以确定。
+
+在内层 `steward/` 目录运行 `./scripts/launch-doro-toy.sh 7407 17` 启动独立的玩具装配控制台。两个参数依次是端口和随机种子。每次启动都在 `var/doro-toy-v7-*` 下新建世界和 Doro 历史，选用 `steward-bot`、v7 的策略与经验，并设置 `STEWARD_ASSEMBLY_PROFILE=toy`、`STEWARD_FASTEN_MODE=driver` 和 `STEWARD_NOSLIP=5`。脚本默认使用 `deepseek-flash`，可用 `DORO_MODEL` 更换模型。启动后在机器人聊天中发送任务。
+
+手动启动时，使用相同的本体与环境配置，加上 `--doro-policy config/experience/玩具逐件装配与紧固/policy.txt` 和 `--doro-experience config/experience/玩具逐件装配与紧固/experience.txt`。使用快照相机时，指定相机的 Observe 返回 Ego 地图中的 `surfaceLandmarks`，单位为米。在 `Plan.fit` 中使用最新的 `observationStep` 和 `regionIndex`。执行动作或再次指定相机观测后，旧引用失效。完整区域的 `upRims` 列出朝上的候选孔沿，`rimPair` 表示两个大小相近、近乎等高的孔沿。先核实零件身份和支撑再决定是否继续翻转。
+
+v7 玩具经验先用 `Observe(source=sensors, camera=wide_camera)` 定位两桌。具备广角、头部和手部相机时，可通过 `Plan.work` 选择工序，例如用 `Plan(expected="检查汽车桌", work={kit:"car", operation:"visit"})` 预检一个动作块。核对动作后用 `Execute(planStep=…)` 执行。结果中的 `work` 来自新的头部相机画面。若返回 `readyPlan`，先检查下一块动作，再用它的步骤号单独调用 Execute。工序结束后，`work.consider` 只建议下一道工序。启用 `doro-tools.config.work.offerFastening` 后，零件就位或工具放回时，`readyPlan.screwPickup` 可为同一零件上的空孔预检取螺丝动作。先核对孔位、上一枚螺帽和待取螺丝。每个动作块仍须单独用 Execute 批准。证据不足时刷新视图。Doro 在 `doro-tools.config.work` 下配置通道净空、零件抬高判定高度和翻转接近角。
+
+用目标套件的 `driver` 工序搬运共用电动刀。用 `turn` 和 `rollDeg` 翻面，`wheel` 一次安装一个车轮。选 `kit:"plane"` 时，用 `wing` 对准机翼，`brace` 将两块可移动参考板叠放作倒置支撑，翻到机腹朝上后用 `gear` 从侧面安装起落架。每孔单独执行一次 `fasten`，装好当前零件再装下一个。已有直立螺丝时会直接取刀。原螺帽仍然高出且刀尖可复测时，可再预检一次压刀。比较撤刀和放刀后的 `pressReview`，翻正后检查零件是否保留。仅凭相机证据无法确认物理连接。
+
+玩具装配时，`baseYaw` 记录相机曝光时底盘的航向角，单位为弧度。在上次精停点附近抓轮时，可用这一读数和前后两帧相匹配的静止特征校正车轮落点。汽车桌外缘靠里的螺丝可从侧面接近。最后给汽车翻正时，`wheelsDownRollDeg` 根据上侧轮心和选定的抓取轴给出滚转方向。`visibleWheelEdgesAtTable` 仅统计画面中可见的贴桌轮缘，必要时换视角核实。插螺丝时可用同步拍到的夹持点和已完成的精停位置校正目标。螺帽被遮挡时，`inspect` 预检一次换视角动作。取刀后看不清螺帽时，`missingHead` 仅允许在有净空的位置放回工具。再取螺丝前应复查孔位。
+
+机器人取刀时，螺丝可能滑到起落架外。若只剩一个空孔，同时看得见旁边的竖立螺丝和另一颗压低的螺帽，重新预检 `fasten`，核对 `work.recovery` 中的待取区域和空孔位置 `openRimM`。抓起后先看清两端。若细端朝上，`orient` 会预检抬臂状态下的半圈转腕，需单独批准。下一帧要能确认细端位于夹持点下方、原孔仍然可见，才可继续插入。手动单独转腕会使原抓取测量失效。预检中止时应重新检查零件。
+
+每个 `Plan.fit` 阶段都预检基础动作。提起后，`mate` 根据中心和方向配准两对实测孔沿，`stack` 将薄板放到另一块板上。空爪时用 `lift` 提起平放零件、`roll` 翻转主体、`stand` 立起杆件。杆件横放时，`tipEnd` 填工作端从零开始的下标。执行一次通过预检的计划，再重拍检查夹持物和接收面。对于两端粗细不同的横卧短杆，`stand` 可请求 `turn_wrist.alignShaft`。预检使用规划腕角。执行时夹爪水平张开，闭爪前用 `entry_camera` 复测唯一的杆件，在 `shaftAlignments` 中报告目标偏航角。测量有歧义时停止动作块。`stand` 后用同步的头部和手部视图检查 `heldShaft`。尖端不清楚时先刷新或放回重抓，再入座或压刀。用 `seat` 对准孔沿（`rimIndex`）或圆形顶面，用 `park` 放回可见支撑点（`pointM`），用 `press` 接触直立的螺帽并撤刀。若能匹配螺帽与支撑，`pressReview` 会测量螺帽相对支撑的下降量。紧固结果仍需独立核验。直线关节可指定正数编码器容差 `toleranceM` 和到位后保持时间 `holdS`。Doro 在 `doro-tools.config.fit` 配置净空、容差、释放间隙和接触保持时间。
+
+用 `Explore.approachPair` 预检两个底盘站位。`Explore.sideRoll` 根据可见两端或水平投影长轴比较握法。`Explore.rollSetup` 计算抓取前的腕角或测量夹持的杆件倾角。`Plan.alignLandmark` 预检夹持点平移。`Explore.screwEntry` 测量尖端相对可见孔沿的横向偏差、高度和杆件倾角。
+
+观察到松爪放下物体后，`Execute.releaseReview` 提示重新拍摄。若 `elapsedSinceSnapshotS` 为零，用 `refresh: true` 再拍。下次抓取前，在 `Observe` 中指定 `source: state`、最近的 `releaseStep` 和匹配的 `placed` 检查。撤臂后仍可引用该释放步骤。确认释放需要知道目标身份，并在后续画面中同时看到物体和接收面。
+
+Steward-bot 操作带同尺度方形参考图的桌面拼图时，用 `Explore.printGrid` 指定每边片数和成品边长（米）。Doro 保存实拍盒盖，在四个方向比较拼片的 RGB-D 采样，报告可见印面、存在歧义的匹配和位置误差。得到桌面测量值后，`Plan.transfer.operation` 可选 `uncover`（开盖）、`decant`（倾倒）或 `next`（下一块）。Plan 逐项预检基础动作，`Execute.planStep` 执行一次已预检的工作块。抓空时在搬运前停下，松爪后由 `Reflect` 重新测量拼面。动作失败时先 Reflect，连续两个计划不可行时先 Explore，放置结果不确定时换视角复查。印面配准需要默认的 Phase 1 动作后相机快照。试提时先测量盒沿是否升高，确认后再倾倒；盒沿留在原位则先移开误夹的拼片。放置或翻面核验通过后，给 Reflect 传入 `prepareNext: true` 可预检下一块，将基础动作放入 `readyPlan`。用 `Execute(planStep=readyPlan.step)` 执行这次预检；实拍确认整盘对齐后，Reflect 建议 Exit。用 `--doro-experience config/experience/图案拼片配准与转移/experience.txt` 加载这套经验。DeepSeek 返回的工具参数 JSON 无法解析时，控制器会在动作下发前重试，并计入本轮调用预算。
+
+加载 Doro 场景会在新的仿真时钟上启动新的 Ego Runtime，即使机器人本体相同。Doro 在每局开始时，以及每次已执行的动作结束时，用每台常规相机各拍一帧 RGB-D。动作失败或中止也会拍摄，Execute 等待采样结束再返回。请求快照中尚未采集的按需视图时，系统会同时拍摄该视图和常规视图。只有常规视图参与房间内的物体追踪。Observe 和 Plan 复用最近的画面，里程计、关节和夹爪反馈持续更新。采样失败时，可用 `Observe(source=sensors)` 重试。需要连续采样时，启动 `steward up` 加上 `--doro-continuous-cameras`。
+
+用 `Observe({"source":"sensors","camera":"head_camera"})` 选择本体提供的相机，可同时核对画面、候选类别、置信度和可见尺寸。支持图像的模型通过会话附件接收画面。检查依据目标轨迹的观测时间和配置项 `maxObservationAgeS` 判断视觉证据是否仍然有效。
+
+设置 `STEWARD_ASSEMBLY_PROFILE=toy` 时，Doro 每轮任务默认最多调用模型 300 次，其他配置默认 100 次。启动时可用 `--doro-max-model-calls N` 或 `DORO_MAX_MODEL_CALLS` 设置默认值。在控制台发送任务前填写「本轮调用上限」，或在 `POST /console/chat` 中传入正整数 `maxModelCalls`，即可单独设置这一轮。任务受理时固定上限，Memory 显示已用次数和剩余次数。每次请求都计数，包括失败的尝试。玩具配置允许 DeepSeek 单次请求在总预算内最多重试八次。若最后一次请求失败并耗尽预算，Memory 记录 `model_call_limit`，同时保留请求错误。用 `--doro-experience FILE` 加载 Verifier 提炼的只读经验。任务轨迹（Memory）保存在 Doro 主目录的 `doro-memory/` 下，Plan、Explore 和 Reflect 均可读取 Verifier 经验。Reflect 默认读取最近一次 Execute 的结果，也可用 `memoryStep` 指定 Execute 步骤，并将反思写入 Memory。批处理报告的 `doroOutcome` 记录轨迹路径、调用次数和退出原因。模型主动结束时标记为 `completed` 或 `gave_up`，达到上限时由 Harness 标记为 `model_call_limit`。World 独立评估任务结果。
+
+在 Doro 模式下，使用 **Experience** 面板的「后续任务使用」下拉框选择并预览经验。「跟随最新迭代」在最高编号的发布版和已保存的候选经验中按保存时间选择，选项中显示实际采用的名称。启动时若指定了经验文件，控制台会先使用它，仍可切换为跟随迭代。也可固定使用某个发布版或具名候选。将候选经验文本文件放在 Doro 主目录的 `doro-experience/candidates/` 下即可供选择。每轮任务使用受理时确定的经验正文。**Memory** 显示当前指令、本任务采用的经验，以及逐步写入的决策、观测、动作结果和反思。展开记录即可查看内容。开始新任务、新会话或新仿真局时，Memory 面板重置，旧轨迹继续保存在 `doro-memory/`。
+
+HTTP 客户端可向 `POST /wca/episode` 发送 `{"action":"load","scenario":"test-size-select","controller":"doro-bot"}` 切换到 Doro。用 `GET /console/state` 读取实际的 `controller` 和 `phase.level`。向 `POST /console/chat` 发送 `{"agent":"robot","controller":"doro-bot","message":"…"}` 可下达任务，向 `POST /console/chat/stop` 发送相同的 agent 和 controller 可停止任务。控制器已切换时，旧请求返回 HTTP 409。
+
+在机器人对话框下方选择**模型**和该模型支持的**思考强度**。**DeepSeek** 分组提供能读取相机图像的 **DeepSeek-V4.1-Flash**（`deepseek-flash`）和使用文本观测的 **DeepSeek-V4-Pro**（`deepseek-v4-pro`）。两者均使用 DeepSeek Messages API，思考强度可选关闭、低、高（默认）和最高。使用兼容 Messages 的网关时可设置 `DEEPSEEK_BASE_URL`，默认地址为 `https://api.deepseek.com/anthropic`。**Google Gemini** 分组列出支持函数调用的型号，包括 Gemini 4 和 Robotics ER 2 Preview。模型的实际访问权限取决于 Google 项目。每条消息按界面上的设置继续当前对话，浏览器记住模型及其上次选择的强度。HTTP 客户端可随消息发送 `model` 和 `reasoningEffort`，并通过 `GET /console/chat` 的 `agents.robot.modelOptions` 查看选项。参见 [OpenAI 模型目录](https://developers.openai.com/api/docs/models)和 [Google Gemini 模型目录](https://ai.google.dev/gemini-api/docs/models)。
+
+### Doro RSI
+
+在内层 `steward/` 目录用 Steward 的 Python 环境运行策略对照评测。
+
+```sh
+PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi doro-round --scenario test-size-select --seeds 17 23
+```
+
+基线策略在新的 Phase 1 仿真局中运行。Verifier 读取任务要求、Memory 中的决策和反馈，以及 World 的评分结果，分别写出候选策略（`v1.txt`）和可迁移的经验（`v1.experience.txt`）。候选版本在每局中读取同一份策略和经验，单独记录新的 Memory。可用 `--policy FILE` 和 `--experience FILE` 在其他场景复用任一版本。两个角色均使用所选模型及其提供方的密钥。选择 Gemini 时，文本 Verifier 调用 Google 在 `<DORO_GEMINI_BASE_URL>/openai` 下提供的 Chat Completions 接口。评测需要有评分器的场景和大于零的每局墙钟时限 `--timeout-s`。
+
+终端输出的 `comparison.json` 记录模型、策略哈希、逐种子判定及配对差值。每局目录单独保存世界评分 `episode.json`、控制台工具结果、Harness 会话和进程日志。运行被中断或失败时，部分结果保留在 `var/doro-rounds/` 或 `--output` 指定的目录。若 Memory 只保留工具结果的截断预览，Verifier 会在 `omittedFeedbackSteps` 中列出缺失的动作或观测步骤，不采信其中的测量值。
+
+在有评分器的场景中，控制台每完成一轮，就将 World 评分保存到 `doro-verdicts/`，文件主名与本轮 Memory 相同。评分记录用户提交的指令（`task`）、场景预设指令（`scenarioTask`），以及本轮受理和结束时各项场景检查的结果。Verifier 在复盘时读取评分文件，机器人在执行时使用自身的传感器和工具反馈。批处理评分还会等待场景规定的稳定时间。控制台分别列出目标、里程碑和保护约束。可运行 `PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi doro-review FILE [FILE ...]` 从已存档评估提炼候选经验，用 `--experience FILE` 指定要修订的旧经验。复盘或 `doro-round` 完成后，新经验会作为具名候选保存到所选的 Doro 主目录（`--harness`，默认 `var/dsh/doro-bot`）。下一次迭代从最新经验开始，也可用 `--experience FILE` 指定起点。用 `doro-review FILE --publish-home var/dsh/doro-bot` 可生成带编号的发布版。指定 `--doro-experience FILE` 或 `DORO_EXPERIENCE_FILE` 可在评测中使用固定来源。
+
+回放时，Verifier 根据最近一次通过的 Plan 或后续的 `readyPlan` 解析 `Execute.planStep`。`readyPlan` 可以来自 Reflect 或执行成功的 Execute。Verifier 只计入报告已完成的动作，统计无法解析的动作块并保留夹爪采样。对于 Execute 提出的后续方案，`progress.executionContinuations` 分别统计提议数和后续确认沿用且至少完成一个匹配动作的次数。后者包含失败前已完成的部分动作。玩具评测结果所在目录若包含 `world_initial.json`、`world_state.json` 和 `world/scenarios/toy-assembly.json`，Verifier 还会读取初末支撑与逐孔测量，分别报告 6 毫米对准、符合套件要求的螺丝连接和场景原始评分。对于相对位姿目标，`assemblySnapshots.poseGoal` 会给出实体总数和按约束关系划分的各组大小。若最大组小于实体总数，即使所有位姿检查都通过，场景仍无法判定完成。每套玩具还记录主体倾角、主体是否直接接触桌面，以及哪些已连接零件接触桌面。散放在桌上的零件不计入成品支撑。若记录的模型调用次数为正，`progress.assemblyEfficiency` 会按套件计算连接孔数净变化，并报告每 100 次调用的净增量，调用次数包含重试。对齐在 6 毫米内的连接另计。
+
+用 `PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi doro-compare --baseline-steward OLD_STEWARD --experience FILE --model MODEL` 交叉对照两个已安装的 Harness 版本和两份 Experience，固定策略、模型、种子和调用上限。每套安装都需要独立的 Doro 工具包。默认场景包括同色碗大小选择、搬运马克杯、观察并报告碗的位置。报告任务按 World 坐标核对答案，容差为 0.10 米。`comparison.json` 逐局记录各项目标判定及观测确认的操作阶段。
+
+## 外部 benchmark 场景
+
+Steward 依次使用 `--bench-root`、`STEWARD_BENCH_ROOT` 和挂载目录 `/mnt/sfs_steward/steward-benchmarks`。适配器以当前用户权限运行，请只指定可信目录。没有本地安装时，原命令会从 `https://linxlab-research.com/steward_data/` 下载固定版本的资源包。列举时只取目录信息，运行时下载选中的内置场景或该外部 benchmark 的共享资源，后者可能有数 GB。外部仿真器需要 Linux、Bash 以及当前 Python 环境中对应的原生依赖。
+
+Steward 使用随客户端发布的 SHA-256 校验下载文件，缓存位于 `$XDG_CACHE_HOME/steward/benchmarks`，默认是 `~/.cache/steward/benchmarks`。下载中断后重新执行原命令会复用已完成的包。缓存齐全时可离线运行。可按名称启动开放场景，它们不参与已固定的 v1 划分。
+
+```sh
+steward benchmark list
+steward up --scenario bench:puzzle-cat --split train
+steward up --scenario bench:open-fruit-sort
+steward benchmark list --split validation --benchmark robotwin
+steward up --scenario bench:robotwin --split validation --index 0
+steward up --scenario bench:steward --split test --all
+steward up --scenario bench:libero --bench-set task-id=2 --bench-set init=0
+steward up --scenario bench:libero --bench-mode ego --api-port 0 --segmentation-config ''
+```
+
+`--split train|validation|test` 加载 `config/benchmark-splits.v1.json`。各集合内部按场景以 60%、30%、10% 为目标划分，VLABench 整套保留给测试集。自带场景集合名为 `steward`。从筛选结果复制从零开始的 `index`，或用 `--all` 依次运行所选场景，默认运行第一项。结果记录清单的 SHA-256。按划分运行时不能改写固定参数。省略划分可手动选场景。这些命令选择并运行场景，不会训练模型。
+
+`list` 每行列出一个场景、可选参数和缺失路径。默认的 `smoke` 不调用模型，`smoke_passed` 只表示仿真和机器人接口通过检查。`serve` 在本机回环地址开放机器人接口，`ego` 连接对应的 Steward 本体并打印 Ego API 地址。两者均可用 Ctrl+C 停止。ALOHA 只支持 `smoke` 和 `serve`。安装对应本体、配置 Ego profile 和模型访问后，`agent` 会派发一条任务指令，再从 `eval.json` 读取评测器给出的布尔值 `success`，只有评测成功才记为 `passed`。`--bench-timeout` 默认 900 秒，限制冒烟测试或机器人启动时长。每次启动都会打印本次在 `<root>/batches/benchmarks` 下的独立目录，内含 `run.log` 和 `result.json`。
+
+新增 benchmark 时，独立安装适配器、Python 环境和资产，参照 [13 个示例](config/examples/benchmark-scenes.toml) 在 `scenarios/*.toml` 中添加文件，写入 `version = 1` 和唯一的 `[scene.NAME]`。填写 `body`、`python`、`port` 和 `smoke`，在 `requires` 中列出依赖路径，在 `params` 中用字符串声明参数默认值。命令数组和 `env` 可引用参数及 `{root}`、`{python}`、`{body}`。命令从安装目录运行。冒烟测试通过环境变量接收 `PORT`、`OUT`、`PYTHON` 和 `STEWARD_BODY`，成功时向 `$OUT/smoke.json` 写入 `{"pass":true}` 并以零退出。启动器会给机器人服务命令追加 `--port` 和 `--out`。服务就绪后须打印 `robot port up on 127.0.0.1:PORT`，并在 `/identity` 返回匹配的 `embodiment`。要支持智能体评测，还需在 `eval.json` 中提供 `lang` 或 `instruction` 及当前评测结果。
 
 ## Merom 全屋场景
 
@@ -191,11 +292,11 @@ steward batch-ab --config steward/config/examples/batch-ab.toml --dry-run
 
 在 GitHub 的 `master` 分支保护中，将 Actions 检查 `steward checks passed` 设为 PR 合入必需项。[默认测试清单](tests/core_tests.json)选取 Steward 的 HTTP 和运行时接口、内置场景、感知阶段及机器人资产用例，包括随库提供的 AgileX 网格和原生 USD 导入。toy 测试集运行[装配测试清单](tests/assembly_profile_tests.json)中的专用用例。两个测试集和真实 SAM 检查都必须通过，跳过或预期失败也会阻止合入。
 
-基础场景测试检查加载、仿真推进、任务下发和框架行为。机器人扩展功能和 Skill 执行用例在 `Steward extensions` 中运行。Python 测试套件在 Ubuntu 上使用 Mesa 软件 EGL 进行离屏渲染，并加载原生 USD 插件。
+基础场景测试检查加载、仿真推进、任务下发和框架行为。机器人扩展功能和 Skill 执行用例在 `Steward extensions` 中运行。Python 测试套件在 Ubuntu 上使用 Mesa 软件 EGL 进行离屏渲染，并加载原生 USD 插件。CI 从 Ubuntu 的签名软件源安装渲染库。
 
 真实 SAM 检查会向[配置中的 SAM 服务](config/perception-services.toml)发送一张合成图，要求 Steward 客户端解码出尺寸与原图一致的非空掩码。客户端在请求掩码时还会请求提示词标签和置信度分数。服务不可达或响应不兼容都会阻止合入。基础测试也验证 Python NovelAnything 客户端调用 `/api/health` 并要求响应明确报告就绪。
 
-`Steward extensions` 独立报告必需清单之外的 Python 用例、RSI、Steward Harness 和 Skill 的测试结果。该检查在分支保护中设为可选。使用真实 SAM 的定位实验和真实 Skill 测试仍需手动启用。[Steward CI 工作流](../.github/workflows/ci-steward.yml)
+`Steward extensions` 将 Cobot Magic 任务、AgileX USD 任务、家务和拼图、其余 Python 扩展测试分为四组并行运行。最后一组还运行 RSI、Steward Harness 和 Skill 测试。分支保护将这四组检查设为可选。使用真实 SAM 的定位实验和真实 Skill 测试仍需手动启用。[Steward CI 工作流](../.github/workflows/ci-steward.yml)
 
 ## Windows
 

@@ -17,10 +17,11 @@ import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-from steward.ego.arm import Arm, slide_arm
+from steward.ego.arm import Arm, pour_lift, slide_arm
 from steward.math3d import quat_from_yaw, wrap_angle, matrix_from_quat
 from steward.ego.planner import (
     FLOOR_LYING_M,
@@ -39,6 +40,9 @@ from steward.ego.planner import (
 )
 from steward.math3d import yaw_from_quat
 from steward.scene.schema import Entity, SceneState
+
+if TYPE_CHECKING:
+    from steward.ego.piper_arm import PiperArmConfig
 
 
 FIXED_HEADING_TURN = ("this robot's base is fixed in place and cannot turn: each arm works only along the line it "
@@ -256,6 +260,7 @@ class Esim:
         mobile kitchen robot's. Reach and lift use ``config``; wrist caps also respect the model's
         declared joint stops."""
         self.config = config or EsimConfig()
+        self.piper_detections: PiperArmConfig | None = None
         tree = robot_model["body"]
         base = next(link for link in tree["links"] if link["id"] == "base")
         base_geom = base["geometry"]["collision"][0]
@@ -601,18 +606,25 @@ class Esim:
                 out.append(ent.id)
         return out
 
+    def _pour_half_sizes(self, ent: Entity) -> tuple[float, float]:
+        """Use measured dimensions for Piper detections. Collision margins describe position error."""
+        box = entity_box(ent)[0]
+        margin = self._sigma_xy(ent) if self.piper_detections is not None else 0.0
+        return max(0.0, box.hx - margin), max(0.0, box.hy - margin)
+
     def _covering(self, es: SceneState, target: Entity) -> list[str]:
         """Objects closing ``target`` from above (a lid on a box), judged by geometry: their base is
         level with its top and their footprint, overlapping it, is at least half as large (smaller
         objects seen near the rim lie in it)."""
         tbox, _, top = entity_box(target)
+        target_area = math.prod(self._pour_half_sizes(target))
         out = []
         for ent in es.entities:
             if ent.id in (target.id, es.self_id) or ent.role == "environment":
                 continue
             box, bottom, _ = entity_box(ent)
             if top - 0.015 <= bottom <= top + 0.03 and rects_overlap(box, tbox) \
-                    and box.hx * box.hy >= 0.5 * tbox.hx * tbox.hy:
+                    and math.prod(self._pour_half_sizes(ent)) >= 0.5 * target_area:
                 out.append(ent.id)
         return out
 
@@ -787,12 +799,19 @@ class Esim:
         best, reasons = None, []
         if not (self.lift_min <= height <= self.lift_max):
             raise PredictionError(f"height {height:.2f} m is outside the lift range [{self.lift_min}, {self.lift_max}]")
-        for edge, normal, depth, _ in candidates:
+        # A drawer only has one entry side. Try farther docks when the first posture or path fails.
+        offsets = (0.0,)
+        piper_drawer = self.piper_detections is not None and (mouth_only or require_tilt)
+        if piper_drawer:
+            offsets = (0.0, cfg.dock_backoff_step, 2 * cfg.dock_backoff_step)
+        for extra, (edge, normal, depth, _) in itertools.product(offsets, candidates):
+            if extra and best is not None:
+                break
             # A target nearer the edge than the arm's shortest reach is worked from farther back.
             standoff = max(self.front + cfg.dock_gap, self.reach_min + self.tool_offset - depth)
             if min_reach is not None:
-                # Opt-in, STEWARD_DRIVE_PITCHED: docks farther back.
                 standoff = max(standoff, min_reach + self.tool_offset - depth)
+            standoff += extra
             reach = standoff + depth - self.tool_offset
             if not (self.reach_min <= reach <= self.reach_max):
                 reasons.append(f"side {normal}: reach {reach:.2f} m out of range")
@@ -867,13 +886,19 @@ class Esim:
                                f"roll {wrist_roll:.2f}, pitch {pitch:.2f}; try another placement or heading")
                 continue
             ryaw = self._robot_xy_yaw(es)[2]
+            travel = math.hypot(dock[0] - rx, dock[1] - ry)
+            # After opening a drawer the base already faces it. A straight translation can
+            # fit between the drawer and the table even where there is no space for a turn.
+            straight_limit = cfg.carry_retreat_max if piper_drawer and require_tilt else cfg.predock_backoff
             reuse_dock = (abs(wrap_angle(ryaw-yaw)) < .02
-                and math.hypot(dock[0]-rx, dock[1]-ry) <= cfg.predock_backoff
+                and travel <= straight_limit
                 and all(self._footprint_blocked(obstacles_dock,
                     (rx+(dock[0]-rx)*t, ry+(dock[1]-ry)*t), yaw, carry) is None
-                    for t in np.linspace(0., 1., max(2, math.ceil(math.hypot(dock[0]-rx,dock[1]-ry)/.01)+1))))
+                    for t in np.linspace(0., 1., max(2, math.ceil(travel/.01)+1))))
+            if reuse_dock and travel > cfg.predock_backoff:
+                predock = (rx, ry)
             blocked = None if reuse_dock else self._turn_blocked(obstacles_dock, predock, self._sweep(carry))
-            if blocked:
+            if blocked and not piper_drawer:
                 reasons.append(f"side {normal}: no room to turn at the pre-dock pose ({blocked})")
                 continue
             retreat = None
@@ -893,7 +918,22 @@ class Esim:
                     reasons.append(f"side {normal}: carrying {load.id} from here the robot could not back out to "
                                    "a spot with room to turn")
                     continue
-            path = [[rx,ry]] if reuse_dock else self._navigation_path(es, obstacles_nav, predock, carry, grid)
+            path = [[rx, ry]] if reuse_dock else None
+            if not reuse_dock and not blocked:
+                path = self._navigation_path(es, obstacles_nav, predock, carry, grid)
+            if path is None and piper_drawer:
+                # A table can block the usual turn. Check the straight segment from the dock
+                # outwards, since the first clear turn can still lie inside the grid margin.
+                for distance in np.arange(cfg.dock_backoff_step, cfg.predock_backoff, cfg.dock_backoff_step):
+                    nearer = (dock[0] + nx * float(distance), dock[1] + ny * float(distance))
+                    if self._footprint_blocked(obstacles_dock, nearer, yaw, carry):
+                        break
+                    if self._turn_blocked(obstacles_dock, nearer, self._sweep(carry)):
+                        continue
+                    path = self._navigation_path(es, obstacles_nav, nearer, carry, grid)
+                    if path is not None:
+                        predock = nearer
+                        break
             if path is None:
                 reasons.append(f"side {normal}: no collision-free path to the pre-dock pose")
                 continue
@@ -1073,7 +1113,8 @@ class Esim:
         ``edge_grasp_inset`` inside its extent, the side nearest the robot first; with
         ``edge_grasp_first`` the sides come before the centre. A pourable container (an open box,
         carried with what lies in it) is taken by its rim only, whatever its size: closing over its
-        middle the fingers meet its contents."""
+        middle the fingers meet its contents. With Piper detections, aim at the measured
+        outer edge so the fingers straddle the wall even when pieces lie against it."""
         cfg = self.config
         points = [((tp[0], tp[1]), (0.0, 0.0))]
         box, _, _ = entity_box(target)
@@ -1082,9 +1123,10 @@ class Esim:
             return points
         rx, ry, _ = self._robot_xy_yaw(es)
         c, s = math.cos(box.yaw), math.sin(box.yaw)
+        inset = self._sigma_xy(target) if pourable and self.piper_detections is not None else cfg.edge_grasp_inset
         edges = []
         for lx, ly in ((box.hx, 0.0), (-box.hx, 0.0), (0.0, box.hy), (0.0, -box.hy)):
-            scale = max(math.hypot(lx, ly) - cfg.edge_grasp_inset, 0.0) / math.hypot(lx, ly)
+            scale = max(math.hypot(lx, ly) - inset, 0.0) / math.hypot(lx, ly)
             dx, dy = (c * lx - s * ly) * scale, (s * lx + c * ly) * scale
             edges.append(((tp[0] + dx, tp[1] + dy), (dx, dy)))
         edges.sort(key=lambda e: math.hypot(e[0][0] - rx, e[0][1] - ry))
@@ -2192,11 +2234,19 @@ class Esim:
                                     pitches=candidate_pitches, wrist=grasp_wrist, lifts=path_lifts,
                                     require_tilt=in_drawer and most > 0)
                         else:
+                            # A Piper held too close to its frame can pick the rim only tool-down.
+                            piper = self.piper_detections
+                            min_reach = None
+                            if piper is not None and self._affords(target, "pourable"):
+                                min_reach = piper.rim_grasp_min_reach
+                            elif piper is not None and self._affords(target, "flat"):
+                                min_reach = self.reach_min + self.config.dock_reach_margin
                             approach = self._approach(
                                 es, anchor, xy, dock_h, {target.id},
                                 load=target if carried_low else None,
                                 heading_issue=heading_issue, heading_cost=heading_cost,
                                 pitches=candidate_pitches, wrist=grasp_wrist, lifts=path_lifts,
+                                min_reach=min_reach,
                                 require_tilt=in_drawer and most > 0)
                     except PredictionError as exc:
                         first = first or exc
@@ -2355,6 +2405,9 @@ class Esim:
         holes = self._screw_holes(target)
         if holes and all(h.get("frame") == "entity" for h in holes):
             plan["protectGraspFrame"] = True
+        if (self.piper_detections is not None and not in_drawer and plan["gentle"] and plan.get("wristPitch")
+                and self._sigma_xy(target) <= self.config.edge_grasp_inset):
+            plan.update(piperRim=True, protectGraspFrame=True)
         if approach_over is not None:
             plan["approachLift"] = approach_over
         # Furniture-top picks: skill clamps live lift to this so a high ES centre does not close
@@ -2378,6 +2431,8 @@ class Esim:
             plan["highCloseGuard"] = self._high_close_mode(target, support)
         if grasp_offset is not None and any(grasp_offset):
             plan["graspOffset"] = list(grasp_offset)
+            if self.piper_detections is not None and not in_drawer and self._affords(target, "flat"):
+                plan["piperFlatEdge"] = True
             issues.append(f"{target.id} is taken by its edge, {math.hypot(*grasp_offset):.2f} m from its centre")
         if (params.get("flip") and self.config.flip_in_air) or params.get("prepareDriver"):
             plan["wristPitch"] = self.arm.geometry.wrist_pitch_max
@@ -3942,7 +3997,7 @@ class Esim:
             raise PredictionError(f"unknown support surface {params.get('on')!r}")
         sbox, _, top = entity_box(support)
         held_box, hb, ht = entity_box(held)
-        sides = [2 * max(b.hx, b.hy) for b in (entity_box(c)[0] for c in self._contents(es, held))]
+        sides = [2 * max(self._pour_half_sizes(c)) for c in self._contents(es, held)]
         spill = max(held_box.hx, held_box.hy) + self.config.pour_spill_sizes * max(sides, default=0.0)
         if min(sbox.hx, sbox.hy) < spill:
             raise PredictionError(f"{support.id} is too small to pour {held.id} on: the contents could slide over "
@@ -3971,6 +4026,15 @@ class Esim:
         pitch = float(approach.get("wristPitch") or self._held_pitch(es)[0] or 0.0)
         current = self._arm_joints(es)
         yaw = current.get("wrist_yaw", 0.0)
+        forward_drop = 0.0
+        if self.piper_detections is not None and pitch > 0.0:
+            # The roll axis slopes down toward the far wall. Project the distance from
+            # the actual grasp to that wall onto both components of the axis.
+            heading = approach["yaw"] + yaw
+            c, s = math.cos(heading), math.sin(heading)
+            depth = abs(math.cos(rel - yaw)) * held_box.hx + abs(math.sin(rel - yaw)) * held_box.hy
+            far = depth + (spot[0] - grip[0]) * c + (spot[1] - grip[1]) * s
+            forward_drop = max(0.0, far) * math.sin(pitch) * math.cos(pitch)
         _, _, base_yaw = self._robot_xy_yaw(es)
         current_tool = matrix_from_quat(quat_from_yaw(base_yaw)) @ self.arm.tool_rotation(
             yaw, current.get("wrist_roll", 0.0), current.get("wrist_pitch", 0.0))
@@ -3985,7 +4049,7 @@ class Esim:
             rises = max(1, math.ceil(rise / self.config.lift_check_step))
 
             def at(k: int, up: float) -> dict:
-                return {"lift": height + pivot * abs(math.sin(r * k / steps)) + up, "reach": approach["reach"],
+                return {"lift": height + pour_lift(pivot, r * k / steps, forward_drop) + up, "reach": approach["reach"],
                         "wrist_yaw": yaw, "wrist_roll": r * k / steps, "wrist_pitch": pitch}
 
             return self.arm.reachable_path([at(k, 0.0) for k in range(steps + 1)]
@@ -4017,6 +4081,8 @@ class Esim:
                 "lift": height, "roll": roll, "containerTilt": container_tilt(roll),
                 "pivot": pivot, "pourS": self.config.pour_hold_s, "rise": rise,
                 "gentle": True}
+        if forward_drop:
+            plan["forwardDrop"] = forward_drop
         # Deep pour docks must keep the planned tilt through tip and exit (tool-down tops out ~0.50 m).
         if abs(pitch) >= 1e-3:
             plan["wristPitch"] = float(pitch)

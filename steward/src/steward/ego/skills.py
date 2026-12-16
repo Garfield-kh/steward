@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from steward.math3d import wrap_angle
+from steward.ego.arm import pour_lift
 from steward.ego.motion_errors import OutOfReach, SkillFailed, SkillStopped
 from steward.ego.motion_policy import MotionPolicy, PlanarMotionPolicy
 
@@ -206,6 +207,9 @@ class Job:
     postcondition: dict | None = None
 
     def to_dict(self) -> dict:
+        identifiers = {"id": self.id, "skill": self.skill}
+        if self.skill != "work_block":
+            identifiers["receipt"] = self.receipt
         if _assembly_enabled():
             from steward.ego.preconditions import publish
             from steward.ego.phase_timing import snapshot
@@ -221,13 +225,13 @@ class Job:
                 postcondition = dict(postcondition)
                 if 'executed' in postcondition:
                     postcondition['actuatorSequenceExecuted'] = postcondition.pop('executed')
-            return public_json({"id": self.id, "skill": self.skill, "receipt": self.receipt, "state": self.state,
+            return public_json({**identifiers, "state": self.state,
                     "message": message, "started": self.started, "finished": self.finished, "log": self.log[-log_limit:],
                     "timing": getattr(self.log, "events", [])[-(4 if precision and hasattr(self, "phaseTiming") else log_limit):],
                     **({"phaseTiming": snapshot(self)} if hasattr(self, "phaseTiming") else {}),
                     **({"postcondition": postcondition} if postcondition is not None else {})})
         else:
-            return {"id": self.id, "skill": self.skill, "receipt": self.receipt, "state": self.state,
+            return {**identifiers, "state": self.state,
                     "message": self.message, "started": self.started, "finished": self.finished, "log": self.log[-20:],
                     "timing": getattr(self.log, "events", [])[-20:],
                     **({"posterior": self.posterior} if self.posterior else {}),
@@ -257,6 +261,8 @@ class _Stall:
 
 class SkillExecutor:
     """Runs at most one skill at a time in a worker thread."""
+
+    run_work_block: Callable[[Job, list[dict]], None] | None = None
 
     if _assembly_enabled():
         def __init__(self, command: Callable[[dict], None], state: Callable[[], dict], mark_held: Callable[[str], str],
@@ -454,6 +460,19 @@ class SkillExecutor:
             self.current: Job | None = None
             self._pulls: dict[str, dict] = {}  # drawer id -> the pull that left it open (:meth:`pull_of`)
 
+    # Capture under the skill's clock hold before waiters see a terminal state.
+    capture_after_motion: Callable[[Job], None] | None = None
+
+    def _publish_motion_result(self, job: Job, state: str) -> None:
+        if self.capture_after_motion is not None:
+            try:
+                self.capture_after_motion(job)
+            except Exception as exc:
+                detail = f"Post-action camera observation unavailable: {exc}"
+                job.message = f"{job.message}. {detail}"
+                job.log.append(detail)
+        job.state = state
+
     # ------------------------------------------------------------------ public
     def pull_of(self, drawer_id: str) -> dict:
         """The pull that left ``drawer_id`` open, as close parameters, or ``{}`` when the robot has
@@ -507,15 +526,15 @@ class SkillExecutor:
             from steward.ego.base_command_ledger import invalidate
             invalidate(self, 'executor_cancel_or_reset')
 
-    def stop(self) -> dict:
+    def stop(self, *, hold_base: bool = True) -> dict:
         self._stop.set()
         running = self.current if self.current and self.current.state == "running" else None
         if running is not None and self._clock is not None:
             # A skill waiting on a paused world clock ends now instead of when the world resumes.
             self._release_clock(f"skill/{running.id}")
-        st = self._state()
-        o = st["odometry"]
-        self._command({"base": [o["x"], o["y"], o["yaw"]]})
+        if hold_base:
+            o = self._state()["odometry"]
+            self._command({"base": [o["x"], o["y"], o["yaw"]]})
         return {"stopped": running.id if running else None}
 
     def wait(self, job_id: str, timeout: float) -> Job:
@@ -581,6 +600,7 @@ class SkillExecutor:
                 append(job, receipt, wall_started)
                 self._observation_thread = None
         else:
+            state = "failed"
             homing = False
             self._stamp_watchdog = (None, time.monotonic())
             self._job_deadline = time.monotonic() + 14400
@@ -607,6 +627,8 @@ class SkillExecutor:
                     self._fasten(job, plan)
                 elif skill == "assemble_onto" and self._assemble_onto is not None:
                     self._assemble_onto(job, plan)
+                elif skill == "work_block" and self.run_work_block is not None:
+                    self.run_work_block(job, plan["actions"])
                 elif skill == "navigate":
                     self._drive(job, plan["path"], plan["yaw"])
                 elif skill == "pick":
@@ -635,28 +657,29 @@ class SkillExecutor:
                     self._insert_screw_into_hole(job, plan)
                 else:
                     raise SkillFailed(f"unknown skill {skill}")
-                if self._home_empty is not None:
+                if skill != "work_block" and self._home_empty is not None:
                     homing = True
                     if self._home_empty(self._tick):
                         self._setpoints.clear()
                         job.log.append("both empty arms returned to zero")
-                job.state, job.message = "succeeded", job.message or f"{skill} completed"
+                state, job.message = "succeeded", job.message or f"{skill} completed"
             except SkillStopped:
-                job.state, job.message = "stopped", "stopped on request"
+                state, job.message = "stopped", "stopped on request"
             except SkillFailed as exc:
-                job.state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {exc}"
+                state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {exc}"
                                                     if homing else str(exc))
                 if not homing and self._arm_engaged:
                     self._safe_retract()
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller through the job record
                 detail = f"{type(exc).__name__}: {exc}"
-                job.state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {detail}"
+                state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {detail}"
                                                     if homing else detail)
                 if self._on_error is not None:
                     self._on_error(f"技能 {skill}（{job.id}）出现未预料的异常：{type(exc).__name__}: {exc}")
                 if not homing and self._arm_engaged:
                     self._safe_retract()
             finally:
+                self._publish_motion_result(job, state)
                 job.finished = self._state()["stamp"]
                 if self._clock is not None:
                     self._release_clock(f"skill/{job.id}")
@@ -668,6 +691,7 @@ class SkillExecutor:
             if skill == 'look_around' and '_lookDeadline' in receipt.get('plan', {}):
                 from steward.ego.look_timeout import run
                 return run(self, job, receipt)
+            state = "failed"
             homing = False
             self._stamp_watchdog = (None, time.monotonic())
             self._job_deadline = ab.watchdog(self, 14400)
@@ -694,6 +718,8 @@ class SkillExecutor:
                     self._fasten(job, plan)
                 elif skill == "assemble_onto" and self._assemble_onto is not None:
                     self._assemble_onto(job, plan)
+                elif skill == "work_block" and self.run_work_block is not None:
+                    self.run_work_block(job, plan["actions"])
                 elif skill == "navigate":
                     self._drive(job, plan["path"], plan["yaw"])
                 elif skill == "pick":
@@ -712,23 +738,23 @@ class SkillExecutor:
                     self._wipe(job, plan)
                 else:
                     raise SkillFailed(f"unknown skill {skill}")
-                if self._home_empty is not None and skill != 'complete_assembly':
+                if self._home_empty is not None and skill not in ('complete_assembly', 'work_block'):
                     homing = True
                     with observation_scope(self, skill, transport=True):
                         if self._home_empty(self._tick):
                             self._setpoints.clear()
                             job.log.append("both empty arms returned to zero")
-                job.state, job.message = "succeeded", job.message or f"{skill} completed"
+                state, job.message = "succeeded", job.message or f"{skill} completed"
             except SkillStopped:
-                job.state, job.message = "stopped", "stopped on request"
+                state, job.message = "stopped", "stopped on request"
             except SkillFailed as exc:
-                job.state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {exc}"
+                state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {exc}"
                                                     if homing else str(exc))
                 if not homing and self._arm_engaged:
                     self._safe_retract()
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller through the job record
                 detail = f"{type(exc).__name__}: {exc}"
-                job.state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {detail}"
+                state, job.message = "failed", (f"{job.message or skill + ' completed'}; homing failed: {detail}"
                                                     if homing else detail)
                 if self._on_error is not None:
                     self._on_error(f"技能 {skill}（{job.id}）出现未预料的异常：{type(exc).__name__}: {exc}")
@@ -736,6 +762,7 @@ class SkillExecutor:
                     self._safe_retract()
             finally:
                 observe_decision(self, 'action_end', skill)
+                self._publish_motion_result(job, state)
                 job.finished = self._state()["stamp"]
                 if self._clock is not None:
                     self._release_clock(f"skill/{job.id}")
@@ -2104,15 +2131,20 @@ class SkillExecutor:
         def aimed(entity: dict) -> dict:
             return {"p": [entity["p"][0] + ox, entity["p"][1] + oy, entity["p"][2] + dz]}
 
+        if plan.get("piperRim"):
+            target = {"p": list(plan["targetP"])}
         target = aimed(target)
         self._align_lateral(target["p"][:2])
         # Match the planned dock reach before the arm moves. A long live reach (base stopped short)
         # asks 0.55 m at the close height with approach tilt — no USD IK (needs ~0.70 m+ at that pitch).
-        if float(plan.get("wristPitch") or 0.0) > 0.2 or float(plan.get("closePitch") or 0.0) > 0.2:
+        tilted = float(plan.get("wristPitch") or 0.0) > 0.2 or float(plan.get("closePitch") or 0.0) > 0.2
+        # A refined lid position can put the near edge inside the arm's minimum reach.
+        if tilted or plan.get("piperFlatEdge"):
             self._restore_planned_reach(plan, target["p"][:2])
+        if tilted:
             # Hard cap: deep-drawer approaches were sized ≤0.50 m; never extend past that while tilted. A fixed root
             # cannot shorten its reach by moving: its tilted reach is the one the plan checked on the arm's table.
-            for _ in range(0 if self.config.fixed_root else 8):
+            for _ in range(0 if self.config.fixed_root or plan.get("piperRim") else 8):
                 if self._reach_to(target["p"][:2]) <= 0.50:
                     break
                 o = self._state()["odometry"]
@@ -2142,6 +2174,11 @@ class SkillExecutor:
             supply_check = getattr(self, '_supply_pregrasp_before_pick', None)
             if supply_check is not None:
                 supply_check(plan)
+        if plan.get("piperRim"):
+            # A shallow pitch limits the pour angle. The normal reach tolerance is wider than the rim.
+            self._set_joint("wrist_pitch", plan["wristPitch"], tol=0.02, ramp=False)
+            self._set_joint("reach", self._reach_to(target["p"][:2]), tol=self.config.release_joint_tol, ramp=False)
+            self._wait(self.config.grasp_wait_s)
         miss = float(np.linalg.norm(self._gripper_xy() - np.array(target["p"][:2])))
         # Tool-down drawer closes creep under a short reach cap; allow a centimetre more than the
         # plan's capture so TCP settle noise does not refuse a grasp that probes would find.
@@ -3155,12 +3192,13 @@ class SkillExecutor:
                 self._set_joint("wrist_pitch", float(pitch))
             except OutOfReach:
                 pass
-        self._tip(plan["lift"], plan["pivot"], 0.0, plan["roll"])
+        forward_drop = plan.get("forwardDrop", 0.0)
+        self._tip(plan["lift"], plan["pivot"], 0.0, plan["roll"], forward_drop)
         self._wait(plan["pourS"])
         job.log.append(f"poured {plan['object']} over {plan['support']}")
         raised = plan["lift"] + plan["rise"]
-        self._set_joint("lift", raised + plan["pivot"] * abs(math.sin(plan["roll"])))
-        self._tip(raised, plan["pivot"], plan["roll"], 0.0)
+        self._set_joint("lift", raised + pour_lift(plan["pivot"], plan["roll"], forward_drop))
+        self._tip(raised, plan["pivot"], plan["roll"], 0.0, forward_drop)
         # A rim-tilted pour still sits past the tool-down envelope; exit like place.
         if pitch is not None and "wristPitch" not in plan:
             plan = {**plan, "wristPitch": pitch}
@@ -3169,10 +3207,8 @@ class SkillExecutor:
         self._backoff(plan)
         job.message = f"poured {plan['object']} over {plan['support']}"
 
-    def _tip(self, lift0: float, pivot: float, roll0: float, roll1: float) -> None:
-        """Turn the wrist roll from ``roll0`` to ``roll1`` about the held container's lower edge, ``pivot``
-        metres from the gripper: the lift rises by pivot * |sin roll|, so that edge stays just above
-        the surface and the contents slide out from low down instead of dropping."""
+    def _tip(self, lift0: float, pivot: float, roll0: float, roll1: float, forward_drop: float = 0.0) -> None:
+        """Roll the container while following the same edge clearances the planner checked."""
         # Hold the pour dock's pitch in setpoints while tipping: omitting pitch can let the next
         # whole-body solve drift tool-down and leave rim-held contents in the box.
         pitch = float(self._setpoints.get("wrist_pitch",
@@ -3184,7 +3220,7 @@ class SkillExecutor:
             st = self._tick()
             frac = min(1.0, (st["stamp"] - t0) / self.config.pour_tip_s)
             roll = roll0 + (roll1 - roll0) * frac * frac * (3.0 - 2.0 * frac)
-            cmd = {"wrist_roll": roll, "lift": lift0 + pivot * abs(math.sin(roll))}
+            cmd = {"wrist_roll": roll, "lift": lift0 + pour_lift(pivot, roll, forward_drop)}
             if abs(pitch) >= self.config.joint_tol:
                 cmd["wrist_pitch"] = pitch
             self._command(cmd)

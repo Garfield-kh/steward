@@ -173,3 +173,59 @@ def test_sapien_uses_local_runtime_before_downloading_assets(published, monkeypa
     with pytest.raises(cdn.DownloadError, match="SAPIEN"):
         cache.prepare("robotwin")
     assert not published[1]
+
+
+def test_native_catalog_does_not_install_kitchens(tmp_path, monkeypatch):
+    from steward.authoring.imported_kitchens import SCENARIOS
+    from steward.authoring.service import AuthoringService
+
+    monkeypatch.delenv("STEWARD_BENCH_ROOT", raising=False)
+    monkeypatch.setattr(cdn, "MOUNT", tmp_path / "absent")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(cdn, "_open", lambda *a, **kw: pytest.fail("unexpected download"))
+    catalog = {row["name"]: row for row in AuthoringService(tmp_path / "data").scenario_catalog()}
+    assert set(cdn.bundle_scenes("robocasa365")) == set(SCENARIOS)
+    assert all(catalog[name]["task"] for name in SCENARIOS)
+    assert not (tmp_path / "cache" / "steward").exists()
+
+
+def test_native_bundle_mount_download_and_reuse(published, tmp_path, monkeypatch):
+    urls, requests, pins = published
+    data = io.BytesIO()
+    scenes = {}
+    base = "sources/steward/assets/kitchens/"
+    with zipfile.ZipFile(data, "w") as archive:
+        for name in ("coffee", "cabinet"):
+            archive.writestr(base + name + "/manifest.json", name)
+            scenes[name] = {"manifest": sha256(name.encode()).hexdigest()}
+        archive.writestr(base + "resources/mesh", "shared")
+    digest = sha256(data.getvalue()).hexdigest()
+    key = f"downloads/{digest}.zip"
+    urls[key] = data.getvalue()
+    pins["bundles"] = {"kitchens": {"archive": digest, "scenes": scenes}}
+    cdn.PINS.write_text(json.dumps(pins))
+
+    monkeypatch.setenv("STEWARD_BENCH_ROOT", str(tmp_path))
+    with pytest.raises(cdn.DownloadError, match="missing or outdated"):
+        cdn.bundle_directory("kitchens", "coffee")
+    local = tmp_path / base / "coffee"
+    local.mkdir(parents=True)
+    (local / "manifest.json").write_text("coffee")
+    assert cdn.bundle_directory("kitchens", "coffee") == local
+    assert not requests
+
+    monkeypatch.delenv("STEWARD_BENCH_ROOT")
+    for name in scenes:
+        folder = cdn.bundle_directory("kitchens", name)
+        assert (folder / "manifest.json").read_text() == name
+        assert (folder.parent / "resources/mesh").read_text() == "shared"
+    assert requests == [key]
+
+
+def test_up_native_root_reaches_child_processes_and_restores_env(monkeypatch, tmp_path):
+    from steward import cli
+
+    monkeypatch.setenv("STEWARD_BENCH_ROOT", "previous")
+    monkeypatch.setattr(cli, "cmd_up", lambda args: cdn.installation())
+    assert main(["up", "--scenario", "robocasa365-open-cabinet", "--bench-root", str(tmp_path)]) == tmp_path
+    assert cdn.installation() == Path("previous")

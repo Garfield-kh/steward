@@ -42,6 +42,8 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
+Use **包围盒** beside **World State** to select an object and display its oriented bounding box as a dashed outline. Use **碰撞体** to overlay the selected object's active MuJoCo collision geometry in cyan.
+
 The `shuttle` mission checks which surfaces are occupied before each move. When the estimated drawer overlaps an object on the cabinet or sideboard, the mission counts the object on the furniture if its center lies above the top and within the top’s footprint.
 
 The `chores` mission uses a short push when the drawer protrudes by more than 2 cm but less than 5 cm. After a push it checks the 2 cm limit on slide travel, subtracting the 3.5 cm handle overhang included in Phase 0 detections. When the tracked item changes both category and color, the mission looks again at its planned position and checks its size, category and color before picking it up.
@@ -265,6 +267,24 @@ Runtime assembly lives in [`ego/agilex.py`](src/steward/ego/agilex.py); `prepare
 For the local asset integration test, run `STEWARD_TEST_AGILEX_USD=1 steward/.venv/bin/python -m pytest -q steward/tests/test_agilex.py`. It navigates, picks a bowl and places it elsewhere on the table through the Ego API, then checks the world position. The kinematics fixture contains source joint data with small box stand-ins; the integration test uses the bundled meshes and is opt-in because the full physical task is slow.
 
 The same asset opt-in enables [`test_agilex_physics.py`](tests/test_agilex_physics.py) for native shoulder height, raw lift travel, camera extrinsics, finger coupling, mesh-mask coverage across poses and table support after retreat from a recorded release posture, cabinet clearance and drawer travel from a recorded docking posture, and correct-object drawer grasps with small perception offsets. [`test_cobot_ego.py`](tests/test_cobot_ego.py) runs shared task assertions through each body’s formal runtime assembly; without the opt-in its real-USD parameters are skipped. [`test_body_retreat.py`](tests/test_body_retreat.py) checks surface support, drawer opening and closure, final stow and viewing position, and release guards for all three bodies. Lightweight IK comparisons use matched physical shoulder heights, while native-home checks retain the USD profile’s own initial lift.
+
+## PandaOmron in RoboCasa365
+
+The four scenes share one versioned archive. Listing them reads only the packaged catalog. On first load Steward looks under `sources/steward/assets/robocasa365/` in the benchmark root (`--bench-root`, then `STEWARD_BENCH_ROOT`, then `/mnt/sfs_steward/steward-benchmarks`). An explicit root must contain the matching release. Without a matching default installation Steward downloads and verifies the archive in the benchmark cache. Keep the four scene directories, `resources/`, attribution and license files together. Ego reads the Open Cabinet robot for every kitchen.
+
+To refresh only this bundle, run `python /path/to/steward/scripts/build_benchmark_downloads.py --kitchens-only /tmp/kitchen-release` from the benchmark root using Python 3.11 or later. Use a fresh output directory. Verify the resulting archive, place the readable `<sha256>.zip` under `downloads/`, and check its download before replacing `src/steward/benchmark_downloads.json` with the generated index. Keep older archives available for pinned clients.
+
+The [native PandaOmron Ego Runtime](src/steward/ego/pandaomron.py) owns background observation, navigation receipts, and S0 jobs. It uses Universal Ego for perception.
+
+From the `steward/` directory, start an installed RoboCasa365 scene on a headless Linux server.
+
+```sh
+MUJOCO_GL=egl .venv/bin/steward up --scenario robocasa365-open-cabinet --phase phase0
+```
+
+The console lists Open Cabinet, Store Leftovers in Bowl, Load Dishwasher, and Prepare Coffee. Each scene loads the native MuJoCo PandaOmron model and its three cameras. An in-process policy calls `sim.step_pandaomron(action)` on the active `WorldSim`. The 12 values are ordered as end-effector XYZ delta, rotation-vector delta, gripper, base forward/lateral/yaw, torso increment, and control mode. Each action advances 50 ms in a resumed, freeze-idle scene and returns the resulting 14-value policy observation. The Console shows Ego State through the standard Ego API. The standard Ego API also exposes coordinate navigation. Predict `navigate` with `x`, `y`, and optional `yaw` in radians, then run the receipt. The native Robot Port tracks the waypoint targets through S0, holding the arm and gripper setpoints. See the [asset notices](assets/robocasa365/NOTICE.md).
+
+Choose **Flat** or **Textured** in the Console’s World State toolbar to change the live preview. The episode and robot cameras keep running with their existing settings.
 
 ## Run with DeepSeek Harness
 

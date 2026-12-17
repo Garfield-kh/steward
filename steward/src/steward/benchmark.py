@@ -36,7 +36,7 @@ def _interrupt(signum, frame):
 def add_options(parser: argparse.ArgumentParser) -> None:
     """Add external episode options to the existing scenario launcher."""
     group = parser.add_argument_group("external scenarios (--scenario bench:NAME)")
-    group.add_argument("--bench-root", type=Path, help="trusted adapter installation (STEWARD_BENCH_ROOT)")
+    parser.add_argument("--bench-root", type=Path, help="trusted asset and adapter root (STEWARD_BENCH_ROOT)")
     group.add_argument("--bench-mode", choices=("smoke", "serve", "ego", "agent"),
                        help="test connectivity (default), serve the robot port, start Ego, or run one task")
     group.add_argument("--bench-set", action="append", metavar="NAME=VALUE", help="override an episode selector")

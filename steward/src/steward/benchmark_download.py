@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import lru_cache
 import gzip
 import hashlib
 from http.client import HTTPException
@@ -40,6 +41,37 @@ def installation():
     if configured:
         return Path(configured)
     return MOUNT if (MOUNT / "scenarios").is_dir() else None
+
+
+def bundle_scenes(bundle):
+    """Read lightweight catalog data without touching SFS or downloading archives."""
+    return json.loads(PINS.read_bytes())["bundles"][bundle]["scenes"]
+
+
+@lru_cache(maxsize=16)
+def _install_bundle(root, digest):
+    # A single episode resolves the same bundle from World, authoring and Ego.
+    _unpack(root, digest)
+
+
+def bundle_directory(bundle, scene):
+    """Resolve a pinned native scene and its sibling resources as one unit."""
+    spec = json.loads(PINS.read_bytes())["bundles"][bundle]
+    expected = spec["scenes"][scene]["manifest"]
+    relative = f"{WORLD}assets/{bundle}/{scene}"
+    root = installation()
+    if root:
+        directory = _path(root.resolve(), relative)
+        if _valid(directory / "manifest.json", expected):
+            return directory
+        if os.getenv("STEWARD_BENCH_ROOT"):
+            raise DownloadError(f"missing or outdated {directory}/manifest.json")
+    cache = DownloadCache()
+    _install_bundle(cache.root, spec["archive"])
+    directory = _path(cache.root, relative)
+    if not _valid(directory / "manifest.json", expected):
+        raise DownloadError(f"invalid bundle manifest for {scene}")
+    return directory
 
 
 def published_world(name):

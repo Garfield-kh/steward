@@ -19,6 +19,7 @@ test('World and Ego labels name house objects even when their task role is unkno
   groundTruth.push({ id: 'w:floor/floor', category: 'floor', role: 'environment' });
   const controls = {
     ovWorld: { getContext: () => world }, ovEgo: { getContext: () => ego },
+    worldObjectBounds: { value: '' }, worldObjectCollision: { value: '' },
     showGtLabels: { checked: true }, showEgoLabels: { checked: true },
     showSigma: { checked: false }, showError: { checked: false },
   };
@@ -285,6 +286,7 @@ test('Benchmark selections reset dependent fields and dispatch the original filt
   const nodes = new Map();
   const $ = id => {
     if (!nodes.has(id)) nodes.set(id, {
+      dataset: {}, get selectedOptions() { return this.options.filter(o => o.value === this.value); },
       hidden: id === 'benchPanel', value: '', classList: { toggle() {} }, focus() {}, setAttribute() {},
       replaceChildren(...options) { this.options = options; this.value = options[0].value; },
     });
@@ -302,11 +304,15 @@ test('Benchmark selections reset dependent fields and dispatch the original filt
     return { status: 'idle' };
   };
   const context = vm.createContext({
-    $, api, displayBenchmark: job => calls.displayed = job, catalog: [{ name: 'local' }], state: { loaded: true, scenario: 'puzzle-cat' },
+    $, api, displayBenchmark: job => calls.displayed = job, catalog: [{ name: 'local' },
+      { name: 'robocasa365-open-cabinet', fixedBody: 'robocasa-panda-omron', built: true }],
+    hostBody: 'steward-bot', bodies: [{ id: 'steward-bot', label: 'Steward' },
+      { id: 'robocasa-panda-omron', label: 'PandaOmron' }], state: { loaded: true, scenario: 'puzzle-cat' },
     renderWorldTask: () => { $('task').textContent = '拼图 · 目标进度 0/12'; }, setText: (node, text) => { node.textContent = text; },
     Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
     clearTimeout, loadWorld: async name => calls.push(name),
   });
+  vm.runInContext(html.slice(html.indexOf('function bodyLabel('), html.indexOf('function renderRobotTarget(')), context);
   vm.runInContext(html.slice(html.indexOf('// Benchmark selections'), html.indexOf("$('reset').onclick")), context);
   await $('benchRefresh').onclick();
   assert.equal($('benchGroup').value, 'steward');
@@ -343,6 +349,14 @@ test('Benchmark selections reset dependent fields and dispatch the original filt
   choose('benchScene', '0');
   await $('benchLoad').onclick();
   assert.equal(calls[2], 'local');
+  choose('benchScene', '1');
+  assert.equal($('body').value, 'robocasa-panda-omron');
+  assert.equal($('body').options[0].disabled, true);
+  assert.match($('body').title, /PandaOmron/);
+  choose('benchScene', '0');
+  assert.equal($('body').value, 'steward-bot');
+  assert.equal($('body').options[1].disabled, true);
+  assert.match($('body').title, /Steward/);
   assert.doesNotMatch($('task').textContent, /目标进度/);
   context.api = async (_method, path) => path === '/console/benchmarks'
     ? { revision: 'v2', requiresLinux: true, groups: { metaworld: { preview: true, nativeAgent: true, missing: [],

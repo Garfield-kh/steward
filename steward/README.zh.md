@@ -42,6 +42,8 @@ open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、�
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
+在 **World State** 旁的 **包围盒** 列表选择物体，即可显示随物体转动的虚线包围盒。使用 **碰撞体** 可以用青色线框查看所选物体当前生效的 MuJoCo 碰撞几何。
+
 `shuttle` 任务在每次搬运前检查哪些台面已被占用。若抽屉的估计范围与柜顶物体重叠，且物体中心位于柜子或餐边柜的顶面上方、水平投影落在顶面内，任务会将该物体计入柜顶。
 
 `chores` 任务在抽屉突出柜体大于 2 厘米且小于 5 厘米时短推一次。推后复查滑轨开度是否在 2 厘米内，使用 Phase 0 检测结果时扣除把手突出的 3.5 厘米。叠碗时，若跟踪到的物体类别和颜色同时变化，任务会重新观察原定位置，核对尺寸、类别和颜色后再抓取。
@@ -263,6 +265,24 @@ Phase 0 从盒沿抓取可倾倒容器；空心中心不能与盒内拼图竞争
 本地资产集成测试命令为 `STEWARD_TEST_AGILEX_USD=1 steward/.venv/bin/python -m pytest -q steward/tests/test_agilex.py`。它通过 Ego API 导航、抓起碗并放到桌面另一处，最后核对世界坐标。运动学测试夹具包含源关节数据，以小盒体替代网格；集成测试使用随仓库提供的网格，因完整物理任务耗时较长，需显式启用。
 
 同一资产开关还会启用 [`test_agilex_physics.py`](tests/test_agilex_physics.py)，验证原生肩高、原始升降行程、相机外参、手指联动、多个姿态下的网格遮罩覆盖，以及从记录的释放姿态撤离后物体仍由桌面支撑、从记录的停靠姿态下降时避开柜体并实际拉开抽屉，以及存在小幅感知误差时仍抓住正确的抽屉物体。[`test_cobot_ego.py`](tests/test_cobot_ego.py) 经各本体的正式运行装配执行共享任务断言；未启用开关时会跳过真实 USD 参数。[`test_body_retreat.py`](tests/test_body_retreat.py) 为三种本体验证表面支撑、抽屉打开与关闭、最终收拢姿态和观察位置，以及释放保护。轻量 IK 对照使用相同物理肩高，原生初态检查则保留 USD 配置自身的初始升降位置。
+
+## RoboCasa365 中的 PandaOmron
+
+四个场景共用一个带版本的资源包。列举场景只读取随代码发布的目录。首次加载时，Steward 从基准根目录下的 `sources/steward/assets/robocasa365/` 读取资产，根目录依次取 `--bench-root`、`STEWARD_BENCH_ROOT` 和 `/mnt/sfs_steward/steward-benchmarks`。显式指定的根目录必须包含匹配版本。默认挂载盘没有匹配版本时，Steward 会下载资源包到基准缓存并校验。请将四个场景目录、`resources/`、来源说明与许可证放在一起。所有厨房的 Ego 都会读取开柜门场景中的机器人模型。
+
+仅更新厨房包时，使用 Python 3.11 或更高版本，在基准根目录执行 `python /path/to/steward/scripts/build_benchmark_downloads.py --kitchens-only /tmp/kitchen-release`。请使用新的输出目录。校验生成的压缩包，将可读的 `<sha256>.zip` 放入 `downloads/`，确认可以下载后再用生成的索引替换 `src/steward/benchmark_downloads.json`。保留旧版本压缩包，供仍使用旧索引的客户端读取。
+
+[原生 PandaOmron Ego Runtime](src/steward/ego/pandaomron.py) 负责后台观测、导航凭据和 S0 任务，感知由 Universal Ego 提供。
+
+在无桌面的 Linux 服务器上，从 `steward/` 目录启动已安装的 RoboCasa365 场景。
+
+```sh
+MUJOCO_GL=egl .venv/bin/steward up --scenario robocasa365-open-cabinet --phase phase0
+```
+
+控制台可加载开柜门、收拾剩菜、装洗碗机和煮咖啡四个场景。每个场景都载入原生 MuJoCo PandaOmron 模型和三路相机。进程内策略在当前 `WorldSim` 上调用 `sim.step_pandaomron(action)`。12 维动作依次为末端 XYZ 位移增量、旋转向量增量、夹爪、底盘前向／侧向／偏航、躯干高度增量和控制模式。在已恢复且空闲时不推进物理的场景中，每次调用推进 50 毫秒仿真并返回动作后的 14 维策略观测。Console 通过通用 Ego API 显示 Ego State。 通用 Ego API 也提供坐标导航。用 `x`、`y` 和可选的弧度制 `yaw` 预测 `navigate`，再执行返回的凭据。原生 Robot Port 通过 S0 跟踪路点，并保持机械臂和夹爪的设定值。参见[资产来源说明](assets/robocasa365/NOTICE.md)。
+
+在控制台 World State 工具栏选择 **Flat · 平涂** 或 **Textured · 贴图**，即可实时切换预览材质。当前 Episode 和机器人相机继续按原有配置运行。
 
 ## 与 DeepSeek Harness 一起运行
 

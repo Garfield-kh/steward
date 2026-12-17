@@ -78,18 +78,22 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         runtime.body_controls = BodyControls(runtime, robot_identity, _body_joints(runtime))
         runtime.executor.run_work_block = runtime.body_controls.execute
     routes = _routes(runtime)
-    if getattr(runtime, "_is_universal", False) or getattr(runtime, "_is_direct_macro", False):
+    universal_or_macro = getattr(runtime, "_is_universal", False) or getattr(runtime, "_is_direct_macro", False)
+    if universal_or_macro or getattr(runtime, "supports_observation_requests", False):
         routes[("POST", "/ego/observe")] = lambda q, b: runtime.observe(b)
         routes[("POST", "/ego/capture-cameras")] = lambda q, b: runtime.capture_cameras()
         routes[("GET", "/ego/camera-calibration")] = lambda q, b: runtime.camera_calibration()
         routes[("GET", "/ego/gripper-pose")] = lambda q, b: runtime.gripper_pose()
         routes[("GET", "/sensors/cameras")] = lambda q, b: runtime.capture_cameras()
+    if universal_or_macro:
         routes[("POST", "/ego/pixel-to-3d")] = lambda q, b: runtime.pixel_to_3d(b)
         routes[("POST", "/ego/depth-patch")] = lambda q, b: runtime.depth_patch(b)
         routes[("POST", "/ego/color-blobs")] = lambda q, b: runtime.color_blobs(b)
         routes[("POST", "/ego/move-tcp-delta")] = lambda q, b: runtime.move_tcp_delta(b)
         routes[("POST", "/ego/gripper")] = lambda q, b: runtime.actuate_gripper(b)
         routes[("POST", "/ego/base-delta")] = lambda q, b: runtime.base_delta(b)
+    for route in getattr(runtime, "unsupported_ego_routes", ()):
+        routes.pop(route, None)
     handlers = {k: guarded(k, recorded(k, v)) for k, v in routes.items()}
     match_route = ("POST", "/ego/match-face")
 

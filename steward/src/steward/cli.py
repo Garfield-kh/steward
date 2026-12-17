@@ -300,16 +300,33 @@ def _segmenter(config: str, root: str):
 def _start_ego(robot_url: str, api_port: int, out_dir: Path, bind_wait_s: float = 0.0, segmenter=None,
                body: str = "steward-bot", localization_config: str | None = None, localization_apply: bool = False,
                action_cameras: bool = False, body_controls: bool = False):
-    if not (body_controls or action_cameras) and os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}:
+    from steward.authoring.imported_kitchens import PANDAOMRON
+
+    universal = os.environ.get("STEWARD_EGO_ENGINE", "stock").strip().lower() in {"universal", "direct_macro"}
+    universal = universal and not (body_controls or action_cameras)
+    if body == PANDAOMRON or universal:
         from steward.ego.server import ego_api
         from steward.ego.universal_runtime import DirectRobotLink, UniversalEgoRuntime
 
         link = DirectRobotLink(robot_url)
         identity = link.require_body(body)
-        runtime = UniversalEgoRuntime(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
-        runtime.start()
-        api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity).start()
-        return runtime, api
+        native = body == PANDAOMRON and identity.get("nativePandaOmron") is True
+        if native:
+            from steward.ego.pandaomron import PandaOmronEgoRuntime
+
+            runtime = PandaOmronEgoRuntime(link, identity=identity, out_dir=out_dir, segmenter=segmenter)
+            runtime.start()
+            try:
+                api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity).start()
+            except Exception:
+                runtime.stop()
+                raise
+            return runtime, api
+        if universal:
+            runtime = UniversalEgoRuntime(link, body=body, identity=identity, out_dir=out_dir, segmenter=segmenter)
+            runtime.start()
+            api = ego_api(runtime, port=api_port, bind_wait_s=bind_wait_s, robot_identity=identity).start()
+            return runtime, api
     from steward.ego.bodies import declared_arm, declared_base, prepare_body
     from steward.ego.runtime import EgoRuntime, RobotLink
     from steward.ego.server import ego_api
@@ -521,7 +538,7 @@ class EgoSupervisor:
 
     def depart(self, host, scenario: dict) -> None:
         """Retire Doro's clock waiters before replacing their world, or stop unmatched runtimes."""
-        if host.chat.controller == "doro-bot":
+        if (host.scenario or {}).get("importedModel") or host.chat.controller == "doro-bot":
             self.retire(host)
             return
         with self._lock:
@@ -1298,13 +1315,17 @@ def main(argv: list[str] | None = None) -> int:
             args.scenario = "phase0-chores"
         if args.scenario is None or args.scenario.startswith("bench:"):
             return run_scenario(args)
-        if (args.bench_root or args.bench_set or args.bench_mode or args.bench_timeout is not None
+        if (args.bench_set or args.bench_mode or args.bench_timeout is not None
                 or args.split or args.all or args.index is not None):
             parser.error("benchmark options require --scenario bench:NAME")
     if getattr(args, "localization_experiment", False):
         args.odom_drift = args.apply_localization = True
     if getattr(args, "apply_localization", False) and args.localization_config is None:
         args.localization_config = str(LOCALIZATION_CONFIG)
+    override = args.cmd == "up" and args.bench_root
+    previous = os.getenv("STEWARD_BENCH_ROOT")
+    if override:
+        os.environ["STEWARD_BENCH_ROOT"] = str(args.bench_root.resolve())
     try:
         return args.fn(args)
     except OSError as exc:
@@ -1314,6 +1335,12 @@ def main(argv: list[str] | None = None) -> int:
             raise
         raise SystemExit(f"steward: a port is already in use ({exc}); stop the other run or pass "
                          f"different --wca-port / --robot-port / --api-port values") from None
+    finally:
+        if override:
+            if previous is None:
+                os.environ.pop("STEWARD_BENCH_ROOT", None)
+            else:
+                os.environ["STEWARD_BENCH_ROOT"] = previous
 
 
 if __name__ == "__main__":

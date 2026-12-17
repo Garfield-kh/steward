@@ -82,6 +82,29 @@ def pack(output, paths):
     return digest
 
 
+def kitchen_bundle(output):
+    """Ship the four native worlds together. Ego also reads the Open Cabinet robot."""
+    base = Path(WORLD, "assets", "robocasa365")
+    paths = {base / item for item in ("NOTICE.md", "sources.json", "robosuite-LICENSE")}
+    scenes = {}
+    for manifest in sorted(base.glob("robocasa365-*/manifest.json")):
+        directory = manifest.parent
+        record = json.loads(manifest.read_bytes())
+        paths.add(manifest)
+        for section, folder in (("files", directory), ("resources", base / "resources")):
+            for name, digest in record[section].items():
+                path = folder / name
+                if Path(name).name != name or path.is_symlink() or sha(path) != digest:
+                    raise ValueError(f"invalid kitchen file {path}")
+                paths.add(path)
+        reference = json.loads((directory / "reference.json").read_bytes())
+        scenes[directory.name] = {"manifest": sha(manifest), "task": reference["initial"]["instruction"]}
+    if "robocasa365-open-cabinet" not in scenes:
+        raise ValueError("missing PandaOmron reference kitchen")
+    archive = pack(output, [(str(p), (p, sha(p))) for p in sorted(paths)])
+    return {"archive": archive, "scenes": scenes}
+
+
 def batches(entries):
     """Bound requests by both file count and uncompressed bytes."""
     current, size = [], 0
@@ -105,7 +128,7 @@ def build(output):
 
     catalogs = ["scenarios/" + name + ".toml" for name in ("benchmark-scenes", "steward", "steward-open")]
     pins = {"catalog": {p: snapshot(p) for p in catalogs}, "split": snapshot("config/benchmark-splits.v1.json"),
-            "groups": {}, "worlds": {}}
+            "groups": {}, "worlds": {}, "bundles": {"robocasa365": kitchen_bundle(output)}}
     groups = {name: {} for name in TREES}
     # Read the manifest on the publishing host. Clients only need the requested shard.
     files = json.loads(Path("../manifest.json").read_bytes())
@@ -158,4 +181,14 @@ def build(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    build(parser.parse_args().output)
+    parser.add_argument("--kitchens-only", action="store_true",
+                        help="refresh only the native RoboCasa365 archive and preserve other release pins")
+    args = parser.parse_args()
+    if args.kitchens_only:
+        args.output.mkdir(exist_ok=True)
+        current = Path(__file__).resolve().parents[1] / "src/steward/benchmark_downloads.json"
+        pins = json.loads(current.read_bytes())
+        pins.setdefault("bundles", {})["robocasa365"] = kitchen_bundle(args.output)
+        (args.output / "benchmark_downloads.json").write_text(json.dumps(pins, indent=2) + "\n")
+    else:
+        build(args.output)

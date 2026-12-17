@@ -87,7 +87,7 @@ TASKS = [
 ]
 
 
-class Real2SceneEnv:
+class Real2SimEnv:
     def __init__(self, spec):
         self.spec = spec
         self.model = mujoco.MjModel.from_xml_path(spec["xml"])
@@ -285,7 +285,7 @@ class Real2SceneEnv:
 t0 = time.time()
 summary = {"total_episodes": 0, "total_pass": 0, "scenes": {}}
 for spec in TASKS:
-    env = Real2SceneEnv(spec)
+    env = Real2SimEnv(spec)
     res_list = []
     for seed in range(5):
         r = env.run_blind_controller(seed=seed)

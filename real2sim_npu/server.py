@@ -1,4 +1,4 @@
-"""Unified Ascend 910B3 NPU Foundation Model Server for DSH Real2Scene (npu-13).
+"""Unified Ascend 910B3 NPU Foundation Model Server for DSH Real2Sim (npu-13).
 
 Hosts on idle NPUs 0 & 1 (never touching NPUs 6/7):
   - NPU 1: Depth-Anything-V2-Metric-Indoor-Large (metric depth + 3D point cloud + plane fit)
@@ -32,11 +32,11 @@ except Exception:
     pass
 
 ROOT = Path("/data/real2scene_npu13")
-MODELS = ROOT / "models"
-OUT_DIR = ROOT / "outputs"
+MODELS = Path(os.environ.get("REAL2SIM_MODELS", ROOT / "models"))
+OUT_DIR = Path(os.environ.get("REAL2SIM_7450_OUTPUTS", ROOT / "outputs"))
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="DSH Real2Scene NPU-13 Foundation Server")
+app = FastAPI(title="DSH Real2Sim NPU-13 Foundation Server")
 
 _locks = {
     "depth": threading.Lock(),
@@ -88,7 +88,8 @@ def _get_siglip():
 def _get_hunyuan():
     with _locks["hunyuan"]:
         if _state["hunyuan_pipe"] is None:
-            hy_dir = str(ROOT / "repos/Hunyuan3D-2.1/hy3dshape")
+            hy_root = Path(os.environ.get("HUNYUAN3D_ROOT", ROOT / "repos/Hunyuan3D-2.1"))
+            hy_dir = str(hy_root / "hy3dshape")
             if hy_dir not in sys.path:
                 sys.path.insert(0, hy_dir)
             from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline

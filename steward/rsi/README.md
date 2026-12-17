@@ -23,7 +23,7 @@ The two roles may share one DeepSeek key. The advisor reads its key from `rsi.to
 ## Prerequisites
 
 - A multi-card Linux machine (the example configuration assumes 8 cards; change `[machine].devices` to match yours): NVIDIA GPUs with EGL rendering, or Ascend NPUs with the optional [`steward-npu`](../npu/README.md) package installed in the simulation environment.
-- Steward's own requirements (see [Running the toy-assembly evaluation yourself](../docs/assembly-profile.md)): Python 3.11+, `uv`, Node.js and pnpm, a MuJoCo setup that can render.
+- Steward's own requirements (see [Running the toy-assembly evaluation yourself](../docs/assembly-profile.md) ([中文](../docs/assembly-profile.zh.md))): Python 3.11+, `uv`, Node.js and pnpm, a MuJoCo setup that can render.
 - A reachable segmentation/perception service (SAM 3) that you host yourself, configured in `steward/config/perception-services.toml` and `steward/config/segmentation.toml`. The repository ships no hosted inference. With several cards you may give each card its own service via `[machine].segmentation_configs`.
 - A DeepSeek API key for the controller and a key for the advisor you choose.
 - Budget: an episode is limited to 75 minutes of wall-clock time by default (`[machine].wall_minutes`); asset building and start-up come on top.
@@ -149,7 +149,7 @@ Per body hole: **placed** (a hole of the right part within the goal position tol
 
 ## Running episodes by hand
 
-You can also skip `run`: start each episode as described in [Running the toy-assembly evaluation yourself](../docs/assembly-profile.md) and collect the files `score` needs. In the first shell, from the repository root:
+You can also skip `run`: start each episode as described in [Running the toy-assembly evaluation yourself](../docs/assembly-profile.md) ([中文](../docs/assembly-profile.zh.md)) and collect the files `score` needs. In the first shell, from the repository root:
 
 ```sh
 EP=$PWD/steward/rsi/runs/manual/ep000-seed0
@@ -204,6 +204,20 @@ Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior
   ```
   Exports verified passing episodes (preserving multi-turn `reasoning_content` and `tool_calls`, excluding holdout seeds, deduplicated by digest) to OpenAI SFT JSONL.
 - **8-card Ascend NPU templates**: see [`SERVING_NPU.md`](SERVING_NPU.md) and `profiles/npu_8card_{4b,180b_quant,api}.toml`. `check` also probes `npu-smi info` on NPU hosts and flags any configured card reporting `Alarm`.
+
+## Run one benchmark episode
+
+Use `python -m steward_rsi bench-driver` from the repository root with RSI installed. Preview the port and Ego commands without starting the simulator or calling a model.
+
+```sh
+python -m steward_rsi bench-driver --bench robotwin --task place_empty_cup --seed 0 --port 20971 --out steward/rsi/runs/cup-0 --dry-run
+```
+
+For execution, remove `--dry-run` on Linux with Python 3.11+, the benchmark dependencies, Steward, a built DSH and a configured robot Harness template. Use `--port-python` and `--steward-python` for separate environments. Choose a fresh output directory for each attempt. The driver starts the robot port, connects Ego on the next port and runs DSH in a private copy of the Harness. RoboTwin maps `--seed` to the accepted episode index `--key`. For built-in scenarios such as `--bench steward_bot --task screw-board`, the driver runs `steward.cli up --batch-report` using three consecutive ports.
+
+The driver writes `eval.json` and `logs/`. External ports also produce `driver.json` with exit reasons and return codes. Built-in scenarios keep `steward_report.json`. Exit code 0 indicates a scored episode, including a task failure or timeout with a verdict. Infrastructure errors exit 1 and cancellation exits 130. In port mode each startup wait defaults to 240 seconds and the agent gets 1,800 seconds after startup. The batch runner's `wall_minutes` includes startup and cleanup. See the [API profile](profiles/npu_8card_api.toml) for a batch example.
+
+The scorer excludes cancelled episodes, infrastructure errors and missing verdicts from `successRate`. It reports their count in `infraFailures` and includes all attempts in the denominator of `successRateAll`. The paired gate still counts an invalid candidate as a failure for each valid baseline episode.
 
 ## Tests
 

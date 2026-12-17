@@ -192,16 +192,16 @@ def _run_one(cfg: Config, p: BenchmarkEpisodePlan, stop_event: threading.Event,
                     break
                 if stop_event.is_set():
                     end_reason = "interrupted"
-                    stop_group(proc.pid)
+                    stop_group(proc)
                     break
                 if time.monotonic() >= deadline:
                     end_reason = "wall_limit"
-                    stop_group(proc.pid)
+                    stop_group(proc)
                     break
                 time.sleep(0.25)
     finally:
         if proc is not None and proc.poll() is None:
-            stop_group(proc.pid)
+            stop_group(proc)
         if bridge is not None:
             bridge.stop()
 

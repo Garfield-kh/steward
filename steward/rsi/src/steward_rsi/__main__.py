@@ -1,4 +1,4 @@
-"""Command line: ``python -m steward_rsi {check,run,score,review,save-start,round,gate,export-sft,proxy}``."""
+"""Command line: ``python -m steward_rsi {check,run,score,review,save-start,round,gate,export-sft,proxy,bench-driver}``."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from . import providers
+from .bench_driver import DriverConfig, dry_run_plan, resolve_repo_root, run_episode
 from .bench_runner import dry_run_benchmark_text, execute_benchmark, plan_benchmark
 from .bench_score import find_benchmark_runs, score_benchmark_runs
 from .config import Config, ConfigError, load, resolve_api_key, resolve_controller_key
@@ -308,6 +309,47 @@ def cmd_round(args) -> int:
     return 0
 
 
+def cmd_bench_driver(args) -> int:
+    port_env: dict[str, str] = {}
+    for item in args.port_env or ():
+        if "=" not in item:
+            raise ConfigError(f"--port-env must be KEY=VALUE, got {item!r}")
+        k, v = item.split("=", 1)
+        if not k.strip():
+            raise ConfigError("--port-env requires a nonempty name")
+        port_env[k.strip()] = v
+    try:
+        dcfg = DriverConfig(
+            bench=args.bench,
+            task=args.task,
+            seed=args.seed,
+            out_dir=Path(args.out).resolve(),
+            port=args.port,
+            repo_root=resolve_repo_root(args.repo_root),
+            port_python=args.port_python or "",
+            steward_python=args.steward_python or "",
+            dsh_bin=args.dsh_bin or "",
+            dsh_template=Path(args.dsh_template).resolve() if args.dsh_template else None,
+            seg_config=Path(args.seg_config).resolve() if args.seg_config else None,
+            ego_engine=args.ego_engine,
+            body_override=args.body or "",
+            instruction=args.instruction or "",
+            port_cmd_template=args.port_cmd or "",
+            extra_port_args=list(args.extra_port_arg or ()),
+            port_env=port_env,
+            wall_s=args.wall_s,
+            startup_timeout_s=args.startup_timeout_s,
+            stop_on_success=not args.no_stop_on_success,
+            model_patch=Path(args.model_patch).resolve() if args.model_patch else None,
+        )
+        if args.dry_run:
+            print(json.dumps(dry_run_plan(dcfg), indent=2))
+            return 0
+        return run_episode(dcfg)
+    except (ValueError, OSError, KeyError) as exc:
+        raise ConfigError(str(exc)) from exc
+
+
 def cmd_gate(args) -> int:
     cfg = None
     if args.config and Path(args.config).is_file():
@@ -450,6 +492,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--print-patch", action="store_true",
                    help="print the Harness cordis.patch.yml rows that point at this proxy, then serve")
     p.set_defaults(fn=cmd_proxy)
+    p = sub.add_parser("bench-driver", help="run one benchmark episode (robot port -> steward ego -> isolated dsh)")
+    p.add_argument("--bench", required=True, help="declarative port adapter name (e.g. metaworld, aloha, robocasa, robotwin)")
+    p.add_argument("--task", required=True, help="benchmark task/env/suite identifier")
+    p.add_argument("--seed", type=int, required=True, help="episode seed/variant/key")
+    p.add_argument("--out", required=True, help="fresh episode output directory")
+    p.add_argument("--port", type=int, required=True, help="robot port TCP port (ego API uses port+1)")
+    p.add_argument("--repo-root", help="Steward repository root (auto-detected if omitted)")
+    p.add_argument("--port-python", help="Python interpreter for the benchmark simulator port")
+    p.add_argument("--steward-python", help="Python >=3.11 interpreter for steward.cli ego")
+    p.add_argument("--dsh-bin", help="path to dsh binary (auto-detected if omitted)")
+    p.add_argument("--dsh-template", help="robot Harness template dir (default: steward/var/dsh/robot-1)")
+    p.add_argument("--seg-config", help="segmentation config TOML path")
+    p.add_argument("--ego-engine", default=os.environ.get("STEWARD_EGO_ENGINE", "universal"),
+                   help="STEWARD_EGO_ENGINE for the ego process; an explicit value beats the inherited "
+                        "environment (default: $STEWARD_EGO_ENGINE or universal)")
+    p.add_argument("--body", help="explicit body profile override (default: port /identity embodiment)")
+    p.add_argument("--instruction", help="explicit instruction override (default: eval.json lang/instruction)")
+    p.add_argument("--port-cmd", help="custom port command template overriding built-in PORT_SPECS")
+    p.add_argument("--extra-port-arg", action="append", default=[], help="extra argument appended to port CLI")
+    p.add_argument("--port-env", action="append", default=[], help="KEY=VALUE environment override for the port process")
+    p.add_argument("--model-patch", help="optional Harness model patch YAML (default: $STEWARD_RSI_MODEL_PATCH)")
+    p.add_argument("--wall-s", type=float, default=1800.0,
+                   help="episode seconds (port mode excludes startup, default: 1800)")
+    p.add_argument("--startup-timeout-s", type=float, default=240.0, help="startup wait timeout in seconds")
+    p.add_argument("--no-stop-on-success", action="store_true", help="keep waiting for dsh exit after eval.json success=true")
+    p.add_argument("--dry-run", action="store_true", help="print resolved launch commands as JSON without running")
+    p.set_defaults(fn=cmd_bench_driver)
     args = parser.parse_args(argv)
     try:
         return args.fn(args)

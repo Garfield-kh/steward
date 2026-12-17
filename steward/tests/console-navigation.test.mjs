@@ -1,10 +1,64 @@
-/** Console regressions exercise the shipped camera handlers and label overlays. */
+/** Console regressions exercise the shipped camera, chat and label handlers. */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
 
 const html = readFileSync(new URL('../src/steward/world/console.html', import.meta.url), 'utf8');
+
+test('World, Ego and Doro remember separate models and send only applicable controls', async () => {
+  const storage = new Map(), sent = [];
+  const select = () => ({ parentElement: {}, replaceChildren(...items) { this.items = items; } });
+  const controls = {
+    doroModel: select(), doroEffort: select(), doroOptions: { dataset: {} }, sys2Notice: {}, chatInput: {},
+    doroBudget: { parentElement: {}, value: '5', valueAsNumber: 5, reportValidity: () => true },
+  };
+  const ordinary = { available: true, modelOptions: { default: '', models: { '': [], 'sys-2': [] } } };
+  const agents = { robot: ordinary, world: ordinary };
+  const context = vm.createContext({
+    $: id => controls[id], chatState: { agents }, state: { controller: 'robot-1' }, chatTarget: 'world',
+    document: { createElement: () => ({ append(...items) { this.items = items; } }) },
+    Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    doroFeed: null, refreshChat() {}, showError(error) { throw error; },
+    api: (_method, _path, payload) => sent.push(JSON.parse(JSON.stringify(payload))),
+  });
+  vm.runInContext(html.slice(html.indexOf('const effortNames ='), html.indexOf('function renderStatus()'))
+    + html.slice(html.indexOf('async function sendChat()'), html.indexOf("$('chatSend').onclick")), context);
+  const render = target => { context.chatTarget = target; context.renderModelOptions(agents[target]); };
+  const send = async () => { controls.chatInput.value = 'hello'; await context.sendChat(); };
+  const choose = () => {
+    const options = controls.doroModel.items.flatMap(item => item.items ?? [item]);
+    assert.deepEqual(options.filter(o => o.text === 'Sys-2').map(o => o.value), ['sys-2']);
+    controls.doroModel.value = 'sys-2';
+    controls.doroModel.onchange();
+    assert.equal(controls.sys2Notice.hidden, false);
+    assert.equal(controls.doroEffort.parentElement.hidden, true);
+  };
+  render('world'); choose(); await send();
+  render('robot');
+  assert.equal(controls.doroModel.value, '');
+  assert.equal(controls.doroBudget.parentElement.hidden, true);
+  await send();
+  context.state.controller = 'doro-bot';
+  render('robot');
+  await send();
+  assert.equal(sent.length, 2);
+  const modelOptions = JSON.parse(readFileSync(new URL('expected/doro-chat-models.json', import.meta.url)));
+  agents.robot = { available: true, defaultMaxModelCalls: 100, modelOptions };
+  render('robot');
+  assert.equal(controls.doroModel.value, modelOptions.default);
+  assert.equal(controls.doroBudget.parentElement.hidden, false);
+  choose(); await send();
+  render('world');
+  assert.equal(controls.doroModel.value, 'sys-2');
+  assert.deepEqual(sent, [
+    { agent: 'world', controller: 'robot-1', message: 'hello', model: 'sys-2' },
+    { agent: 'robot', controller: 'robot-1', message: 'hello' },
+    { agent: 'robot', controller: 'doro-bot', message: 'hello', model: 'sys-2', maxModelCalls: 5 },
+  ]);
+});
+
 const cameraScript = html.slice(html.indexOf('function cameraFrame('), html.indexOf('function project('));
 const script = html.slice(html.indexOf('let viewPosting ='), html.indexOf('// ------------------------------------------------------------------ refresh'));
 assert.ok(script.includes('function postView()') && script.includes("vp.addEventListener('keydown'"));

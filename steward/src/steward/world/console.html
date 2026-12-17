@@ -26,7 +26,7 @@
   .panes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .pane-title { font-size: 13px; margin-bottom: 2px; display: flex; gap: 8px; align-items: center; min-height: 1.45em; }
   .pane-title .dot { width: 10px; height: 10px; border-radius: 50%; flex: 0 0 auto; display: inline-block; }
-  .pane-title .sub { color: var(--muted); font-size: 12px; }
+  .pane-title .sub, .model-options .sub { color: var(--muted); font-size: 12px; }
   /* Fixed-height stats under each pane title so fps / frame text never shifts the viewport. */
   .pane-stats { height: 1.35em; line-height: 1.35em; margin: 0 0 6px; color: var(--muted); font-size: 12px;
                 font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -97,7 +97,7 @@
   .composer textarea:focus { outline: none; border-color: #3c4652; }
   .composer button { height: 58px; }
   .model-options { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 6px; }
-  .model-options[hidden] { display: none; }
+  .model-options[hidden], .model-options [hidden] { display: none; }
   .model-options label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
   .model-options select { max-width: 16em; }
   .model-options input { width: 5em; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
@@ -396,6 +396,7 @@
       <label>模型 <select id="doroModel"></select></label>
       <label>思考强度 <select id="doroEffort"></select></label>
       <label>本轮调用上限 <input id="doroBudget" type="number" min="1" step="1" inputmode="numeric"></label>
+      <span class="sub" id="sys2Notice" role="status" hidden>对话、工具结果和图像将发送到 Sys-2 服务。工具调用为实验功能，建议使用英文指令。</span>
     </div>
   </section>
   </div>
@@ -1175,6 +1176,7 @@ function renderWorldTask() {
 
 async function refresh() {
   try {
+    const previousController = state?.controller;
     const collision = $('worldObjectCollision').value;
     const query = collision ? `?collision=${encodeURIComponent(collision)}` : '';
     state = await api('GET', '/console/state' + query);
@@ -1182,6 +1184,7 @@ async function refresh() {
     appearance.hidden = !state.worldAppearance;
     if (state.worldAppearance && !appearance.disabled) appearance.value = state.worldAppearance;
     updateWorldObjectPickers();
+    if (previousController !== state.controller) renderStatus();
     showError(null);
     picker.renderTask();
     if (!state.loaded) { selectOutputPanel(null); drawWorldOverlay(); stopNavigation(false); setText($('clock'), '未加载 Episode'); return; }
@@ -1464,42 +1467,53 @@ function renderTarget() {
   renderStatus();
 }
 const effortNames = { none: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
-const modelPreference = 'steward.doro.model';
+function modelPreference() {
+  if (chatTarget === 'world') return 'steward.world.model';
+  return state?.controller === 'doro-bot' ? 'steward.doro.model' : 'steward.robot.model';
+}
 const doroModelNames = new Map([
+  ['', '配置默认模型'],
+  ['sys-2', 'Sys-2'],
   ['deepseek-flash', 'DeepSeek-V4.1-Flash'],
   ['deepseek-v4-pro', 'DeepSeek-V4-Pro'],
 ]);
 function doroModelName(id) {
   return doroModelNames.get(id) ?? id;
 }
-function renderDoroEfforts() {
+function renderModelControls() {
   const model = $('doroModel').value;
-  const levels = chatState.agents.robot.modelOptions.models[model];
+  const levels = chatState.agents[chatTarget].modelOptions.models[model];
+  $('sys2Notice').hidden = model !== 'sys-2';
   const effort = $('doroEffort');
+  effort.parentElement.hidden = !levels.length;
   effort.replaceChildren(new Option('模型默认', ''), ...levels.map(level => new Option(effortNames[level] || level, level)));
-  const saved = localStorage.getItem(modelPreference + '.effort.' + model);
+  const saved = localStorage.getItem(modelPreference() + '.effort.' + model);
   effort.value = levels.includes(saved) ? saved : '';
   effort.disabled = levels.length === 0;
 }
 $('doroModel').onchange = () => {
-  localStorage.setItem(modelPreference, $('doroModel').value);
-  renderDoroEfforts();
+  localStorage.setItem(modelPreference(), $('doroModel').value);
+  renderModelControls();
 };
-$('doroEffort').onchange = () => localStorage.setItem(modelPreference + '.effort.' + $('doroModel').value, $('doroEffort').value);
-function renderDoroOptions(agent) {
-  const options = chatTarget === 'robot' && state?.controller === 'doro-bot' && agent?.modelOptions;
+$('doroEffort').onchange = () => localStorage.setItem(modelPreference() + '.effort.' + $('doroModel').value, $('doroEffort').value);
+function renderModelOptions(agent) {
+  const doro = chatTarget === 'robot' && state?.controller === 'doro-bot';
+  const options = agent?.modelOptions;
   const panel = $('doroOptions');
-  panel.hidden = !options;
-  if (!options) return;
+  // State and chat are polled separately during a controller switch.
+  panel.hidden = !options || doro !== (agent.defaultMaxModelCalls != null);
+  if (panel.hidden) return;
+  $('doroBudget').parentElement.hidden = !doro;
   $('doroBudget').placeholder = String(agent.defaultMaxModelCalls ?? '');
-  const signature = JSON.stringify(options);
+  const signature = JSON.stringify([modelPreference(), options]);
   if (panel.dataset.catalog === signature) return;
   panel.dataset.catalog = signature;
   const select = $('doroModel');
   const models = Object.keys(options.models);
   const modelOption = id => new Option(doroModelName(id), id);
   if (options.featured?.length) {
-    const groups = [['OpenAI 主力模型', options.featured], ['DeepSeek', options.deepseek || []], ['Google Gemini', options.gemini || []]];
+    const groups = [['OpenAI 主力模型', options.featured], ['DeepSeek', options.deepseek || []], ['Google Gemini', options.gemini || []],
+      ['视觉语言模型', models.filter(id => id === 'sys-2')]];
     const grouped = new Set(groups.flatMap(([, ids]) => ids));
     groups.push(['其他模型', models.filter(id => !grouped.has(id))]);
     select.replaceChildren(...groups.filter(([, ids]) => ids.length).map(([label, ids]) => {
@@ -1511,19 +1525,19 @@ function renderDoroOptions(agent) {
   } else {
     select.replaceChildren(...models.map(modelOption));
   }
-  const saved = localStorage.getItem(modelPreference);
+  const saved = localStorage.getItem(modelPreference());
   select.value = models.includes(saved) ? saved : options.default;
-  renderDoroEfforts();
+  renderModelControls();
 }
 function renderStatus() {
   const a = chatState && chatState.agents[chatTarget];
-  renderDoroOptions(a);
+  renderModelOptions(a);
   if (!a) { setText($('chatStatus'), ''); return; }
   const robot = chatState.agents.robot;
   const control = robot && robot.control ? `　机器人由 ${robot.control} 接管` : '';
   setText($('chatStatus'), (!a.available ? '不可用' : a.busy ? '处理中' : a.sessionId ? '会话进行中' : '新会话') + control);
   $('chatStatus').title = a.reason || a.sessionId || '';
-  $('chatSend').disabled = a.busy || !a.available;
+  $('chatSend').disabled = a.busy || !a.available || (a.modelOptions && $('doroOptions').hidden);
   $('chatStop').disabled = !a.busy;
   $('chatReset').title = `开始新的 ${a.label} 会话`;
 }
@@ -1676,19 +1690,21 @@ async function refreshChat() {
 async function sendChat() {
   const text = $('chatInput').value.trim();
   const a = chatState && chatState.agents[chatTarget];
-  if (!text || (a && a.busy)) return;
+  if (!text || !a?.available || a.busy || (a.modelOptions && $('doroOptions').hidden)) return;
   try {
-    if (chatTarget === 'robot' && doroFeed?.savingExperience) await doroFeed.experienceChange;
-    const selection = !$('doroOptions').hidden && chatTarget === 'robot' && state?.controller === 'doro-bot'
+    const agent = chatTarget, controller = state?.controller;
+    const doro = agent === 'robot' && controller === 'doro-bot';
+    const selection = !$('doroOptions').hidden && $('doroModel').value
       ? { model: $('doroModel').value, reasoningEffort: $('doroEffort').value || undefined } : {};
-    if (selection.model) {
+    if (doro) {
       const budget = $('doroBudget');
       if (!budget.reportValidity()) return;
       if (budget.value !== '') selection.maxModelCalls = budget.valueAsNumber;
+      if (doroFeed?.savingExperience) await doroFeed.experienceChange;
     }
-    await api('POST', '/console/chat', { agent: chatTarget, controller: state?.controller, message: text, ...selection });
+    await api('POST', '/console/chat', { agent, controller, message: text, ...selection });
     $('chatInput').value = '';
-    if (selection.model) $('doroBudget').value = '';
+    if (doro) $('doroBudget').value = '';
     chatFollow = true;
     refreshChat();
   } catch (e) { showError(e); }

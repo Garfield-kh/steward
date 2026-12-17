@@ -177,7 +177,7 @@ def _select(root, scenes, split, benchmark):
                     raise BenchmarkError(f"duplicate split scene {name} {params}")
                 seen.add(key)
                 covered.add(name)
-                if label == split and benchmark in (None, group, name):
+                if (split is None or label == split) and benchmark in (None, group, name):
                     rows.append({"scenario": "bench:" + name, "benchmark": group, "split": label,
                                  "holdout": group == holdout, "index": index, "params": params,
                                  "fixed": sorted(fixed), "manifestSha256": digest})
@@ -186,6 +186,30 @@ def _select(root, scenes, split, benchmark):
     if not rows:
         raise BenchmarkError(f"no scenes for {benchmark!r} in {split}, holdout {holdout} is test-only")
     return rows
+
+
+def console_catalog():
+    """List validated split selectors and unpartitioned Worlds without installing simulator assets."""
+    root, scenes, cache = _catalog(argparse.Namespace(bench_root=None, split=True))
+    rows = _select(root, scenes, None, None)
+    groups = {}
+    for row in rows:
+        group = row["benchmark"]
+        name = row["scenario"].removeprefix("bench:")
+        spec = scenes[name]
+        if group not in groups:
+            groups[group] = {"splits": {}, "portOnly": spec.get("port_only", False),
+                             "missing": [] if cache or group == "steward" else _missing(root, spec)}
+        entries = groups[group]["splits"].setdefault(row["split"], [])
+        entries.append({"name": name, "params": row["params"], "index": row["index"]})
+    _, complete, _ = _catalog(argparse.Namespace(bench_root=None, split=None))
+    extra = sorted(complete.keys() - scenes.keys())
+    if extra:
+        worlds = groups.setdefault("steward", {"splits": {}, "portOnly": False, "missing": []})
+        worlds["splits"]["open"] = [{"name": name, "params": complete[name].get("params", {})} for name in extra]
+    if cache and "metaworld" in groups:
+        groups["metaworld"]["preview"] = True
+    return {"revision": rows[0]["manifestSha256"], "groups": groups, "requiresLinux": os.name != "posix"}
 
 
 def _free_port() -> int:
@@ -251,7 +275,6 @@ def _connect(proc, out, port, body, timeout):
 
 def _drive(args, proc, out, url, body, mode):
     from steward.cli import _chat_config, _segmenter, _start_ego
-    from steward.world.chat import HarnessChat
 
     with ExitStack() as stack:
         info = {"robot": url, "body": body}
@@ -265,20 +288,31 @@ def _drive(args, proc, out, url, body, mode):
         if mode != "agent":
             proc.wait()
             _check_alive(proc)
+        return _drive_agent(proc, out, api, _chat_config(args))
+
+
+def _drive_agent(proc, out, api, config, stop=None, on_chat=None):
+    """Dispatch the adapter instruction once to a dedicated Ego session and read its official score."""
+    from steward.world.chat import HarnessChat
+
+    with ExitStack() as stack:
         initial = _score(out)
         task = initial.get("lang") or initial.get("instruction")
         if not isinstance(task, str) or not task.strip():
             raise BenchmarkError("adapter did not supply an episode instruction")
-        config = _chat_config(args)
         if not config or not config.robot_home or not (config.robot_home / "profiles/ego").is_dir():
             raise BenchmarkError("select an installed Ego profile with --robot-harness")
-        config.ego_api = info["egoApi"]
+        config.ego_api = api.url
         chat = HarnessChat(config, lambda: "")
         stack.callback(chat.stop)
         if hasattr(chat, "bind_robot"):
             from steward.ego.identity import EgoIdentity, EgoTarget
 
             chat.bind_robot(EgoTarget(api.url, EgoIdentity.read(api.url)))
+        if stop is not None and stop.is_set():
+            return {"status": "stopped"}
+        if on_chat is not None:
+            on_chat(chat)
         chat.send("robot", task)
         while True:
             _check_alive(proc)
@@ -287,7 +321,11 @@ def _drive(args, proc, out, url, body, mode):
                 if error:
                     raise BenchmarkError(f"Ego task failed: {error}")
                 break
-            time.sleep(.2)
+            if stop is None:
+                time.sleep(.2)
+            elif stop.wait(.2):
+                chat.stop_turn("robot")
+                return {"status": "stopped", "sessionId": session}
     _check_alive(proc)
     score = _score(out)
     return {"status": "passed" if score["success"] else "incomplete", "sessionId": session, "eval": score}

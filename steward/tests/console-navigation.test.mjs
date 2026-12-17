@@ -281,3 +281,115 @@ test('slow updates coalesce to the latest position and failure stops movement vi
   assert.equal(h.posts.length, 2);
   assert.match(h.errors[0], /视角更新失败.*offline.*重新操作/);
 });
+
+test('Benchmark selections reset dependent fields and dispatch the original filtered index', async () => {
+  const nodes = new Map();
+  const $ = id => {
+    if (!nodes.has(id)) nodes.set(id, {
+      dataset: {}, get selectedOptions() { return this.options.filter(o => o.value === this.value); },
+      hidden: id === 'benchPanel', value: '', classList: { toggle() {} }, focus() {}, setAttribute() {},
+      replaceChildren(...options) { this.options = options; this.value = options[0].value; },
+    });
+    return nodes.get(id);
+  };
+  const calls = [];
+  const rows = Array.from({ length: 52 }, (_, index) => ({ name: 'demo', index, params: { task: 'move-' + index } }));
+  const api = async (method, path, body) => {
+    if (path === '/console/benchmarks') return { revision: 'v1', groups: {
+      demo: { splits: { train: rows, test: rows.slice(0, 1) }, missing: [] },
+      held: { splits: { test: rows.slice(0, 1) }, missing: [], portOnly: true },
+      steward: { splits: { train: [{ name: 'puzzle-cat', index: 0 }] }, missing: [] },
+    } };
+    if (method === 'POST') calls.push(JSON.stringify(body));
+    return { status: 'idle' };
+  };
+  const context = vm.createContext({
+    $, api, displayBenchmark: job => calls.displayed = job, catalog: [{ name: 'local' },
+      { name: 'robocasa365-open-cabinet', fixedBody: 'robocasa-panda-omron', built: true }],
+    hostBody: 'steward-bot', bodies: [{ id: 'steward-bot', label: 'Steward' },
+      { id: 'robocasa-panda-omron', label: 'PandaOmron' }], state: { loaded: true, scenario: 'puzzle-cat' },
+    renderWorldTask: () => { $('task').textContent = '拼图 · 目标进度 0/12'; }, setText: (node, text) => { node.textContent = text; },
+    Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+    clearTimeout, loadWorld: async name => calls.push(name),
+  });
+  vm.runInContext(html.slice(html.indexOf('function bodyLabel('), html.indexOf('function renderRobotTarget(')), context);
+  vm.runInContext(html.slice(html.indexOf('// Benchmark selections'), html.indexOf("$('reset').onclick")), context);
+  await $('benchRefresh').onclick();
+  assert.equal($('benchGroup').value, 'steward');
+  assert.equal($('benchScene').value, '0');
+  assert.match($('task').textContent, /拼图/);
+  assert.equal($('worldPanels').hidden, false);
+  assert.ok(!html.includes('id="scenario"'));
+  const choose = (id, value) => { $(id).value = value; $(id).onchange(); };
+  choose('benchGroup', 'demo');
+  assert.equal($('task').textContent, '');
+  assert.equal($('worldPanels').hidden, true);
+  choose('benchSplit', 'train');
+  $('benchFilter').value = 'move-40';
+  $('benchFilter').oninput();
+  assert.equal($('benchScene').options.length, 2);
+  choose('benchScene', $('benchScene').options[1].value);
+  vm.runInContext('picker.renderTask()', context);
+  assert.equal($('task').textContent, '任务：move-40');
+  await $('benchLoad').onclick();
+  assert.deepEqual(JSON.parse(calls[0]), { benchmark: 'demo', split: 'train', index: 40, revision: 'v1', mode: 'smoke' });
+  choose('benchGroup', 'held');
+  assert.equal($('benchScene').value, '');
+  assert.equal($('benchLoad').disabled, true);
+  assert.deepEqual($('benchSplit').options.map(o => o.value), ['', 'test']);
+  choose('benchSplit', 'test');
+  choose('benchScene', '0');
+  assert.equal($('benchAgent').hidden, true);
+  choose('benchGroup', 'steward');
+  choose('benchSplit', 'train');
+  choose('benchScene', '0');
+  await $('benchLoad').onclick();
+  assert.equal(calls[1], 'puzzle-cat');
+  choose('benchSplit', 'open');
+  choose('benchScene', '0');
+  await $('benchLoad').onclick();
+  assert.equal(calls[2], 'local');
+  choose('benchScene', '1');
+  assert.equal($('body').value, 'robocasa-panda-omron');
+  assert.equal($('body').options[0].disabled, true);
+  assert.match($('body').title, /PandaOmron/);
+  choose('benchScene', '0');
+  assert.equal($('body').value, 'steward-bot');
+  assert.equal($('body').options[1].disabled, true);
+  assert.match($('body').title, /Steward/);
+  assert.doesNotMatch($('task').textContent, /目标进度/);
+  context.api = async (_method, path) => path === '/console/benchmarks'
+    ? { revision: 'v2', requiresLinux: true, groups: { metaworld: { preview: true, nativeAgent: true, missing: [],
+        splits: { train: [{ index: 0, params: { task: 'bin-picking-v3' } }] } } } }
+    : { revision: 'v2', status: 'running', mode: 'preview', benchmark: 'metaworld', split: 'train', index: 0 };
+  context.setTimeout = () => 1;
+  await $('benchRefresh').onclick();
+  assert.equal($('benchGroup').value, 'metaworld');
+  assert.equal($('benchCameras').hidden, false);
+  assert.equal($('worldPanels').hidden, true);
+  vm.runInContext('picker.renderTask()', context);
+  assert.equal($('task').textContent, '任务：拿起绿色方块，放入蓝色盒子里。');
+  assert.equal($('benchAgent').hidden, false);
+  assert.equal($('benchAgent').disabled, false);
+  context.confirm = () => false;
+  await $('benchAgent').onclick();
+  assert.equal(calls.length, 3);
+  context.confirm = () => true;
+  context.api = async (method, path, body) => {
+    assert.equal(path, '/console/benchmark/run');
+    calls.push(JSON.stringify(body));
+    return { ...body, status: 'running', phase: 'phase1', steps: 2, horizon: 500 };
+  };
+  await $('benchAgent').onclick();
+  assert.deepEqual(JSON.parse(calls[3]), { benchmark: 'metaworld', split: 'train', index: 0, revision: 'v2', mode: 'agent' });
+  assert.equal($('benchAgent').hidden, true);
+  assert.equal($('benchCameras').hidden, false);
+  assert.equal(calls.displayed.steps, 2);
+  assert.match($('benchResult').textContent, /运行中.*phase1.*2\/500/);
+  choose('benchGroup', 'steward');
+  assert.equal($('benchCameras').hidden, true);
+  context.api = async () => { throw new Error('offline'); };
+  await $('benchRefresh').onclick();
+  assert.equal($('benchGroup').options[1].value, 'steward');
+  assert.match($('benchError').textContent, /offline/);
+});

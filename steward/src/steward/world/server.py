@@ -41,6 +41,7 @@ from steward.phases import DEFAULT_PHASE, phase_catalog, phase_modules
 from steward.scene.extent import entity_body_ids
 from steward.scene.mjcf import build_mjcf
 from steward.scene.schema import SceneState
+from steward.world.benchmark_console import BenchmarkConsole
 from steward.world.chat import ChatConfig, HarnessChat
 from steward.viewloop import ViewLoop, ViewSettings, frame_response
 from steward.world.sim import EditError, PerceptionConfig, WorldSim, speed_json
@@ -103,6 +104,7 @@ class StewardHost:
         self._fallback_phase = fallback_phase
         self.phase = phase or fallback_phase
         self.authoring = AuthoringService(root)
+        self.benchmarks = BenchmarkConsole(root, chat)
         self.chat = HarnessChat(chat, lambda: self.wca.url, self._scenario_verdict)
         # Session files of reset episodes, whose thinking the console no longer shows.
         self.stale_sessions: frozenset[str] = frozenset()
@@ -448,6 +450,7 @@ class StewardHost:
         return self
 
     def stop(self) -> None:
+        self.benchmarks.cancel(closing=True)
         self.chat.stop()
         for server in self.robot_servers.values():
             server.stop()
@@ -601,6 +604,11 @@ class StewardHost:
         return {
             ("GET", "/"): console_page,
             ("GET", "/console"): console_page,
+            ("GET", "/console/benchmarks"): guard(lambda q, b: self.benchmarks.catalog()),
+            ("POST", "/console/benchmark/run"): guard(lambda q, b: self.benchmarks.start(b)),
+            ("GET", "/console/benchmark/frame"): guard(lambda q, b: self.benchmarks.frame(q.get("camera"))),
+            ("GET", "/console/benchmark/status"): guard(lambda q, b: self.benchmarks.status()),
+            ("POST", "/console/benchmark/stop"): guard(lambda q, b: self.benchmarks.cancel()),
             ("GET", "/console/state"): guard(lambda q, b: console_state(self, q.get("collision"))),
             ("GET", "/console/doro/context"): guard(doro_context),
             ("POST", "/console/doro/experience"): guard(lambda q, b: self.chat.select_experience(b.get("id"))),

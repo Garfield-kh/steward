@@ -148,6 +148,10 @@ PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi doro-round --scenario test-si
 
 ## 外部 benchmark 场景
 
+在 `/console` 依次选择 Benchmark、数据集划分和场景 ID。任务描述跟随选择变化，只有选中的场景与当前加载的 World 一致时才显示目标进度。每个划分的 ID 从 0 开始。**Steward（内置）** 将所选场景加载到当前 World，未划分的场景单独列出。外部场景独立运行，点击**场景自检**可在不调用模型的情况下检查场景，点击**运行任务**并确认后用 robot-1 执行一次。
+
+Windows 下在 Steward 环境安装 `metaworld==3.1.2` 和 `gymnasium==1.4.0` 后，可用 MuJoCo 预览已发布的 MetaWorld 场景。安装 robot-1 的 Ego 配置后，点击**运行任务**可直接启动新任务或接管当前预览。运行时调用已配置的模型，使用 phase1 的 RGB-D 和 MuJoCo 匿名实例掩码，无需 SAM。已配置机器人时，本机预览并排显示 MuJoCo 场景与机器人自我态，可在四个预设视角间切换。相机面板显示场景和夹爪画面及其 phase1 掩码。运行时还能查看机器人的只读对话、计划、事件和适配器评分。选择 Steward 可返回内置 World 控制台。每次运行的 `result.json` 和适配器的 `eval.json` 保存在页面显示的目录中。
+
 Steward 依次使用 `--bench-root`、`STEWARD_BENCH_ROOT` 和挂载目录 `/mnt/sfs_steward/steward-benchmarks`。适配器以当前用户权限运行，请只指定可信目录。没有本地安装时，原命令会从 `https://linxlab-research.com/steward_data/` 下载固定版本的资源包。列举时只取目录信息，运行时下载选中的内置场景或该外部 benchmark 的共享资源，后者可能有数 GB。外部仿真器需要 Linux、Bash 以及当前 Python 环境中对应的原生依赖。
 
 Steward 使用随客户端发布的 SHA-256 校验下载文件，缓存位于 `$XDG_CACHE_HOME/steward/benchmarks`，默认是 `~/.cache/steward/benchmarks`。下载中断后重新执行原命令会复用已完成的包。缓存齐全时可离线运行。可按名称启动开放场景，它们不参与已固定的 v1 划分。

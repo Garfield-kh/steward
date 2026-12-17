@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+external/
+*.mp4
+*.glb
+*.obj
+*.stl
+*.xml
+*.safetensors
+*.pt
+*.ckpt
+*.jsonl
+.env*

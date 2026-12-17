@@ -803,5 +803,28 @@
     "open-cookware-stow": "4956a1b70e4df9b899c91fea3e834e83901850ac9607b7c00f2237ed0af5d00d",
     "open-fruit-sort": "7d8a71ec0dfb40ecb7549a5cc7cc8386b2104a81fc91bd04456ee2e37824e171",
     "open-table-declutter": "766da95c251a0a4f122e834f8306534d3fa7fe57dfbf0054771047cabbcee996"
+  },
+  "bundles": {
+    "robocasa365": {
+      "archive": "f2b57dfc7842e69d29a9fd28b393b88e14f9f66bf6280dd2f5ecce92e6047dc6",
+      "scenes": {
+        "robocasa365-load-dishwasher": {
+          "manifest": "3fbadefffeb7f4ff7e08c880ca6a147defe3f7e8323cab812703373e4f487fa8",
+          "task": "Pick up the cup and bowl from the counter, place them in the dishwasher, and close the dishwasher door."
+        },
+        "robocasa365-open-cabinet": {
+          "manifest": "1898b33a47da9f645b5edc66643e1dadf620ac1c9f611d86ad2d99888714fc6b",
+          "task": "Open the cabinet doors."
+        },
+        "robocasa365-prepare-coffee": {
+          "manifest": "a0f0fda266a8355e89ad4419a9f29fcf4c53fd93456d61c30f6d0b44024357b6",
+          "task": "Pick the mug from the cabinet, place it under the coffee machine dispenser, and press the start button."
+        },
+        "robocasa365-store-leftovers-in-bowl": {
+          "manifest": "f4ceeb10295b5f22a628d6184649cc62ad4a1cef71d30c2023a394aa690284d1",
+          "task": "Pick the chicken drumstick and sweet potato from their plates and place them in the bowl. Then put the bowl in the fridge."
+        }
+      }
+    }
   }
 }

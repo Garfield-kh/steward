@@ -99,20 +99,27 @@ class TestBenchmarks(unittest.TestCase):
                     self.assertFalse(result["parity_valid"])
                     self.assertIn(f"mismatch_{field}", result["physics"]["invalid_reasons"])
 
-    def test_format_markdown_table_both_schemas(self) -> None:
+    def test_format_markdown_table_all_four_schemas(self) -> None:
         stats = {"count": 10, "mean_ms": 50.0, "median_ms": 50.0, "p90_ms": 52.0, "min_ms": 48.0, "max_ms": 55.0}
         reports = [
             {"benchmark": "robotwin_2.0", "hardware": {"hostname": "n", "npu_device": "0"},
              "results": [{"renderer": "tex_lit", "task": "t", "setup_scene_s": 2.0, "renderer_init_s": 5.0,
                           "physics_step": stats, "render_capture": stats, "total_obs": stats,
                           "obs_fps_median": 20.0, "take_action": stats}]},
+            {"benchmark": "isaac_sim_5.1_robodojo", "hardware": {"hostname": "g", "gpu_name": "RTX"},
+             "task_name": "t", "app_boot_s": 14.0, "scene_init_s": 34.0, "physics_step": stats,
+             "render_for_capture": stats, "get_obs": stats, "total_obs": stats, "obs_fps_median": 18.2},
+            {"benchmark": "isaac_sim_5.1_ascend_910b3", "hardware": {"hostname": "n", "npu_device": 0},
+             "episode_id": "t/ep0", "init_s": {"tex_lit": 1.5},
+             "results": [{"mode": "tex_lit_noshadow", "render_mode": "tex_lit", "resolution": "320x240",
+                          "latency": stats, "fps_median": 19.1}]},
             {"benchmark": "arx_x5_kunpeng_ascend_closed_loop", "hardware": {"hostname": "n", "npu_device": "0"},
              "results": [{"mode": "tex_lit", "resolution": "320x240", "scene_init_s": 1.1, "renderer_init_s": 2.2,
                           "physics_step": stats, "closed_loop_render": stats, "closed_loop_total": stats,
                           "closed_loop_fps_median": 41.0}]},
         ]
         md = cr.format_markdown_table(reports)
-        for header in ("RoboTwin 2.0", "Kunpeng+Ascend X5"):
+        for header in ("RoboTwin 2.0", "Isaac Sim 5.1", "OpenUSD offline (Ascend)", "Kunpeng+Ascend X5"):
             self.assertIn(header, md)
         with self.assertRaises(ValueError):
             cr.format_markdown_table([{"benchmark": "unknown_schema"}])

@@ -23,6 +23,7 @@ from .openai_bridge import (CONTROLLER_KEY_ENV, PROXY_PLACEHOLDER_KEY, BridgeCon
                             harness_model_patch, probe_openai_endpoint, serve_forever)
 from .review import review
 from .runner import RoundExistsError, dry_run_text, execute, plan
+from .world_icl.inference import InferenceMemory
 from .scene import load_goal, load_spec
 from .score import find_runs, score_runs
 from .start_state import save_start
@@ -125,6 +126,8 @@ def cmd_check(args) -> int:
     rows: list[tuple[str, str, str]] = []
     try:
         cfg = _cfg(args)
+        if cfg.world_icl.enabled:
+            InferenceMemory.load(cfg)
     except ConfigError as error:
         print(f"FAIL config: {error}")
         return 1
@@ -222,6 +225,7 @@ def _run_round_episodes(cfg: Config, round_dir: Path, *, dry_run: bool) -> bool:
                     reasoning_effort=cfg.controller.reasoning_effort,
                     timeout_s=cfg.controller.timeout_s,
                     trace_path=trace,
+                    **(ep.guidance.bridge_options() if ep.guidance else {}),
                 )).start()
                 bridges.append(bridge)
                 ep.harness_patch = harness_model_patch(bridge.base_url, cfg.controller.model,
@@ -400,6 +404,7 @@ def cmd_export_sft(args) -> int:
         Path(args.out),
         exclude_seeds=excluded,
         require_official_comparable=args.official_only,
+        strip_world_icl=args.strip_world_icl,
     )
     print(json.dumps(manifest, indent=1))
     return 0
@@ -480,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True, help="output SFT JSONL path")
     p.add_argument("--exclude-seeds", help="comma-separated holdout seeds to exclude")
     p.add_argument("--official-only", action="store_true", help="keep only official_comparable=true episodes")
+    p.add_argument("--strip-world-icl", action="store_true", help="remove injected World-ICL guidance and citations")
     p.set_defaults(fn=cmd_export_sft)
     p = sub.add_parser("proxy", help="run the standalone recording proxy for an OpenAI-compatible endpoint")
     p.add_argument("--upstream", help="OpenAI-compatible base URL (default: [controller].base_url)")

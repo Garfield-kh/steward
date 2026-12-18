@@ -104,3 +104,9 @@ output_dir = "runs"
 # Extra protected paths; these are added to the built-in list (steward/dsh/, steward/benchmarks/,
 # steward/src/steward/{world,scene,authoring}/), which cannot be removed.
 # protected_paths = ["steward/dsh/", "steward/benchmarks/", "steward/src/steward/world/", "steward/src/steward/scene/", "steward/src/steward/authoring/"]
+
+# Optional read-only memory for inference. Enable to use the built-in rules and cards.
+[world_icl]
+enabled = false
+# playbook_path = "playbook.json"
+# library_path = "library.json"

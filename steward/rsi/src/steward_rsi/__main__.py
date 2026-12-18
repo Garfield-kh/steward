@@ -1,4 +1,4 @@
-"""Command line: ``python -m steward_rsi {check,run,score,review,save-start,round,gate,export-sft,proxy,bench-driver}``."""
+"""Command line: ``python -m steward_rsi {check,run,score,review,save-start,round,gate,export-sft,proxy,bench-driver,rehearse,restore-world-icl}``."""
 
 from __future__ import annotations
 
@@ -23,10 +23,11 @@ from .openai_bridge import (CONTROLLER_KEY_ENV, PROXY_PLACEHOLDER_KEY, BridgeCon
                             harness_model_patch, probe_openai_endpoint, serve_forever)
 from .review import review
 from .runner import RoundExistsError, dry_run_text, execute, plan
-from .world_icl.inference import InferenceMemory
 from .scene import load_goal, load_spec
 from .score import find_runs, score_runs
 from .start_state import save_start
+from .world_icl import store
+from .world_icl.inference import InferenceMemory
 
 
 def _cfg(args) -> Config:
@@ -310,6 +311,41 @@ def cmd_round(args) -> int:
     if args.no_review:
         return 0
     _review(cfg, round_dir / "score", [round_dir])
+    if cfg.world_icl.enabled and cfg.world_icl.learn and not args.no_rehearse:
+        _rehearse(cfg, round_dir, offline=False)
+    return 0
+
+
+def _rehearse(cfg: Config, directory: Path, *, offline: bool) -> None:
+    from .world_icl.rehearse import run_world_rehearsal
+
+    store.require_learning(cfg)
+
+    def replay(subset: Config, trial: Path) -> None:
+        _run_round_episodes(subset, trial, dry_run=False)
+        _score(subset, [trial], trial / "score")
+
+    try:
+        report = run_world_rehearsal(cfg, directory, replay, provider=None if offline else _advisor(cfg))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Cannot rehearse {directory}: {exc}") from exc
+    print(f"World-ICL rehearsal report: {report}")
+
+
+def cmd_rehearse(args) -> int:
+    _rehearse(_cfg(args), Path(args.round_dir), offline=args.offline)
+    return 0
+
+
+def cmd_restore_world_icl(args) -> int:
+    cfg = _cfg(args)
+    try:
+        current = store.latest(cfg)
+        pair = InferenceMemory.revision(cfg, args.revision)
+        revision = store.publish(cfg, pair, current, {"restoredFrom": args.revision})
+    except OSError as exc:
+        raise ConfigError(f"Cannot restore World-ICL memory: {exc}") from exc
+    print(f"Restored World-ICL revision {args.revision} as revision {revision}")
     return 0
 
 
@@ -455,7 +491,16 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--dry-run", action="store_true", help="print commands and environment; start nothing")
         if name == "round":
             p.add_argument("--no-review", action="store_true", help="stop after scoring")
+            p.add_argument("--no-rehearse", action="store_true", help="skip learning after review")
         p.set_defaults(fn=fn)
+    p = sub.add_parser("rehearse", help="validate World-ICL edits on scored Dev episodes")
+    p.add_argument("round_dir", help="scored RSI round directory")
+    p.add_argument("--offline", action="store_true",
+                   help="generate edits without the advisor API. Replays still run the controller.")
+    p.set_defaults(fn=cmd_rehearse)
+    p = sub.add_parser("restore-world-icl", help="publish a prior memory pair as a new revision")
+    p.add_argument("revision", type=int, help="published revision number or 0 for configured inputs")
+    p.set_defaults(fn=cmd_restore_world_icl)
     p = sub.add_parser("score", help="score episode directories and write the funnel")
     p.add_argument("runs", nargs="+", help="a round directory or episode directories")
     p.add_argument("--out", help="output directory (default: <run>/score)")

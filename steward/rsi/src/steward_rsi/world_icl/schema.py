@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import re
 from typing import Any
@@ -209,6 +210,9 @@ class Playbook:
     def version_tag(self) -> str:
         return wicl_version_tag(self.version)
 
+    def clone(self) -> "Playbook":
+        return copy.deepcopy(self)
+
     def by_id(self) -> dict[str, PlaybookEntry]:
         return {e.id: e for e in self.entries}
 
@@ -226,6 +230,31 @@ class Playbook:
             e.id,
         ))
         return out
+
+    def next_id(self, scope: str) -> str:
+        if scope == SCOPE_GLOBAL:
+            prefix = "G"
+        elif scope.startswith("EMBODIMENT:"):
+            tag = scope.split(":", 1)[1][:3].upper()
+            prefix = f"E-{tag}"
+        elif scope.startswith("SKILL:"):
+            tag = scope.split(":", 1)[1][:3].upper()
+            prefix = f"S-{tag}"
+        else:
+            prefix = "W"
+        used = {e.id for e in self.entries}
+        for n in range(1, 1000):
+            cand = f"{prefix}-{n:02d}"
+            if cand not in used:
+                return cand
+        raise ValueError(f"exhausted entry IDs for scope {scope!r}")
+
+    def upsert(self, entry: PlaybookEntry) -> None:
+        for idx, cur in enumerate(self.entries):
+            if cur.id == entry.id:
+                self.entries[idx] = entry
+                return
+        self.entries.append(entry)
 
     def render_context(
         self,

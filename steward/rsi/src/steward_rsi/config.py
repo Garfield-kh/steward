@@ -147,11 +147,15 @@ class RunConfig:
 
 @dataclasses.dataclass(frozen=True)
 class WorldIclConfig:
-    """Opt-in inference only. Optional files replace the built-in read-only memories."""
+    """Inference reads the base files. Learning publishes separate, verified revisions."""
 
     enabled: bool = False
     playbook_path: Path | None = None
     library_path: Path | None = None
+    learn: bool = False
+    max_rehearsal_tries: int = 2
+    max_rehearsal_episodes: int = 6
+    max_rehearsal_anchors: int = 6
 
 
 @dataclasses.dataclass
@@ -373,7 +377,16 @@ def parse(data: dict, path: Path) -> Config:
     memory = _section(data, "world_icl")
     world_icl = WorldIclConfig()
     if _get(memory, "enabled", bool, False, "[world_icl]"):
+        learn = _get(memory, "learn", bool, False, "[world_icl]")
+        limits = {}
+        if learn:
+            for field in ("max_rehearsal_tries", "max_rehearsal_episodes", "max_rehearsal_anchors"):
+                value = _get(memory, field, int, getattr(world_icl, field), "[world_icl]")
+                if value < 1:
+                    raise ConfigError(f"[world_icl].{field} must be positive")
+                limits[field] = value
         world_icl = WorldIclConfig(
+            learn=learn, **limits,
             enabled=True,
             playbook_path=_path(base, _get(memory, "playbook_path", str, "", "[world_icl]")),
             library_path=_path(base, _get(memory, "library_path", str, "", "[world_icl]")),

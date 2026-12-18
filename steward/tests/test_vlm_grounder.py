@@ -1869,12 +1869,13 @@ def test_r3_lowres_retry_drawer_bounds_narrow_can_base_guard_and_top_cap(monkeyp
 
 
 def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_path):
-    """Verify wrist/hand camera VLM fallback triggers when head misses objects/prompts and observe() enforces <55s remaining budget."""
+    """Wrist fallback uses available views and live observation passes its remaining budget to VLM."""
     import steward.ego.universal_runtime as ur_mod
     from steward.ego.vlm_grounder import SomBox, VlmConfig, VlmGroundResult, VlmGrounder, VlmBoxAnnotation
 
     monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.setenv("STEWARD_VLM_TIMEOUT_S", "12.0")
     port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 256, 256, 60.0), ("fetch_hand", 256, 256, 60.0)], [])
     sam = _MockSam3Server(port.current_masks_for_rgb)
     vlm_calls: list[dict] = []
@@ -1967,8 +1968,6 @@ def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_
                 )
             assert any(px_val == 160 and "red apple" in plist for px_val, plist in rescan_cam_calls)
 
-            # Case 3: observe() passes remaining wall-time budget min(46.0, max(15.0, 52.0 - elapsed_s))
-            # and keeps VlmConfig max_tokens=8192 intact
             runtime.objects.clear()
             runtime.objects["e:obs1"] = _TrackedObject(
                 id="e:obs1", category="cup", categories={"cup": 0.8}, prompts=["cup"],
@@ -1991,7 +1990,7 @@ def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_
                 return VlmGroundResult(annotations={})
 
             def _advance_fuse(records, stamp, held_pos=None):
-                fake_clk[0] += 18.0  # Simulate 18s spent inside SAM3 + backprojection before VLM
+                fake_clk[0] += 2.0
                 return [runtime.objects["e:obs1"]]
 
             with monkeypatch.context() as mp_b:
@@ -2001,7 +2000,7 @@ def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_
                 runtime.observe({"prompts": ["cup"]})
             assert len(observed_budgets) >= 1
             b_timeout, b_max_tok = observed_budgets[0]
-            assert b_timeout is not None and 11.5 <= b_timeout <= 12.5
+            assert b_timeout == pytest.approx(7.5)
             assert b_max_tok == 8192
 
             # Case 4: VlmGrounder.ground respects explicit timeout_s retry deadline without hanging 10 retries

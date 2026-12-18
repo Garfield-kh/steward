@@ -26,10 +26,10 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image
@@ -76,7 +76,6 @@ from steward.math3d import (
     yaw_from_quat,
 )
 from steward.net import HttpError, call
-from steward.perception_services import Service
 from steward.scene.schema import Entity, Est, Link, Relation, RigidTree, SceneState, exact, pose, primitive
 from steward.viewloop import ViewLoop, ViewSettings
 
@@ -1331,14 +1330,14 @@ class DirectRobotLink:
             raise ValueError(f"Controller for {body!r} cannot drive {actual!r}; use steward ego --body {actual}")
         return ident
 
-    def sensors(self) -> dict:
-        return call("GET", f"{self.url}/sensors")
+    def sensors(self, *, timeout: float = 10.0) -> dict:
+        return call("GET", f"{self.url}/sensors", timeout=timeout)
 
     def proprioception(self) -> dict:
         return call("GET", f"{self.url}/sensors/proprioception")
 
-    def rgbd(self, camera: str | None = None) -> bytes:
-        return call("GET", f"{self.url}/sensors/rgbd" + ("" if camera is None else f"?camera={camera}"))
+    def rgbd(self, camera: str | None = None, *, timeout: float = 10.0) -> bytes:
+        return call("GET", f"{self.url}/sensors/rgbd" + ("" if camera is None else f"?camera={camera}"), timeout=timeout)
 
     def command(self, cmd: dict) -> dict | None:
         return call("POST", f"{self.url}/command", cmd)
@@ -1581,6 +1580,20 @@ class _SkillAborted(Exception):
     pass
 
 
+class _LiveObservationExpired(TimeoutError):
+    pass
+
+
+_LIVE_OPTIONAL_MIN_S = 3.5
+# Reserve time for response serialization before the 15 s tool timeout.
+_LIVE_OBSERVATION_BUDGET_S = 10.5
+
+
+def _check_live_observation_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _LiveObservationExpired
+
+
 class _SkillBudgetExceeded(Exception):
     def __init__(
         self,
@@ -1728,7 +1741,12 @@ class UniversalEgoRuntime:
         self.version: int = 0
 
         self._lock = threading.RLock()
+        self._input_lock = threading.Lock()
+        self._live_refresh_lock = threading.Lock()
         self._motion_lock = threading.RLock()
+        self._snap_lock = threading.Lock()
+        self._read_snapshots: dict[tuple[str, str], dict] = {}
+        self._live_worker: threading.Thread | None = None
         self._next_eid = itertools.count(1)
         self._next_rcpt = itertools.count(1)
         self._next_job = itertools.count(1)
@@ -1879,10 +1897,32 @@ class UniversalEgoRuntime:
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=2.0)
 
+        live = self._live_worker
+        if live is not None and live.is_alive() and live is not threading.current_thread():
+            live.join(timeout=2.0)
+
+    def read_status(self, route: str, job_id: str, read: Callable[[], dict]) -> dict:
+        """Return the last successful response for this route and job if a motion holds the state lock."""
+        key = (route, job_id)
+        if not self._lock.acquire(timeout=0.05):
+            with self._snap_lock:
+                snapshot = self._read_snapshots.get(key)
+            if snapshot is None:
+                raise HttpError(503, "Ego is busy and no status snapshot is available yet")
+            return {**copy.deepcopy(snapshot), "snapshotBusy": True}
+        try:
+            response = read()
+            snapshot = copy.deepcopy(response)
+            with self._snap_lock:
+                self._read_snapshots[key] = snapshot
+            return response
+        finally:
+            self._lock.release()
+
     def apply(self, request: dict, fn, at: float | None = None, then: float | None = None):
         """Record API mutation requests identically to EgoRuntime without forcing idle clock ticks."""
         res = fn()
-        with self._lock:
+        with self._input_lock:
             self.inputs.append({
                 "t": float(self.stamp if at is None else at),
                 "method": request.get("method"),
@@ -2639,6 +2679,7 @@ class UniversalEgoRuntime:
         chunk_idx: int = 0,
         *,
         abort_on_stop: bool = False,
+        live_deadline: float | None = None,
     ) -> list[tuple[str, float, np.ndarray]]:
         urls, _ = self._ordered_sam_urls(client, chunk_idx)
         if not urls:
@@ -2649,30 +2690,28 @@ class UniversalEgoRuntime:
         last_exc: Exception | None = None
         for base in urls:
             self._check_stop(abort_on_stop)
+            _check_live_observation_deadline(live_deadline)
             try:
                 if use_per_url_client:
-                    single_svc = Service(
-                        name=svc.name,
-                        title=svc.title,
-                        kind=svc.kind,
-                        urls=(base,),
-                        docs=svc.docs,
-                        health=svc.health,
-                        timeout_s=svc.timeout_s,
-                        endpoints=svc.endpoints,
-                    )
-                    dets = Sam3Client(single_svc).segment(png, chunk, threshold)
+                    timeout_s = svc.timeout_s
+                    if live_deadline is not None:
+                        timeout_s = min(timeout_s, max(0.1, live_deadline - time.monotonic()))
+                    single_svc = replace(svc, urls=(base,), timeout_s=timeout_s)
+                    single_client = Sam3Client(single_svc)
+                    dets = single_client.segment(png, chunk, threshold, retry=live_deadline is None)
                 else:
                     client._base = base
                     dets = client.segment(png, chunk, threshold)
+                _check_live_observation_deadline(live_deadline)
                 with self._lock:
                     self._sam_url_fails[base] = 0
                     if hasattr(client, "_base"):
                         client._base = base
                 return dets
-            except (_SkillAborted, _EpisodeEnded):
+            except (_SkillAborted, _EpisodeEnded, _LiveObservationExpired):
                 raise
             except Exception as exc:  # noqa: BLE001 - failover across SAM3 URLs on 5xx / connection errors
+                _check_live_observation_deadline(live_deadline)
                 last_exc = exc
                 with self._lock:
                     self._sam_url_fails[base] = self._sam_url_fails.get(base, 0) + 1
@@ -2695,9 +2734,11 @@ class UniversalEgoRuntime:
         *,
         upscale_small: bool = True,
         abort_on_stop: bool = False,
+        live_deadline: float | None = None,
     ) -> list[tuple[str, float, np.ndarray]]:
         """Run SAM 3 on ``rgb`` with small prompt chunks (<=8) and multi-URL failover."""
         self._check_stop(abort_on_stop)
+        _check_live_observation_deadline(live_deadline)
         client = self._sam_client()
         if client is None or not prompts:
             return []
@@ -2731,15 +2772,21 @@ class UniversalEgoRuntime:
         raw_dets: list[tuple[str, float, np.ndarray]] = []
 
         _, n_healthy = self._ordered_sam_urls(client, 0)
+
+        def segment_chunk(idx: int, chunk: list[str]) -> list[tuple[str, float, np.ndarray]]:
+            _check_live_observation_deadline(live_deadline)
+            kwargs = {"live_deadline": live_deadline} if live_deadline is not None else {}
+            dets = self._segment_with_failover(client, png, chunk, threshold, idx, abort_on_stop=abort_on_stop, **kwargs)
+            _check_live_observation_deadline(live_deadline)
+            return dets
+
         # Never hammer one single SAM3 process with parallel prompt batches (causes VRAM OOM spikes).
         workers = 1 if n_healthy <= 1 or len(chunks) <= 1 else min(n_healthy, len(chunks))
         start_idx = 0
         if workers > 1 and not self._sam_url_fails:
             # Probe chunk 0 first on cold failover pool so dead/5xx URLs are deprioritized before fan-out.
             self._check_stop(abort_on_stop)
-            raw_dets.extend(
-                self._segment_with_failover(client, png, chunks[0], threshold, 0, abort_on_stop=abort_on_stop)
-            )
+            raw_dets.extend(segment_chunk(0, chunks[0]))
             start_idx = 1
             _, n_healthy = self._ordered_sam_urls(client, 0)
             workers = 1 if n_healthy <= 1 or (len(chunks) - start_idx) <= 1 else min(n_healthy, len(chunks) - start_idx)
@@ -2748,21 +2795,14 @@ class UniversalEgoRuntime:
             if workers <= 1:
                 for idx, chunk in rem_chunks:
                     self._check_stop(abort_on_stop)
-                    raw_dets.extend(
-                        self._segment_with_failover(client, png, chunk, threshold, idx, abort_on_stop=abort_on_stop)
-                    )
+                    raw_dets.extend(segment_chunk(idx, chunk))
             else:
                 pool = ThreadPoolExecutor(max_workers=workers)
                 try:
-                    for chunk_res in pool.map(
-                        lambda item: self._segment_with_failover(
-                            client, png, item[1], threshold, item[0], abort_on_stop=abort_on_stop
-                        ),
-                        rem_chunks,
-                    ):
+                    for chunk_res in pool.map(lambda item: segment_chunk(*item), rem_chunks):
                         self._check_stop(abort_on_stop)
                         raw_dets.extend(chunk_res)
-                except _SkillAborted:
+                except BaseException:
                     pool.shutdown(wait=False, cancel_futures=True)
                     raise
                 else:
@@ -2802,6 +2842,7 @@ class UniversalEgoRuntime:
         *,
         target_px: int = 480,
         abort_on_stop: bool = False,
+        live_deadline: float | None = None,
     ) -> list[tuple[str, float, np.ndarray]]:
         """Crop ``rgb[wy0:wy1, wx0:wx1]``, upscale, segment via SAM 3, and remap masks to full size."""
         self._check_stop(abort_on_stop)
@@ -2818,7 +2859,8 @@ class UniversalEgoRuntime:
             resized = crop_rgb
         out: list[tuple[str, float, np.ndarray]] = []
         for p_txt, sc, sub_mask in self._run_sam3_chunked(
-            resized, prompts_req, threshold, upscale_small=False, abort_on_stop=abort_on_stop
+            resized, prompts_req, threshold, upscale_small=False, abort_on_stop=abort_on_stop,
+            **({"live_deadline": live_deadline} if live_deadline is not None else {}),
         ):
             if (wy1 - wy0, wx1 - wx0) != sub_mask.shape[:2]:
                 small_m = np.asarray(
@@ -2845,6 +2887,7 @@ class UniversalEgoRuntime:
         threshold: float,
         *,
         abort_on_stop: bool = False,
+        live_deadline: float | None = None,
     ) -> list[tuple[str, float, np.ndarray]]:
         """Enlarge detected support/panel regions and segment missed small objects or controls."""
         self._check_stop(abort_on_stop)
@@ -2906,7 +2949,7 @@ class UniversalEgoRuntime:
                 out.extend(
                     self._run_sam3_roi_crop(
                         rgb, wy0, wy1, wx0, wx1, ask, crop_thresh,
-                        target_px=target_px, abort_on_stop=abort_on_stop,
+                        target_px=target_px, abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                     )
                 )
 
@@ -2926,6 +2969,7 @@ class UniversalEgoRuntime:
                 min(threshold, 0.20),
                 target_px=target_px,
                 abort_on_stop=abort_on_stop,
+                live_deadline=live_deadline,
             )
             cp_masks = [m for p_t, _, m in p_dets if _prompt_to_category(p_t, vocab) == "control_panel" and int(m.sum()) >= 100]
             cp_box: tuple[int, int, int, int] | None = None
@@ -4146,10 +4190,12 @@ class UniversalEgoRuntime:
         threshold: float,
         allow_rescan: bool = True,
         deadline_t0: float | None = None,
+        live_deadline: float | None = None,
         abort_on_stop: bool = False,
     ) -> list[_TrackedObject]:
         """Run cached Set-of-Mark VLM grounding on ambiguous/multi-object scenes."""
         self._check_stop(abort_on_stop)
+        _check_live_observation_deadline(live_deadline)
         vlm_cfg = VlmConfig.from_env()
         if not vlm_cfg.enabled or not cam_frames:
             return []
@@ -4164,12 +4210,14 @@ class UniversalEgoRuntime:
         vlm_deadline = now_m + vlm_budget_s
         if deadline_t0 is not None:
             vlm_deadline = min(vlm_deadline, float(deadline_t0) + max(42.0, vlm_budget_s + 12.0))
+        if live_deadline is not None:
+            vlm_deadline = min(vlm_deadline, live_deadline)
 
         def _remaining_vlm_budget_s() -> float:
             return vlm_deadline - time.monotonic()
 
-        def _has_observe_budget(min_rem_s: float = 4.0) -> bool:
-            return _remaining_vlm_budget_s() >= min_rem_s
+        def _has_observe_budget() -> bool:
+            return _remaining_vlm_budget_s() >= (_LIVE_OPTIONAL_MIN_S if live_deadline is not None else 15.0)
 
         with self._lock:
             candidates = [
@@ -4726,11 +4774,12 @@ class UniversalEgoRuntime:
             if self._vlm_fail_keys.get(fail_key, 0) >= 2:
                 return None
             rem_s = _remaining_vlm_budget_s()
-            if not is_primary_call and rem_s < 4.0:
+            min_secondary_s = _LIVE_OPTIONAL_MIN_S if live_deadline is not None else 4.0
+            if not is_primary_call and rem_s < min_secondary_s:
                 return None
-            if is_primary_call and rem_s <= 2.0:
+            if is_primary_call and rem_s <= (3.0 if live_deadline is not None else 2.0):
                 return None
-            budget_s = min(float(vlm_cfg.timeout_s), max(2.0, rem_s))
+            budget_s = max(2.0, min(float(vlm_cfg.timeout_s), rem_s - (1.0 if live_deadline is not None else 0.0)))
             call_cfg = replace(vlm_cfg, timeout_s=budget_s)
             raw_mb = os.environ.get("STEWARD_VLM_MAX_BOXES", "").strip()
             raw_mc = os.environ.get("STEWARD_VLM_MAX_CROPS", "").strip()
@@ -4754,6 +4803,7 @@ class UniversalEgoRuntime:
                 crop_rot_by_id=prim_crop_rots or None,
                 **ground_kw,
             )
+            _check_live_observation_deadline(live_deadline)
             if v_res.error or (not v_res.annotations and not v_res.missing_prompts):
                 self._vlm_fail_keys[fail_key] = self._vlm_fail_keys.get(fail_key, 0) + 1
             else:
@@ -4884,7 +4934,7 @@ class UniversalEgoRuntime:
         primary_batch = ranked_primary[:primary_cap]
         res = _ground_camera_batch(cam_id, rgb_c, primary_batch, use_closeup=True, is_primary_call=True)
         primary_grounded = len(res.annotations) if (res is not None and getattr(res, "annotations", None)) else 0
-        if res is None and (len(cam_views) < 2 or not _has_observe_budget(15.0)):
+        if res is None and (len(cam_views) < 2 or not _has_observe_budget()):
             return []
 
         merged_missing: list[str] = list(res.missing_prompts) if res is not None else []
@@ -4892,7 +4942,7 @@ class UniversalEgoRuntime:
 
         # Batch 2 on primary camera when >primary_cap unverified objects are present (e.g. crowded kitchen counters/doors)
         unverified_rem = [it for it in ranked_primary[primary_cap:] if not it[0].vlm_verified]
-        if allow_rescan and res is not None and unverified_rem and _has_observe_budget(15.0):
+        if allow_rescan and res is not None and unverified_rem and _has_observe_budget():
             batch2 = unverified_rem[:primary_cap]
             covered_ids.update(obj.id for obj, _ in batch2)
             res2 = _ground_camera_batch(cam_id, rgb_c, batch2, use_closeup=True)
@@ -4906,7 +4956,7 @@ class UniversalEgoRuntime:
         # Secondary overview/front/angle camera fallback:
         # 1) Always attempt when primary grounded 0 objects (e.g. top-down overhead view on dual-arm/tabletop robots)
         # 2) Also check when allow_rescan is True and large/foreground unverified objects were unseen on primary
-        if (allow_rescan or primary_grounded == 0) and len(cam_views) >= 2 and _has_observe_budget(15.0):
+        if (allow_rescan or primary_grounded == 0) and len(cam_views) >= 2 and _has_observe_budget():
             for _, sec_cid, sec_rgb, sec_pairs in cam_views[1:]:
                 if _is_wrist_cam(sec_cid):
                     continue
@@ -4977,7 +5027,7 @@ class UniversalEgoRuntime:
                         if getattr(res_sec, "annotations", None):
                             primary_grounded += len(res_sec.annotations)
                             break
-                    if primary_grounded > 0 or not _has_observe_budget(15.0):
+                    if primary_grounded > 0 or not _has_observe_budget():
                         break
 
         # Wrist/hand camera fallback VLM grounding when non-wrist cameras found 0 targets or a requested prompt is still missing
@@ -4999,7 +5049,7 @@ class UniversalEgoRuntime:
             (allow_rescan or primary_grounded == 0)
             and len(cam_views) >= 2
             and (not non_wrist_fg_objs or primary_grounded == 0 or still_missing_req or bool(merged_missing))
-            and _has_observe_budget(15.0)
+            and _has_observe_budget()
         ):
             for _, w_cid, w_rgb, w_pairs in cam_views[1:]:
                 if not _is_wrist_cam(w_cid):
@@ -5206,7 +5256,7 @@ class UniversalEgoRuntime:
 
         # Dedicated door-state pass when 2+ fridge-sized doors exist without an open/closed distinction
         has_fridge_req_top = any(w in p.lower() for p in requested_prompts for w in ("fridge", "refrigerator", "freezer"))
-        if allow_rescan and has_fridge_req_top and _has_observe_budget(15.0):
+        if allow_rescan and has_fridge_req_top and _has_observe_budget():
             fridge_carcs = [
                 o for o in cur_objs
                 if o.category in ("refrigerator", "fridge")
@@ -5250,7 +5300,7 @@ class UniversalEgoRuntime:
 
         # Uncrowded compact-tabletop VLM retry when a requested graspable object was unverified or misclassified in a crowded batch
         non_grasp_toks = {"cabinet", "drawer", "fridge", "refrigerator", "freezer", "door", "counter", "shelf", "microwave", "button", "switch"}
-        if allow_rescan and _has_observe_budget(15.0) and any(
+        if allow_rescan and _has_observe_budget() and any(
             not _has_prompt_match(p) and not (set(_tokens(p)) & non_grasp_toks)
             for p in requested_prompts
         ):
@@ -5343,7 +5393,7 @@ class UniversalEgoRuntime:
             and self._sam_client() is not None
             and bool(rescan_cams)
             and rescan_sig not in self._vlm_rescan_sigs
-            and _has_observe_budget(15.0)
+            and _has_observe_budget()
         )
         if should_rescan:
             if len(self._vlm_rescan_sigs) >= 64:
@@ -5357,7 +5407,7 @@ class UniversalEgoRuntime:
                     self._dynamic_prompts.append(p)
             for scan_cid in rescan_cams:
                 self._check_stop(abort_on_stop)
-                if not _has_observe_budget(15.0):
+                if not _has_observe_budget():
                     break
                 rgbd_c = self._last_rgbd[scan_cid]
                 header_c = rgbd_c.get("header") or {}
@@ -5366,13 +5416,14 @@ class UniversalEgoRuntime:
                 held_pos = self._tcp_map_pos(header_c) if self.held_id else None
                 try:
                     new_dets = self._run_sam3_chunked(
-                        rgbd_c["rgb"], ask, min(threshold, 0.18), abort_on_stop=abort_on_stop
+                        rgbd_c["rgb"], ask, min(threshold, 0.18),
+                        abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                     )
-                except _SkillAborted:
+                except (_SkillAborted, _LiveObservationExpired):
                     raise
                 except Exception:
                     new_dets = []
-                if not new_dets:
+                if not new_dets and _has_observe_budget():
                     # Generic visual fallback when an open-vocab proper noun (e.g. character/brand name) misses SAM 3
                     generic_ask = ["action figure", "toy", "figure", "sphere", "ball", "circle", "dot", "disc", "marker", "ring", "bottle", "can", "cup", "bowl", "box"]
                     for gp in generic_ask:
@@ -5380,9 +5431,10 @@ class UniversalEgoRuntime:
                             vocab[gp] = _prompt_to_category(gp, vocab)
                     try:
                         new_dets = self._run_sam3_chunked(
-                            rgbd_c["rgb"], generic_ask, min(threshold, 0.14), abort_on_stop=abort_on_stop
+                            rgbd_c["rgb"], generic_ask, min(threshold, 0.14),
+                            abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                         )
-                    except _SkillAborted:
+                    except (_SkillAborted, _LiveObservationExpired):
                         raise
                     except Exception:
                         new_dets = []
@@ -5421,7 +5473,7 @@ class UniversalEgoRuntime:
                         )
                         extra_added.extend(added_here)
                         unverified_extra = [o for o in added_here if not o.vlm_verified]
-                        if unverified_extra and scan_cid in cam_frames and _has_observe_budget(15.0):
+                        if unverified_extra and scan_cid in cam_frames and _has_observe_budget():
                             self._apply_vlm_grounding(
                                 {scan_cid: cam_frames[scan_cid]},
                                 unverified_extra,
@@ -5430,6 +5482,7 @@ class UniversalEgoRuntime:
                                 threshold=threshold,
                                 allow_rescan=False,
                                 deadline_t0=vlm_t0,
+                                live_deadline=live_deadline,
                                 abort_on_stop=abort_on_stop,
                             )
                         with self._lock:
@@ -5477,15 +5530,28 @@ class UniversalEgoRuntime:
         run_crops: bool = True,
         run_vlm: bool = True,
         deadline_t0: float | None = None,
+        live_deadline: float | None = None,
         abort_on_stop: bool = False,
     ) -> dict:
         """Pull live sensors + RGB-D, run chunked SAM 3 + backprojection, promote immediately."""
         self._check_stop(abort_on_stop)
         if deadline_t0 is None:
             deadline_t0 = time.monotonic()
+
+        def optional_pass_has_time() -> bool:
+            return live_deadline is None or live_deadline - time.monotonic() >= _LIVE_OPTIONAL_MIN_S
+
+        def sensor_timeout_kwargs() -> dict[str, float]:
+            _check_live_observation_deadline(live_deadline)
+            if live_deadline is not None and isinstance(self.link, DirectRobotLink):
+                return {"timeout": min(10.0, max(0.1, live_deadline - time.monotonic()))}
+            return {}
+
+        _check_live_observation_deadline(live_deadline)
         if not callable(getattr(self.link, "sensors", None)):
             return {"t": self.stamp, "visible": [], "objects": []}
-        frame = self.link.sensors()
+        frame = self.link.sensors(**sensor_timeout_kwargs())
+        _check_live_observation_deadline(live_deadline)
         self._check_stop(abort_on_stop)
         self._ingest_header(frame)
         stamp = float(frame.get("stamp", self.stamp))
@@ -5508,7 +5574,8 @@ class UniversalEgoRuntime:
         if frame.get("imaging") == "rgbd":
             for cam_id in cameras:
                 self._check_stop(abort_on_stop)
-                raw_blob = self.link.rgbd(cam_id)
+                raw_blob = self.link.rgbd(cam_id, **sensor_timeout_kwargs())
+                _check_live_observation_deadline(live_deadline)
                 self._check_stop(abort_on_stop)
                 rgbd = decode_rgbd(raw_blob)
                 header = rgbd.get("header") or frame
@@ -5521,7 +5588,7 @@ class UniversalEgoRuntime:
                 if save_images and self.out_dir is not None:
                     self.out_dir.mkdir(parents=True, exist_ok=True)
                     img_path = self.out_dir / f"observe-{stamp:.2f}-{cam_id}.png"
-                    if callable(getattr(self.link, "camera_png", None)):
+                    if live_deadline is None and callable(getattr(self.link, "camera_png", None)):
                         try:
                             img_path.write_bytes(self.link.camera_png(camera=cam_id))
                         except Exception:
@@ -5543,13 +5610,9 @@ class UniversalEgoRuntime:
                 elif self._sam_client() is not None:
                     self.perception_mode = "rgbd-segmenter"
                     dets = self._run_sam3_chunked(
-                        rgbd["rgb"], prompts, threshold, abort_on_stop=abort_on_stop
+                        rgbd["rgb"], prompts, threshold, abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                     )
-                    has_panel_app = any(_prompt_to_category(p, vocab) in _PANEL_APPLIANCE_CATS for p, _, _ in dets)
-                    found_cats_det = {_prompt_to_category(p, vocab) for p, _, _ in dets}
-                    req_vlm = self._vlm_requested_prompts(extra)
-                    has_missing_req = any(_prompt_to_category(p, vocab) not in found_cats_det for p in req_vlm)
-                    if run_crops and (
+                    if run_crops and optional_pass_has_time() and (
                         extra
                         or (has_missing_req and min(rgbd["rgb"].shape[:2]) <= 160)
                         or getattr(getattr(self.segmenter, "config", None), "crop_prompts", None)
@@ -5557,7 +5620,7 @@ class UniversalEgoRuntime:
                     ):
                         crop_dets = self._crop_small_object_pass(
                             rgbd["rgb"], rgbd["depth"], dets, vocab, extra, threshold,
-                            abort_on_stop=abort_on_stop,
+                            abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                         )
                         dets.extend(crop_dets)
                     clustered = self._merge_camera_detections(dets, vocab)
@@ -5630,15 +5693,17 @@ class UniversalEgoRuntime:
                                     _seen_fb.add(_gen)
                                     _color_fb.append(_gen)
                     _fb_dets: list[tuple[str, float, np.ndarray]] = []
-                    if _color_fb:
+                    if _color_fb and optional_pass_has_time():
                         _fb_dets = self._run_sam3_chunked(
-                            rgbd["rgb"], _color_fb[:8], threshold, abort_on_stop=abort_on_stop
+                            rgbd["rgb"], _color_fb[:8], threshold,
+                            abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                         )
-                    if not _fb_dets:
+                    if not _fb_dets and optional_pass_has_time():
                         _shape_fb = [s for s in ("block", "bar", "cylinder", "box", "cube") if s not in _seen_fb]
                         if _shape_fb:
                             _fb_dets = self._run_sam3_chunked(
-                                rgbd["rgb"], _shape_fb[:8], max(0.25, threshold - 0.15), abort_on_stop=abort_on_stop
+                                rgbd["rgb"], _shape_fb[:8], max(0.25, threshold - 0.15),
+                                abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                             )
                     if _fb_dets:
                         _ingest_clustered(self._merge_camera_detections(_fb_dets, vocab))
@@ -5678,9 +5743,11 @@ class UniversalEgoRuntime:
                 })
 
         self._check_stop(abort_on_stop)
+        _check_live_observation_deadline(live_deadline)
         promoted = self._fuse_frame_instances(records, stamp, held_pos=held_pos)
         if run_vlm and cam_frames:
             self._check_stop(abort_on_stop)
+            _check_live_observation_deadline(live_deadline)
             extra_vlm = self._apply_vlm_grounding(
                 cam_frames,
                 promoted,
@@ -5688,10 +5755,12 @@ class UniversalEgoRuntime:
                 vocab,
                 threshold=threshold,
                 deadline_t0=deadline_t0,
+                live_deadline=live_deadline,
                 abort_on_stop=abort_on_stop,
             )
             if extra_vlm:
                 promoted.extend(extra_vlm)
+        _check_live_observation_deadline(live_deadline)
         # Demote unverified low-confidence tabletop-container phantoms whose center lies underneath a main counter
         with self._lock:
             sup_zs_p = [
@@ -6290,14 +6359,24 @@ class UniversalEgoRuntime:
         n = len(front_peers)
         return side, {item[0].id: round((n - 1 - idx) / max(1, n - 1), 3) for idx, item in enumerate(front_peers)}
 
-    def query(self, category: str | None = None, near: str | None = None, radius: float | None = None) -> list[dict]:
-        if category is not None and isinstance(category, str) and category.strip():
-            with self._lock:
-                pre_hits = [o for o in self.objects.values() if self._matches_category(o, category) > 0.05]
-            if not pre_hits and self._sam_client() is not None:
-                self._refresh_perception(extra_prompts=[category.strip()])
+    def query(
+        self, category: str | None = None, near: str | None = None, radius: float | None = None,
+    ) -> list[dict]:
+        """Find tracked objects and bound any targeted refresh by the live observation budget."""
+        deadline_t0 = time.monotonic()
+        if isinstance(category, str) and category.strip():
+            if not self._lock.acquire(timeout=0.05):
+                raise HttpError(503, "Ego is busy, retry the query")
+            try:
+                has_match = any(self._matches_category(o, category) > 0.05 for o in self.objects.values())
+            finally:
+                self._lock.release()
+            if not has_match and self._sam_client() is not None:
+                self._refresh_live(deadline_t0, extra_prompts=[category.strip()])
 
-        with self._lock:
+        if not self._lock.acquire(timeout=0.05):
+            raise HttpError(503, "Ego is busy, retry the query")
+        try:
             objs = list(self.objects.values())
             origin = None
             if near is not None:
@@ -6329,8 +6408,52 @@ class UniversalEgoRuntime:
             scored.sort(key=lambda item: (item[0], item[1]))
             out = [self._obj_to_summary(o, self.stamp) for _, _, o in scored]
             return self._assign_roles(out)
+        finally:
+            self._lock.release()
+
+    def _refresh_live(
+        self, deadline_t0: float, **kwargs: Any,
+    ) -> tuple[dict | None, str | None]:
+        """Wait for one live refresh at a time and report when the caller must use tracked objects."""
+        deadline = deadline_t0 + _LIVE_OBSERVATION_BUDGET_S
+        now = time.monotonic()
+        if now >= deadline:
+            return None, "budgetExceeded"
+        if not self._live_refresh_lock.acquire(blocking=False):
+            return None, "busy"
+        result: Future[dict] = Future()
+
+        def refresh() -> None:
+            try:
+                try:
+                    _check_live_observation_deadline(deadline)
+                    observation = self._refresh_perception(deadline_t0=deadline_t0, live_deadline=deadline, **kwargs)
+                finally:
+                    self._live_refresh_lock.release()
+            except BaseException as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(observation)
+
+        worker = threading.Thread(target=refresh, name="ego-live-perception", daemon=True)
+        self._live_worker = worker
+        try:
+            worker.start()
+        except BaseException:
+            self._live_refresh_lock.release()
+            raise
+        try:
+            observation = result.result(timeout=max(0.0, deadline - time.monotonic()))
+            _check_live_observation_deadline(deadline)
+            return observation, None
+        except TimeoutError:
+            return None, "budgetExceeded"
 
     def observe(self, request: dict | None = None) -> dict:
+        """Refresh within the live observation budget.
+
+        When fresh perception is unavailable, return tracked objects and a ``perceptionStatus``.
+        """
         t0 = time.monotonic()
         req = request if isinstance(request, dict) else {}
         extra: list[str] = []
@@ -6343,15 +6466,18 @@ class UniversalEgoRuntime:
             val = req.get(key)
             if isinstance(val, str) and val.strip():
                 extra.append(val.strip())
-        res = self._refresh_perception(
-            extra_prompts=extra or None, force=True, save_images=True, deadline_t0=t0
+        res, status = self._refresh_live(
+            t0, extra_prompts=extra or None, force=True, save_images=True,
         )
-        with self._lock:
-            no_objects = len(self.objects) == 0
-        obs_objs = res.get("objects")
-        if obs_objs is not None:
-            no_objects = no_objects or len(obs_objs) == 0
-        if no_objects:
+        if res is None:
+            objects = []
+            if self._lock.acquire(blocking=False):
+                try:
+                    objects = self._assign_roles([self._obj_to_summary(o, self.stamp) for o in self.objects.values()])
+                finally:
+                    self._lock.release()
+            res = {"t": round(self.stamp, 3), "visible": [], "objects": objects, "perceptionStatus": status}
+        if not res.get("objects") and not status:
             hint = self._atomic_api_hint()
             if hint is not None:
                 res["atomicApi"] = hint
@@ -6388,6 +6514,8 @@ class UniversalEgoRuntime:
         return summary_objs, evidence, prompt_words
 
     def candidates(self, request: dict) -> dict:
+        """Rank tracked objects, with a bounded live refresh for new prompts."""
+        deadline_t0 = time.monotonic()
         name = request.get("name")
         size = request.get("size")
         exclude = request.get("exclude")
@@ -6406,14 +6534,27 @@ class UniversalEgoRuntime:
         ask: list[str] = []
         if isinstance(prompts_in, list):
             ask.extend(str(p).strip() for p in prompts_in if isinstance(p, str) and p.strip())
-        if name:
-            with self._lock:
-                has_match = any(self._matches_category(o, name) > 0.2 for o in self.objects.values())
-            if not has_match:
-                ask.append(name.strip())
-        if ask and self._sam_client() is not None:
-            self._refresh_perception(extra_prompts=ask)
+        status = None
+        if (name or ask) and self._sam_client() is not None:
+            if not self._lock.acquire(timeout=0.05):
+                return {"candidates": [], "perceptionStatus": "busy"}
+            try:
+                if name and not any(self._matches_category(o, name) > 0.2 for o in self.objects.values()):
+                    ask.append(name.strip())
+            finally:
+                self._lock.release()
+            if ask:
+                _, status = self._refresh_live(deadline_t0, extra_prompts=ask)
+        if not self._lock.acquire(timeout=0.05):
+            return {"candidates": [], "perceptionStatus": status or "busy"}
+        try:
+            cands = self._rank_candidates(name, size, exclude or (), limit)
+        finally:
+            self._lock.release()
+        return {"candidates": cands, **({"perceptionStatus": status} if status else {})}
 
+    def _rank_candidates(self, name: str | None, size: list[float] | None,
+                         exclude: list[str] | tuple[str, ...], limit: int | None) -> list[dict]:
         objs, evidence, words = self._naming_tables()
         cands = reflection.candidates(objs, evidence, words, reflection.ReflectionConfig(),
                                       name, size, exclude or (), limit)
@@ -6485,7 +6626,7 @@ class UniversalEgoRuntime:
                 cands.sort(key=lambda c: -float(c.get("score", 0.0)))
                 if limit is not None:
                     cands = cands[:limit]
-        return {"candidates": cands}
+        return cands
 
     def reflect(self, failure: dict) -> dict:
         if failure.get("arguments") is not None and not isinstance(failure["arguments"], dict):

@@ -117,6 +117,10 @@ _CONTAINER_CATS = frozenset({
     "drawer", "hoop", "vase", "plate", "ramekin", "kettle",
 })
 _STRUCTURAL_CATS = frozenset({"wall", "floor", "ceiling", "room", "background"})
+_APPLIANCE_CAVITY_CATS = frozenset({"microwave", "oven", "fridge", "refrigerator", "toaster_oven"})
+_VERTICAL_RANK_WORDS = {
+    "top": "top", "upper": "top", "middle": "middle", "mid": "middle", "bottom": "bottom", "lower": "bottom",
+}
 _BG_ARCHITECTURAL_CATS = frozenset({
     "wall_tile", "tile", "backsplash", "window", "kickplate",
     "baseboard", "trim", "molding", "floor_tile",
@@ -154,6 +158,10 @@ _VLM_ROBOT_PART_CATS = frozenset({
     "robot", "arm", "gripper", "robot_base", "robot_gripper", "robot_arm", "robot_mount",
 })
 _VLM_ROBOT_PART_SUBSTRS = ("robot_base", "robot_gripper", "robot_arm", "robot_mount", "gripper")
+_GENERIC_VLM_LABELS = GENERIC_AMBIGUOUS_CATEGORIES | {"carton", "packet", "container", "item", "food"}
+_GENERIC_TARGET_PROMPTS = _GENERIC_VLM_LABELS | _SUPPORT_CATS | _STRUCTURAL_CATS | {"basket", "robot"}
+_TARGET_SCAN_COOLDOWN_S = 15.0
+_VLM_FOCUS_EXCLUDED_CATS = _STRUCTURAL_CATS | _SUPPORT_CATS | _OPENABLE_CATS | _BG_ARCHITECTURAL_CATS
 _FLAT_REJECT_VLM_TOKENS = frozenset({
     "bowl", "ramekin", "cup", "mug", "can", "soup", "bottle", "carton", "jar", "pot", "kettle", "basket", "bin",
     "juice", "milk", "sauce", "soda",
@@ -471,7 +479,7 @@ def _color_name(rgb: np.ndarray, invalid_frac: float = 0.0) -> str:
     if invalid_frac > 0.15 and hi > 0.55 and (hi - lo) / max(hi, 1e-6) < 0.25:
         return "clear"
     if (hi - lo) / max(hi, 1e-6) < 0.18:
-        return "black" if hi < 0.20 else "gray" if hi < 0.55 else "white"
+        return "black" if float(arr.mean()) < 65 / 255 else "gray" if hi < 0.55 else "white"
     best, best_d = "gray", math.inf
     for name, ref in _CHROMATIC.items():
         ref_arr = np.asarray(ref, float)
@@ -1568,12 +1576,15 @@ class _TrackedObject:
     screw_holes: list[dict] | None = None
     notes: str | None = None
     vlm_verified: bool = False
+    vlm_focused: bool = False
     vlm_label: str | None = None
     vlm_camera: str = ""
     manual_label: bool = False
     front_normal: tuple[float, float] | None = None
     handle_z: float | None = None
     cam_bboxes: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
+    sam_prompt_scores: dict[str, float] = field(default_factory=dict)
+    observed_color: str | None = None
 
 
 class _SkillAborted(Exception):
@@ -1626,6 +1637,16 @@ def _tokens(text: str) -> list[str]:
     return [t for t in re.split(r"[\s_\-]+", str(text).strip().lower()) if t]
 
 
+def _conflicts_with_observed_color(obj: _TrackedObject, label: str) -> bool:
+    """Check explicit chromatic label colors against a confident chromatic observation."""
+    observed = (obj.observed_color or obj.color).strip().lower()
+    if obj.confidence < 0.70 or observed not in _CHROMATIC:
+        return False
+    words = set(re.findall(r"[a-z]+", label.lower()))
+    colors = words & _CHROMATIC.keys()
+    return bool(colors and observed not in colors)
+
+
 def _prompt_to_category(prompt: str, vocab: dict[str, str]) -> str:
     clean = str(prompt).strip()
     if clean in vocab:
@@ -1638,6 +1659,22 @@ def _prompt_to_category(prompt: str, vocab: dict[str, str]) -> str:
     if toks and toks[-1] == "seen" and len(toks) > 1:
         toks = toks[:-1]
     return "_".join(toks) if toks else "object"
+
+
+def _specific_prompt_keys(prompt: str, vocab: dict[str, str]) -> set[str]:
+    """Match literal prompts and specific vocabulary aliases, excluding bare categories."""
+    literal = "_".join(_tokens(prompt))
+    if not literal or literal in _GENERIC_TARGET_PROMPTS:
+        return set()
+    canonical = "_".join(_tokens(_prompt_to_category(prompt, vocab)))
+    return {literal, canonical} - _GENERIC_TARGET_PROMPTS
+
+
+def _direct_prompt_score(scores: dict[str, float], keys: set[str], vocab: dict[str, str]) -> float:
+    return max(
+        (score for prompt, score in scores.items() if keys & _specific_prompt_keys(prompt, vocab)),
+        default=0.0,
+    )
 
 
 def _expand_request_prompts(raw: list[str], vocab: dict[str, str]) -> list[str]:
@@ -1743,6 +1780,7 @@ class UniversalEgoRuntime:
         self._lock = threading.RLock()
         self._input_lock = threading.Lock()
         self._live_refresh_lock = threading.Lock()
+        self._target_scan_attempts: dict[str, float] = {}
         self._motion_lock = threading.RLock()
         self._snap_lock = threading.Lock()
         self._read_snapshots: dict[tuple[str, str], dict] = {}
@@ -3130,6 +3168,8 @@ class UniversalEgoRuntime:
         rng: float,
         invalid_frac: float,
         cam_id: str,
+        *,
+        from_sam: bool = False,
     ) -> dict | None:
         if len(pts) < 6:
             return None
@@ -3285,6 +3325,7 @@ class UniversalEgoRuntime:
             "confidence": float(cat_scores[primary_cat]),
             "prompts": list(prompt_scores.keys()),
             "prompt_scores": dict(prompt_scores),
+            "sam_prompt_scores": dict(prompt_scores) if from_sam else {},
             "center": np.asarray(centre, float),
             "size": np.asarray(size, float),
             "yaw": float(yaw),
@@ -3305,8 +3346,9 @@ class UniversalEgoRuntime:
         dets: list[tuple[str, float, np.ndarray]],
         vocab: dict[str, str],
         merge_iou: float = DEFAULT_MERGE_IOU,
+        depth: np.ndarray | None = None,
     ) -> list[tuple[dict[str, float], np.ndarray]]:
-        """Deduplicate detections inside ONE camera image via symmetric mask IoU."""
+        """Deduplicate same-surface prompts while retaining distinct RGB-D surfaces."""
         _EXPLICIT_COLORS = frozenset({
             "red", "green", "blue", "yellow", "orange", "purple", "pink",
             "white", "black", "brown", "cyan", "magenta", "silver", "gold",
@@ -3317,6 +3359,14 @@ class UniversalEgoRuntime:
 
         ordered = sorted(dets, key=lambda d: float(d[1]), reverse=True)
         clusters: list[tuple[dict[str, float], np.ndarray, int]] = []
+
+        def median_depth(mask: np.ndarray) -> float | None:
+            if depth is None or depth.shape[:2] != mask.shape[:2]:
+                return None
+            values = np.asarray(depth)[mask]
+            values = values[np.isfinite(values) & (values > 0.05) & (values < 8.0)]
+            return float(np.median(values)) if len(values) >= 6 else None
+
         for p_txt, sc, mask in ordered:
             area = int(mask.sum())
             if area < 6:
@@ -3337,6 +3387,9 @@ class UniversalEgoRuntime:
                 union = int(work_mask.sum()) + c_area - inter
                 iou = inter / max(union, 1)
                 contain = inter / max(min(int(work_mask.sum()), c_area), 1)
+                d_new, d_existing = median_depth(work_mask), median_depth(c_mask)
+                if d_new is not None and d_existing is not None and abs(d_new - d_existing) >= 0.07:
+                    continue
                 c_cols: set[str] = set()
                 for ck in c_prompts:
                     c_cols |= _prompt_colors(ck)
@@ -3608,6 +3661,8 @@ class UniversalEgoRuntime:
         """Fold prompt/category/bbox observations from a duplicate or sliver into ``target``."""
         for p, sc in rec["prompt_scores"].items():
             target.prompt_scores[p] = max(target.prompt_scores.get(p, 0.0), sc)
+        for p, sc in rec.get("sam_prompt_scores", {}).items():
+            target.sam_prompt_scores[p] = max(target.sam_prompt_scores.get(p, 0.0), sc)
         for p in rec["prompts"]:
             if p not in target.prompts:
                 target.prompts.append(p)
@@ -3673,6 +3728,10 @@ class UniversalEgoRuntime:
             else:
                 for p, sc in rec["prompt_scores"].items():
                     match_rec["prompt_scores"][p] = max(match_rec["prompt_scores"].get(p, 0.0), sc)
+                if rec.get("sam_prompt_scores"):
+                    sam_scores = match_rec.setdefault("sam_prompt_scores", {})
+                    for p, sc in rec["sam_prompt_scores"].items():
+                        sam_scores[p] = max(sam_scores.get(p, 0.0), sc)
                 for p in rec["prompts"]:
                     if p not in match_rec["prompts"]:
                         match_rec["prompts"].append(p)
@@ -3902,6 +3961,7 @@ class UniversalEgoRuntime:
                         categories=dict(rec["categories"]),
                         prompts=list(rec["prompts"]),
                         prompt_scores=dict(rec["prompt_scores"]),
+                        sam_prompt_scores=dict(rec.get("sam_prompt_scores", {})),
                         center=rec["center"].copy(),
                         size=rec["size"].copy(),
                         yaw=rec["yaw"],
@@ -4032,12 +4092,15 @@ class UniversalEgoRuntime:
                         best_obj.points = rec["points"]
                         best_obj.uncertainty_m = rec["uncertainty_m"]
                     best_obj.color = rec["color"]
+                    best_obj.observed_color = rec["color"]
                     best_obj.last_seen = stamp
                     best_obj.camera = rec["camera"]
                     if rec.get("cam_bboxes"):
                         best_obj.cam_bboxes.update(rec["cam_bboxes"])
                     for p, sc in rec["prompt_scores"].items():
                         best_obj.prompt_scores[p] = max(best_obj.prompt_scores.get(p, 0.0), sc)
+                    for p, sc in rec.get("sam_prompt_scores", {}).items():
+                        best_obj.sam_prompt_scores[p] = max(best_obj.sam_prompt_scores.get(p, 0.0), sc)
                     if not keep_box and moved_dist >= 0.05 and (
                         (
                             best_obj.category in GENERIC_AMBIGUOUS_CATEGORIES
@@ -4051,7 +4114,8 @@ class UniversalEgoRuntime:
                         if best_obj.vlm_verified and best_obj.vlm_label:
                             best_obj.category = best_obj.vlm_label
                             merged_cats = dict(rec["categories"])
-                            merged_cats[best_obj.vlm_label] = max(merged_cats.get(best_obj.vlm_label, 0.0), 0.92)
+                            previous_vlm_score = min(0.92, best_obj.categories.get(best_obj.vlm_label, 0.92))
+                            merged_cats[best_obj.vlm_label] = max(merged_cats.get(best_obj.vlm_label, 0.0), previous_vlm_score)
                             if best_obj.vlm_label == "cabinet_shelf":
                                 merged_cats["cabinet"] = max(merged_cats.get("cabinet", 0.0), 0.78)
                             best_obj.categories = merged_cats
@@ -4200,6 +4264,61 @@ class UniversalEgoRuntime:
         if not vlm_cfg.enabled or not cam_frames:
             return []
 
+        def _normalized_prompt(prompt: str) -> str:
+            return _strip_adjective_modifiers(_canonicalize_vlm_category(_prompt_to_category(prompt, vocab)))
+
+        requested_keys = [
+            keys for prompt in requested_prompts if (keys := _specific_prompt_keys(prompt, vocab))
+        ]
+        specific_prompts = {}
+        for prompt in requested_prompts:
+            category = _normalized_prompt(prompt)
+            if (
+                category not in _GENERIC_VLM_LABELS | _ABSTRACT_DEST_PROMPTS
+                and not _cat_matches_any(category, _VLM_FOCUS_EXCLUDED_CATS | {"basket", "rack"})
+                and not _is_drawer_cat(category)
+                and not _is_shelf_cat(category)
+                and not _is_robot_part_vlm_label(category, category)
+            ):
+                specific_prompts[prompt] = category
+        specific_categories = set(specific_prompts.values())
+        # A live, targeted scan can spend the remaining budget on a focused second pass.
+        adaptive_effort = live_deadline is not None and bool(requested_keys)
+        if adaptive_effort:
+            vlm_cfg = replace(vlm_cfg, reasoning_effort="none")
+        landmark_categories = _CONTAINER_CATS | _SUPPORT_CATS | _OPENABLE_CATS | _PRESSABLE_CATS | {
+            "appliance", "caddy", "carton",
+        }
+        bare_landmarks = {"table", "counter", "floor", "wall", "robot", "plate", "bowl", "basket"}
+        landmark_prompts = {}
+        if adaptive_effort:
+            for prompt in requested_prompts:
+                category = _prompt_to_category(prompt, {})
+                if category in bare_landmarks or _is_robot_part_vlm_label(category, category):
+                    continue
+                if _cat_matches_any(category, landmark_categories) and (
+                    "_" in category
+                    or category not in _GENERIC_VLM_LABELS | _TABLETOP_SUPPORT_CATS
+                ):
+                    landmark_prompts[prompt] = set(_tokens(category))
+
+        def _is_landmark_focus_candidate(obj: _TrackedObject) -> bool:
+            category = "_".join(_tokens(obj.category))
+            return (
+                not _cat_matches_any(category, _STRUCTURAL_CATS | _BG_ARCHITECTURAL_CATS | _TABLETOP_SUPPORT_CATS)
+                and not _is_robot_part_vlm_label(category, category)
+            )
+
+        def _is_focus_candidate(obj: _TrackedObject) -> bool:
+            category = "_".join(_tokens(obj.category))
+            return (
+                "graspable" in obj.affordances
+                and not _cat_matches_any(category, _VLM_FOCUS_EXCLUDED_CATS)
+                and not _is_drawer_cat(category)
+                and not _is_shelf_cat(category)
+                and not _is_robot_part_vlm_label(category, category)
+            )
+
         now_m = time.monotonic()
         vlm_t0 = now_m if deadline_t0 is None else float(deadline_t0)
         raw_budget = os.environ.get("STEWARD_STARTUP_VLM_BUDGET_S", "").strip()
@@ -4277,6 +4396,11 @@ class UniversalEgoRuntime:
 
         if not (
             (not allow_rescan and any(not o.vlm_verified for o in candidates))
+            or (landmark_prompts and any(
+                not o.vlm_verified and _is_landmark_focus_candidate(o) for o in candidates
+            ))
+            or (allow_rescan and adaptive_effort and specific_prompts
+                and sum(_is_focus_candidate(o) for o in recent_objs) >= 2)
             or should_trigger_vlm(
                 cand_summaries,
                 requested_prompts,
@@ -4388,10 +4512,22 @@ class UniversalEgoRuntime:
             res_anns: dict,
             pairs_used: list[tuple[_TrackedObject, tuple[int, int, int, int]]],
             src_cid: str = "",
+            *,
+            effective_effort: str,
+            focused: bool = False,
         ) -> None:
             if not res_anns:
                 return
             with self._lock:
+                _check_live_observation_deadline(live_deadline)
+                sam_by_prompt = [
+                    (keys, {
+                        o.id: _direct_prompt_score(o.sam_prompt_scores, keys, vocab)
+                        for o in self.objects.values() if o.sam_prompt_scores
+                    })
+                    for keys in requested_keys
+                ]
+                fast_pass = effective_effort == "none"
                 has_upper_cab = any(
                     ("cabinet" in str(o.category) or o.category in _HINGED_DOOR_CATS or _cat_matches_any(o.category, _HINGED_DOOR_CATS))
                     and float(o.top_z) >= 1.25
@@ -4415,13 +4551,21 @@ class UniversalEgoRuntime:
                     obj = self.objects.get(eid)
                     if obj is None or obj.manual_label:
                         continue
-                    if (not allow_rescan) and obj.vlm_verified:
+                    raw_cat = _prompt_to_category(ann.label, vocab)
+                    if _conflicts_with_observed_color(obj, ann.label) or _conflicts_with_observed_color(obj, raw_cat):
+                        continue
+                    if (not allow_rescan) and obj.vlm_verified and not focused:
                         continue
                     if (
                         obj.vlm_verified
                         and any(self._matches_category(obj, p) >= 0.45 for p in requested_prompts if str(p).strip())
+                        and not (
+                            focused
+                            and _normalized_prompt(ann.label) in specific_categories
+                            and _normalized_prompt(obj.category) not in specific_categories
+                        )
                     ):
-                        clean_probe = _canonicalize_vlm_category(_prompt_to_category(ann.label, vocab))
+                        clean_probe = _canonicalize_vlm_category(raw_cat)
                         is_specific_cat = (
                             obj.category not in GENERIC_AMBIGUOUS_CATEGORIES
                             and obj.category not in ("bowl", "plate", "bottle", "can", "box", "packet", "tray")
@@ -4443,7 +4587,6 @@ class UniversalEgoRuntime:
                         )
                         if (clean_probe != obj.category or color_conflict) and not is_openable_state and (is_specific_cat or from_secondary_wrist):
                             continue
-                    raw_cat = _prompt_to_category(ann.label, vocab)
                     clean_cat = _canonicalize_vlm_category(raw_cat)
                     if (
                         clean_cat in _GENERIC_PROMOTABLE_VLM_CATS
@@ -4456,12 +4599,19 @@ class UniversalEgoRuntime:
                                 p_low in note_low
                                 and p_cat
                                 and p_cat not in claimed_cats
+                                and not _conflicts_with_observed_color(obj, p_low)
+                                and not _conflicts_with_observed_color(obj, p_cat)
                                 and _is_valid_vlm_annotation(p_cat, p_cat, obj)
                             ):
                                 clean_cat = p_cat
                                 raw_cat = p_cat
                                 claimed_cats.add(p_cat)
                                 break
+                    if _strip_adjective_modifiers(clean_cat) in _GENERIC_VLM_LABELS and any(
+                        float(score) >= 0.55 and _normalized_prompt(prompt) in specific_categories
+                        for prompt, score in obj.prompt_scores.items()
+                    ):
+                        continue
                     if _is_robot_part_vlm_label(clean_cat, raw_cat):
                         if (
                             not obj.manual_label
@@ -4553,6 +4703,22 @@ class UniversalEgoRuntime:
                         or "cabinet" in str(ann.note or "").lower()
                     ):
                         clean_cat = "cabinet_shelf"
+                    annotation_keys = _specific_prompt_keys(ann.label, vocab) | _specific_prompt_keys(clean_cat, vocab)
+                    annotation_score = 0.92
+                    preserve_sam = False
+                    for keys, sam_scores in sam_by_prompt:
+                        obj_sam = sam_scores.get(obj.id, 0.0)
+                        peer_sam = max((score for pid, score in sam_scores.items() if pid != obj.id), default=0.0)
+                        if fast_pass and (
+                            (clean_cat in _GENERIC_TARGET_PROMPTS and obj_sam >= 0.35 and obj_sam >= peer_sam + 0.10)
+                            or (keys & annotation_keys and peer_sam >= 0.35 and peer_sam >= obj_sam + 0.10)
+                        ):
+                            preserve_sam = True
+                            break
+                        if not fast_pass and keys & annotation_keys and peer_sam >= 0.45 and obj_sam < 0.20:
+                            annotation_score = min(annotation_score, 0.75, peer_sam + 0.05)
+                    if preserve_sam:
+                        continue
                     if downgraded_carcass:
                         obj.notes = "large appliance body"
                     elif ann.note:
@@ -4585,8 +4751,8 @@ class UniversalEgoRuntime:
                         and (
                             (prev_vlm == "bowl" and clean_cat in ("plate", "dish", "saucer"))
                             or (
-                                any(self._matches_category(obj, rp) >= 0.65 and _tokens(prev_vlm) <= set(_tokens(rp)) for rp in requested_prompts)
-                                and not any(_tokens(clean_cat) <= set(_tokens(rp)) for rp in requested_prompts)
+                                any(self._matches_category(obj, rp) >= 0.65 and set(_tokens(prev_vlm)) <= set(_tokens(rp)) for rp in requested_prompts)
+                                and not any(set(_tokens(clean_cat)) <= set(_tokens(rp)) for rp in requested_prompts)
                             )
                         )
                     )
@@ -4597,21 +4763,26 @@ class UniversalEgoRuntime:
                             obj.categories[prev_vlm] = min(obj.categories[prev_vlm], 0.20)
                     obj.category = clean_cat
                     obj.vlm_label = clean_cat
-                    obj.categories[clean_cat] = max(obj.categories.get(clean_cat, 0.0), 0.92)
+                    obj.categories[clean_cat] = max(obj.categories.get(clean_cat, 0.0), annotation_score)
                     if clean_cat == "cabinet_shelf":
                         obj.categories["cabinet"] = max(obj.categories.get("cabinet", 0.0), 0.95)
                         obj.categories["cabinet_shelf"] = max(obj.categories.get("cabinet_shelf", 0.0), 0.95)
                         if "support-surface" not in obj.affordances:
                             obj.affordances.append("support-surface")
                     if raw_cat != clean_cat and not downgraded_carcass:
-                        obj.categories[raw_cat] = max(obj.categories.get(raw_cat, 0.0), 0.88)
+                        obj.categories[raw_cat] = max(obj.categories.get(raw_cat, 0.0), min(0.88, annotation_score))
                     store_prompt = "refrigerator" if downgraded_carcass else ann.label
                     if store_prompt not in obj.prompts:
                         obj.prompts.append(store_prompt)
-                    obj.prompt_scores[store_prompt] = max(obj.prompt_scores.get(store_prompt, 0.0), 0.92)
-                    if ann.color and ann.color not in ("unknown", "none"):
+                    obj.prompt_scores[store_prompt] = max(obj.prompt_scores.get(store_prompt, 0.0), annotation_score)
+                    if (ann.color and ann.color not in ("unknown", "none")
+                            and not (obj.color == "black" and ann.color in ("gray", "grey"))):
+                        if obj.observed_color is None:
+                            obj.observed_color = obj.color
                         obj.color = ann.color
                     obj.vlm_verified = True
+                    if not fast_pass:
+                        obj.vlm_focused = True
                     if src_cid:
                         obj.vlm_camera = src_cid
                     if _cat_matches_any(clean_cat, _PURE_PRESSABLE_CATS):
@@ -4641,6 +4812,7 @@ class UniversalEgoRuntime:
             use_closeup: bool = False,
             override_prompts: list[str] | None = None,
             is_primary_call: bool = False,
+            reasoning_effort: str | None = None,
         ):
             self._check_stop(abort_on_stop)
             ordered = sorted(batch_pairs, key=lambda it: (it[1][1], it[1][0], it[0].id))
@@ -4770,7 +4942,7 @@ class UniversalEgoRuntime:
                 )
                 for idx, (obj, bbox) in enumerate(ordered, start=1)
             ]
-            fail_key = (target_cid, tuple(b.bbox for b in som_boxes))
+            fail_key = (target_cid, reasoning_effort or vlm_cfg.reasoning_effort, tuple(b.bbox for b in som_boxes))
             if self._vlm_fail_keys.get(fail_key, 0) >= 2:
                 return None
             rem_s = _remaining_vlm_budget_s()
@@ -4787,11 +4959,17 @@ class UniversalEgoRuntime:
             eff_max_crops = max(0, int(raw_mc)) if raw_mc.isdigit() else DEFAULT_MAX_CROPS
             if not self.fixed_base and is_primary_call and raw_mb.isdigit() and secondary_views and not occluded_eids and len(som_boxes) >= 3:
                 secondary_views = []
+            if reasoning_effort is not None and reasoning_effort != "none" and secondary_views and len(som_boxes) >= 3:
+                # Keep focused reasoned calls single-view so oversized side-by-side composites don't stall/timeout.
+                secondary_views = []
+                occluded_eids.clear()
             ground_kw: dict[str, Any] = {
                 "timeout_s": budget_s,
                 "max_boxes": eff_max_boxes,
                 "max_crops": eff_max_crops,
             }
+            if reasoning_effort is not None:
+                ground_kw["reasoning_effort"] = reasoning_effort
             v_res = self._vlm_grounder.ground(
                 target_rgb,
                 som_boxes,
@@ -4817,7 +4995,11 @@ class UniversalEgoRuntime:
                     file=sys.stderr,
                     flush=True,
                 )
-            _apply_annotations(v_res.annotations, ordered, target_cid)
+            _apply_annotations(
+                v_res.annotations, ordered, target_cid,
+                effective_effort=reasoning_effort or call_cfg.reasoning_effort,
+                focused=reasoning_effort is not None,
+            )
             return v_res
 
         def _multi_blob_ids(pairs: list[tuple[_TrackedObject, tuple[int, int, int, int]]]) -> set[str]:
@@ -4912,6 +5094,8 @@ class UniversalEgoRuntime:
         def _has_prompt_match_locked(objs_list: list[_TrackedObject], prompt_q: str) -> bool:
             q_cat = _prompt_to_category(prompt_q, vocab)
             for o in objs_list:
+                if _conflicts_with_observed_color(o, prompt_q):
+                    continue
                 if _vlm_prompt_score(o, prompt_q) >= 0.45:
                     return True
                 if not (set(_tokens(prompt_q)) & _COLOR_MODIFIER_WORDS):
@@ -4932,13 +5116,80 @@ class UniversalEgoRuntime:
         raw_pcap = os.environ.get("STEWARD_VLM_MAX_BOXES", "").strip()
         primary_cap = max(1, int(raw_pcap)) if raw_pcap.isdigit() else DEFAULT_MAX_BOXES
         primary_batch = ranked_primary[:primary_cap]
-        res = _ground_camera_batch(cam_id, rgb_c, primary_batch, use_closeup=True, is_primary_call=True)
-        primary_grounded = len(res.annotations) if (res is not None and getattr(res, "annotations", None)) else 0
-        if res is None and (len(cam_views) < 2 or not _has_observe_budget()):
-            return []
+        skip_fast_primary = bool(
+            allow_rescan
+            and adaptive_effort
+            and specific_prompts
+            and not landmark_prompts
+            and any(obj.vlm_verified for obj, _ in visible_pairs)
+            and len({
+                obj.id for _, _, _, pairs in cam_views for obj, _ in pairs if _is_focus_candidate(obj)
+            }) >= 2
+        )
+        if skip_fast_primary:
+            res = None
+            primary_grounded = 0
+            merged_missing: list[str] = []
+            covered_ids: set[str] = set()
+        else:
+            res = _ground_camera_batch(cam_id, rgb_c, primary_batch, use_closeup=True, is_primary_call=True)
+            primary_grounded = len(res.annotations) if (res is not None and getattr(res, "annotations", None)) else 0
+            if res is None and (len(cam_views) < 2 or not _has_observe_budget()):
+                return []
+            merged_missing = list(res.missing_prompts) if res is not None else []
+            covered_ids = {obj.id for obj, _ in primary_batch}
 
-        merged_missing: list[str] = list(res.missing_prompts) if res is not None else []
-        covered_ids = {obj.id for obj, _ in primary_batch}
+        if (res is not None or skip_fast_primary) and adaptive_effort and (specific_prompts or landmark_prompts):
+            # Require the fast pass to identify the landmark, including its modifiers.
+            fast_labels = [
+                set(_tokens(ann.label)) | set(_tokens(ann.color or ""))
+                for ann in (res.annotations.values() if res is not None else ())
+            ]
+            missing_landmarks = [
+                p for p, words in landmark_prompts.items()
+                if not any(words <= label for label in fast_labels)
+            ]
+            with self._lock:
+                focus_views = [
+                    (cid, rgb, [(obj, bbox) for obj, bbox in pairs
+                                if obj.id in self.objects and (
+                                    _is_focus_candidate(obj)
+                                    or (missing_landmarks and _is_landmark_focus_candidate(obj))
+                                )])
+                    for _, cid, rgb, pairs in cam_views
+                ]
+                focus_cid, focus_rgb, focus_pairs = max(focus_views, key=lambda view: len(view[2]))
+                current_objects = list(self.objects.values())
+                reported_missing = {_normalized_prompt(p) for p in merged_missing}
+                focus_prompts = [
+                    p for p, cat in specific_prompts.items()
+                    if p not in landmark_prompts
+                    and (cat in reported_missing or not _has_prompt_match_locked(current_objects, p))
+                ]
+                if allow_rescan and len({
+                    obj.id for _, _, pairs in focus_views for obj, _ in pairs if _is_focus_candidate(obj)
+                }) >= 2:
+                    focus_prompts = [p for p in specific_prompts if p not in landmark_prompts]
+                focus_prompts = list(dict.fromkeys([*focus_prompts, *missing_landmarks]))
+            if focus_pairs and focus_prompts:
+                focus_pairs = _rank_pairs(focus_pairs, focus_rgb.shape[1], focus_rgb.shape[0])
+                focus_pairs.sort(key=lambda pair: (
+                    max(self._matches_category(pair[0], p) for p in focus_prompts),
+                    pair[0].vlm_verified and _normalized_prompt(pair[0].category) in _GENERIC_VLM_LABELS,
+                ), reverse=True)
+                focus_batch = focus_pairs[:min(8, primary_cap)]
+                focused_res = _ground_camera_batch(
+                    focus_cid, focus_rgb, focus_batch, use_closeup=True,
+                    override_prompts=focus_prompts,
+                    is_primary_call=skip_fast_primary,
+                    reasoning_effort="low",
+                )
+                if focused_res is not None:
+                    if skip_fast_primary:
+                        res = focused_res
+                    covered_ids.update(obj.id for obj, _ in focus_batch)
+                    merged_missing.extend(p for p in focused_res.missing_prompts if p not in merged_missing)
+                    primary_grounded += len(focused_res.annotations)
 
         # Batch 2 on primary camera when >primary_cap unverified objects are present (e.g. crowded kitchen counters/doors)
         unverified_rem = [it for it in ranked_primary[primary_cap:] if not it[0].vlm_verified]
@@ -5347,7 +5598,7 @@ class UniversalEgoRuntime:
                     if o.manual_label:
                         continue
                     if o.id == win_id:
-                        if o.id in side_ranks and o.category == base_cat:
+                        if o.id in side_ranks and o.category == base_cat and not _conflicts_with_observed_color(o, rp):
                             o.category = side_cat
                             o.vlm_label = side_cat
                             o.categories[side_cat] = max(o.categories.get(side_cat, 0.0), 0.94)
@@ -5363,10 +5614,13 @@ class UniversalEgoRuntime:
                         o.categories[base_cat] = max(o.categories.get(base_cat, 0.0), 0.92)
             cur_objs = list(self.objects.values())
 
-        if merged_missing:
-            merged_missing = [mp for mp in merged_missing if not _has_prompt_match(mp)]
-        elif allow_rescan:
-            merged_missing = [p for p in requested_prompts if not _has_prompt_match(p)][:4]
+        merged_missing = [mp for mp in merged_missing if not _has_prompt_match(mp)]
+        if allow_rescan:
+            for prompt in requested_prompts:
+                if len(merged_missing) >= 4:
+                    break
+                if prompt not in merged_missing and not _has_prompt_match(prompt):
+                    merged_missing.append(prompt)
 
         # If VLM saw requested targets outside all numbered boxes, run one targeted SAM pass per scene state
         extra_added: list[_TrackedObject] = []
@@ -5439,7 +5693,7 @@ class UniversalEgoRuntime:
                     except Exception:
                         new_dets = []
                 if new_dets:
-                    new_clusters = self._merge_camera_detections(new_dets, vocab)
+                    new_clusters = self._merge_camera_detections(new_dets, vocab, depth=rgbd_c["depth"])
                     new_recs: list[dict] = []
                     for p_scores, mask_bool in new_clusters:
                         cat = _prompt_to_category(max(p_scores, key=p_scores.get), vocab)
@@ -5455,7 +5709,9 @@ class UniversalEgoRuntime:
                         split_parts = self._split_multitier_support_pts(pts, p_scores, vocab)
                         h_c, w_c = int(rgbd_c["rgb"].shape[0]), int(rgbd_c["rgb"].shape[1])
                         for part_scores, part_pts in split_parts:
-                            rec = self._compute_instance_record(part_scores, vocab, part_pts, col, rng, float(inv_arr[0]), scan_cid)
+                            rec = self._compute_instance_record(
+                                part_scores, vocab, part_pts, col, rng, float(inv_arr[0]), scan_cid, from_sam=True,
+                            )
                             if rec is not None:
                                 bbox_p = (
                                     project_points_bbox(rec["points"], rec["center"], rec["size"], cam_pose_c, rgbd_c["fovy"], w_c, h_c)
@@ -5561,6 +5817,19 @@ class UniversalEgoRuntime:
         held_pos = self._tcp_map_pos(frame) if self.held_id else None
         extra = list(extra_prompts or [])
         prompts, vocab = self._collect_prompts(extra)
+        with self._lock:
+            existing_obj_count = len(self.objects)
+        targeted_live_scan = bool(
+            live_deadline is not None
+            and not force
+            and extra
+            and existing_obj_count >= 2
+        )
+        if targeted_live_scan:
+            narrow_prompts = _expand_request_prompts(extra, vocab)
+            if narrow_prompts:
+                prompts = narrow_prompts
+                run_crops = False
         threshold = DEFAULT_DETECT_THRESHOLD
         if self.segmenter is not None and not extra:
             cfg_th = float(getattr(self.segmenter.config, "threshold", DEFAULT_DETECT_THRESHOLD))
@@ -5570,6 +5839,7 @@ class UniversalEgoRuntime:
         visible: list[dict] = []
         image_paths: dict[str, str] = {}
         cam_frames: dict[str, tuple[np.ndarray, dict, float]] = {}
+        broader_query_used = False
 
         if frame.get("imaging") == "rgbd":
             for cam_id in cameras:
@@ -5597,6 +5867,7 @@ class UniversalEgoRuntime:
                         Image.fromarray(rgbd["rgb"]).save(img_path, format="PNG")
                     image_paths[cam_id] = str(img_path)
 
+                from_sam = False
                 if rgbd.get("mask") is not None:
                     # Pre-masked RGB-D (e.g. Steward world or unit test)
                     mask_arr = rgbd["mask"]
@@ -5608,10 +5879,33 @@ class UniversalEgoRuntime:
                         lab = labels_map.get(int(iid)) or {f"object_{int(iid)}": 0.9}
                         clustered.append((dict(lab), mask_arr == iid))
                 elif self._sam_client() is not None:
+                    from_sam = True
                     self.perception_mode = "rgbd-segmenter"
                     dets = self._run_sam3_chunked(
                         rgbd["rgb"], prompts, threshold, abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                     )
+                    if extra and dets:
+                        thin_masks = [
+                            (p, score, mask) for p, score, mask in dets
+                            if int(mask.sum()) >= 6 and min(mask.shape) > 0
+                            and min(int(np.ptp(np.nonzero(mask)[1]) + 1), int(np.ptp(np.nonzero(mask)[0]) + 1))
+                            <= max(4, int(0.12 * max(mask.shape)))
+                        ]
+                        if (thin_masks and not broader_query_used and optional_pass_has_time()
+                                and time.monotonic() - deadline_t0 < 30.0):
+                            broader_query_used = True
+                            family_prompts = list(dict.fromkeys(
+                                _prompt_to_category(p, vocab) for p, _, _ in thin_masks
+                            ))
+                            broader = self._run_sam3_chunked(
+                                rgbd["rgb"], family_prompts, min(threshold, 0.20),
+                                abort_on_stop=abort_on_stop, live_deadline=live_deadline,
+                            )
+                            dets.extend(broader)
+                    has_panel_app = any(_prompt_to_category(p, vocab) in _PANEL_APPLIANCE_CATS for p, _, _ in dets)
+                    found_cats_det = {_prompt_to_category(p, vocab) for p, _, _ in dets}
+                    req_vlm = self._vlm_requested_prompts(extra)
+                    has_missing_req = any(_prompt_to_category(p, vocab) not in found_cats_det for p in req_vlm)
                     if run_crops and optional_pass_has_time() and (
                         extra
                         or (has_missing_req and min(rgbd["rgb"].shape[:2]) <= 160)
@@ -5623,7 +5917,7 @@ class UniversalEgoRuntime:
                             abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                         )
                         dets.extend(crop_dets)
-                    clustered = self._merge_camera_detections(dets, vocab)
+                    clustered = self._merge_camera_detections(dets, vocab, depth=rgbd["depth"])
                     self.segmentation["lastError"] = None
                     if dets:
                         h, w = rgbd["rgb"].shape[:2]
@@ -5648,7 +5942,7 @@ class UniversalEgoRuntime:
                     clustered = []
 
                 recs_before = len(records)
-                def _ingest_clustered(items: list[tuple[dict[str, float], np.ndarray]]) -> None:
+                def _ingest_clustered(items: list[tuple[dict[str, float], np.ndarray]], *, from_sam: bool) -> None:
                     for p_scores, mask_bool in items:
                         self._check_stop(abort_on_stop)
                         cat = _prompt_to_category(max(p_scores, key=p_scores.get), vocab)
@@ -5665,7 +5959,7 @@ class UniversalEgoRuntime:
                         h_r, w_r = int(rgbd["rgb"].shape[0]), int(rgbd["rgb"].shape[1])
                         for part_scores, part_pts in split_parts:
                             rec = self._compute_instance_record(
-                                part_scores, vocab, part_pts, col, rng, float(inv_arr[0]), cam_id
+                                part_scores, vocab, part_pts, col, rng, float(inv_arr[0]), cam_id, from_sam=from_sam,
                             )
                             if rec is not None:
                                 bbox_p = (
@@ -5677,7 +5971,7 @@ class UniversalEgoRuntime:
                                     rec["cam_bboxes"] = {cam_id: bbox_p}
                                 records.append(rec)
 
-                _ingest_clustered(clustered)
+                _ingest_clustered(clustered, from_sam=from_sam)
                 if len(records) == recs_before and rgbd.get("mask") is None and self._sam_client() is not None and prompts:
                     _std_colors = (
                         "red", "blue", "green", "yellow", "orange",
@@ -5706,7 +6000,7 @@ class UniversalEgoRuntime:
                                 abort_on_stop=abort_on_stop, live_deadline=live_deadline,
                             )
                     if _fb_dets:
-                        _ingest_clustered(self._merge_camera_detections(_fb_dets, vocab))
+                        _ingest_clustered(self._merge_camera_detections(_fb_dets, vocab), from_sam=True)
         else:
             # Pre-detected Robot Port format (``imaging != 'rgbd'``)
             for det in frame.get("detections") or []:
@@ -5748,9 +6042,14 @@ class UniversalEgoRuntime:
         if run_vlm and cam_frames:
             self._check_stop(abort_on_stop)
             _check_live_observation_deadline(live_deadline)
+            if targeted_live_scan:
+                with self._lock:
+                    vlm_targets = list(self.objects.values())
+            else:
+                vlm_targets = promoted
             extra_vlm = self._apply_vlm_grounding(
                 cam_frames,
-                promoted,
+                vlm_targets,
                 self._vlm_requested_prompts(extra),
                 vocab,
                 threshold=threshold,
@@ -5893,6 +6192,210 @@ class UniversalEgoRuntime:
         return out
 
     # ------------------------------------------------------------------ query / state / observe / candidates
+    def _vertical_rank(self, obj: _TrackedObject) -> str | None:
+        """Rank objects in a same-family group with pairwise-close XY centers."""
+        def family(category: str) -> str:
+            category = _strip_adjective_modifiers(_canonicalize_vlm_category(category))
+            if _is_drawer_cat(category) and not _is_handle_cat(category):
+                return "drawer"
+            if _is_shelf_cat(category) or {"shelf", "compartment"}.intersection(_tokens(category)):
+                return "shelf"
+            return category
+
+        held = {self.held_id, self.holding_left, self.holding_right}
+        obj_family = family(obj.category)
+        peers = [o for o in self.objects.values() if o.id not in held and family(o.category) == obj_family]
+        groups: list[list[_TrackedObject]] = []
+        for peer in sorted(peers, key=lambda o: (o.center[0], o.center[1], o.id)):
+            for group in groups:
+                if all(math.hypot(*(peer.center[:2] - other.center[:2])) <= 0.25 for other in group):
+                    group.append(peer)
+                    break
+            else:
+                groups.append([peer])
+        for group in groups:
+            if len(group) < 2 or not any(o.id == obj.id for o in group):
+                continue
+            stack = sorted(group, key=lambda o: (o.center[2], o.id))
+            if float(stack[-1].center[2] - stack[0].center[2]) + 1e-9 < 0.04:
+                return None
+            if stack[0].id == obj.id:
+                return "bottom"
+            if stack[-1].id == obj.id:
+                return "top"
+            return "middle"
+        return None
+
+    def _spatial_context(self, obj: _TrackedObject) -> str:
+        """Describe support, landmarks, vertical rank, peer elevation, and enclosure interiors."""
+        surfaces = _TABLETOP_SUPPORT_CATS - {"shelf", "cabinet_shelf"}
+        excluded = surfaces | _STRUCTURAL_CATS | _BG_ARCHITECTURAL_CATS
+        held = {self.held_id, self.holding_left, self.holding_right}
+        if obj.id in held:
+            return ""
+        parts = []
+        if not _cat_matches_any(obj.category, _STRUCTURAL_CATS | _BG_ARCHITECTURAL_CATS):
+            if vertical := self._vertical_rank(obj):
+                parts.append(f"vertical={vertical}")
+        if _cat_matches_any(obj.category, excluded):
+            return " ".join(parts)
+        parent = self.objects.get(obj.on) if obj.on is not None else None
+        elevated_cm = None
+        enclosures = []
+        if "graspable" in obj.affordances:
+            peers = [o for o in self.objects.values() if o.id != obj.id and o.id not in held]
+            category = _canonicalize_vlm_category("_".join(_tokens(obj.category)))
+            lowest = min(
+                (peer.bottom_z for peer in peers
+                 if "graspable" in peer.affordances
+                 and _canonicalize_vlm_category("_".join(_tokens(peer.category))) == category),
+                default=obj.bottom_z,
+            )
+            dz = obj.bottom_z - lowest
+            if dz + 1e-9 >= 0.035:
+                elevated_cm = int(round(dz * 100))
+
+            enclosure_categories = _APPLIANCE_CAVITY_CATS | {"cabinet", "cupboard"}
+            support_categories = _SUPPORT_CATS | _CONTAINER_CATS | _OPENABLE_CATS | {"appliance", "caddy", "carton"}
+            supports = []
+            infer_support = obj.on is None or (parent is not None and _cat_matches_any(parent.category, surfaces))
+            for peer in peers:
+                dx, dy = obj.center[:2] - peer.center[:2]
+                peer_cat = "_".join(_tokens(peer.category))
+                if (
+                    (_cat_matches_any(peer_cat, enclosure_categories)
+                     or (_is_drawer_cat(peer_cat) and not _is_handle_cat(peer_cat)))
+                    and peer.bottom_z - 0.02 <= obj.center[2] <= peer.top_z - 0.015
+                ):
+                    cosine, sine = math.cos(peer.yaw), math.sin(peer.yaw)
+                    if (
+                        abs(cosine * dx + sine * dy) <= peer.size[0] / 2 + 0.04
+                        and abs(-sine * dx + cosine * dy) <= peer.size[1] / 2 + 0.04
+                    ):
+                        enclosures.append(peer)
+                        continue
+                if (
+                    infer_support and peer.bottom_z < obj.bottom_z and peer.center[2] < obj.center[2]
+                    and not _cat_matches_any(peer_cat, excluded)
+                    and (_cat_matches_any(peer_cat, support_categories)
+                         or {"support-surface", "container"}.intersection(peer.affordances))
+                ):
+                    gap = abs(obj.bottom_z - peer.top_z)
+                    distance = math.hypot(dx, dy)
+                    if gap <= 0.06 and distance <= max(0.10, 0.65 * max(peer.size[:2])):
+                        supports.append((gap, distance, peer.id, peer))
+            if supports:
+                parent = min(supports)[-1]
+        if parent is not None and not _cat_matches_any(parent.category, excluded):
+            parts.append(f"on={parent.id}({parent.category})")
+
+        nearby = []
+        for landmark in self.objects.values():
+            if landmark.id in (obj.id, obj.on) or landmark is parent or landmark.id in held or _cat_matches_any(landmark.category, excluded):
+                continue
+            delta = landmark.center - obj.center
+            distance2 = float(delta @ delta)
+            if distance2 > 0.30 ** 2 or self._obb_overlap_2d(
+                *obj.center[:2], *(obj.size[:2] / 2), obj.yaw,
+                *landmark.center[:2], *(landmark.size[:2] / 2), landmark.yaw,
+            ):
+                continue
+            nearby.append((distance2, landmark.id, landmark))
+        if nearby:
+            dist2, _, nearest = min(nearby)
+            parts.append(f"near={nearest.id}({nearest.category},{math.sqrt(dist2) * 100:.0f}cm)")
+
+        anchors = sorted((row for row in nearby if row[0] <= 0.25 ** 2), key=lambda row: row[1])
+        best = None
+        for (dist_a, id_a, a), (dist_b, id_b, b) in itertools.combinations(anchors, 2):
+            axis = b.center - a.center
+            length2 = float(axis @ axis)
+            if length2 <= 1e-9:
+                continue
+            offset = obj.center - a.center
+            fraction = float(offset @ axis) / length2
+            if not 0.0 < fraction < 1.0:
+                continue
+            residual = offset - fraction * axis
+            perpendicular2 = float(residual @ residual)
+            if perpendicular2 <= 0.06 ** 2:
+                score = (perpendicular2, max(dist_a, dist_b), id_a, id_b)
+                if best is None or score < best[0]:
+                    best = (score, a, b)
+        if best is not None:
+            _, a, b = best
+            parts.append(f"between=({a.id}:{a.category},{b.id}:{b.category})")
+        if elevated_cm is not None:
+            parts.append(f"elevated=+{elevated_cm}cm")
+        for enclosure in sorted(enclosures, key=lambda peer: peer.id):
+            parts.append(f"inside={enclosure.id}({enclosure.category})")
+        return " ".join(parts)
+
+    @staticmethod
+    def _referent_rank(objs: list[_TrackedObject], operator: str, anchors: list[str],
+                       *, eligible_ids: set[str] | None = None) -> tuple[str | None, bool]:
+        """Return the best eligible referent and whether the geometry is inconclusive."""
+        op = str(operator).strip().lower()
+        by_id = {obj.id: obj for obj in objs}
+        expected = 2 if op == "between" else 1
+        if len(anchors) != expected or len(set(anchors)) != expected or any(a not in by_id for a in anchors):
+            return None, True
+        anchor = by_id[anchors[0]]
+        peers = [
+            obj for obj in objs if obj.id not in anchors
+            and (obj.id in eligible_ids if eligible_ids is not None
+                 else op in ("on", "in") or obj.category == anchor.category)
+        ]
+        scores: list[tuple[float, str]] = []
+        if op == "between":
+            a, b = anchor.center[:2], by_id[anchors[1]].center[:2]
+            vector = b - a
+            length2 = float(np.dot(vector, vector))
+            if length2 <= 1e-9:
+                return None, True
+            for obj in peers:
+                fraction = float(np.dot(obj.center[:2] - a, vector) / length2)
+                if not 0.0 < fraction < 1.0:
+                    continue
+                projection = a + fraction * vector
+                perpendicular = float(np.linalg.norm(obj.center[:2] - projection))
+                if perpendicular <= 0.06:
+                    scores.append((perpendicular + abs(fraction - 0.5) * 0.25, obj.id))
+        elif op in ("beside", "on", "in"):
+            for obj in peers:
+                distance = float(np.linalg.norm(obj.center[:2] - anchor.center[:2]))
+                if op == "beside":
+                    if distance > 0.30:
+                        continue
+                    if np.all(np.abs(obj.center[:2] - anchor.center[:2]) < (obj.size[:2] + anchor.size[:2]) / 2):
+                        continue
+                    score = distance
+                else:
+                    dx, dy = obj.center[:2] - anchor.center[:2]
+                    c, s = math.cos(anchor.yaw), math.sin(anchor.yaw)
+                    inside = abs(dx * c + dy * s) <= anchor.size[0] / 2 and abs(dy * c - dx * s) <= anchor.size[1] / 2
+                    if not inside:
+                        continue
+                    rim = anchor.rim_z if anchor.rim_z is not None else anchor.top_z
+                    interior = (anchor.interior_z is not None and obj.center[2] < rim - 0.015
+                                and abs(obj.bottom_z - anchor.interior_z) <= 0.06)
+                    if op == "in":
+                        if anchor.interior_z is None or not interior:
+                            continue
+                        score = abs(obj.bottom_z - anchor.interior_z)
+                    else:
+                        score = abs(obj.bottom_z - anchor.top_z)
+                        if interior or score > 0.06:
+                            continue
+                scores.append((score, obj.id))
+        else:
+            return None, True
+        scores.sort()
+        if not scores:
+            return None, True
+        ambiguous = len(scores) > 1 and abs(scores[1][0] - scores[0][0]) <= max(0.03, 0.12 * max(scores[0][0], 0.1))
+        return scores[0][1], ambiguous
+
     def _obj_to_summary(self, obj: _TrackedObject, stamp: float) -> dict:
         out = {
             "id": obj.id,
@@ -5912,6 +6415,8 @@ class UniversalEgoRuntime:
             "affordances": list(obj.affordances),
             "color": obj.color,
         }
+        if context := self._spatial_context(obj):
+            out["spatialContext"] = context
         if obj.interior_z is not None:
             out["interiorZM"] = round(float(obj.interior_z), 3)
             out["rimM"] = round(float(obj.rim_z if obj.rim_z is not None else obj.top_z), 3)
@@ -6226,6 +6731,9 @@ class UniversalEgoRuntime:
             relations = []
             for obj in self.objects.values():
                 cov = [obj.uncertainty_m ** 2] * 3 + [0.0] * 6
+                state_vars = {"color": Est(value=obj.color, t=obj.last_seen)}
+                if context := self._spatial_context(obj):
+                    state_vars["spatialContext"] = Est(value=context, t=self.stamp)
                 lk = Link(
                     id="body",
                     name=obj.category,
@@ -6243,7 +6751,7 @@ class UniversalEgoRuntime:
                     ),
                     body=RigidTree(root=exact("free"), links=[lk], joints=[]),
                     existence=obj.existence,
-                    state_vars={"color": Est(value=obj.color, t=obj.last_seen)},
+                    state_vars=state_vars,
                 ))
                 if obj.on is not None:
                     relations.append(Relation("supported-by", {"entity": obj.id}, {"entity": obj.on}, derived=True))
@@ -6269,7 +6777,7 @@ class UniversalEgoRuntime:
     @staticmethod
     def _matches_category(obj: _TrackedObject, sought: str) -> float:
         q_toks = _tokens(sought)
-        if not q_toks:
+        if not q_toks or _conflicts_with_observed_color(obj, sought):
             return 0.0
         q_cat = "_".join(q_toks)
         q_head = q_toks[-1]
@@ -6361,6 +6869,7 @@ class UniversalEgoRuntime:
 
     def query(
         self, category: str | None = None, near: str | None = None, radius: float | None = None,
+        operator: str | None = None, anchors: list[str] | None = None,
     ) -> list[dict]:
         """Find tracked objects and bound any targeted refresh by the live observation budget."""
         deadline_t0 = time.monotonic()
@@ -6372,7 +6881,7 @@ class UniversalEgoRuntime:
             finally:
                 self._lock.release()
             if not has_match and self._sam_client() is not None:
-                self._refresh_live(deadline_t0, extra_prompts=[category.strip()])
+                self._refresh_live(deadline_t0, candidate_target=category.strip())
 
         if not self._lock.acquire(timeout=0.05):
             raise HttpError(503, "Ego is busy, retry the query")
@@ -6407,12 +6916,22 @@ class UniversalEgoRuntime:
                     scored.append((0.0, dist, obj))
             scored.sort(key=lambda item: (item[0], item[1]))
             out = [self._obj_to_summary(o, self.stamp) for _, _, o in scored]
+            referent_id, referent_ambiguous = None, False
+            if operator:
+                eligible = {obj.id for _, _, obj in scored}
+                referent_id, referent_ambiguous = self._referent_rank(objs, operator, anchors or [], eligible_ids=eligible)
+            if referent_id is not None and not referent_ambiguous:
+                out.sort(key=lambda item: item["id"] != referent_id)
+            elif referent_ambiguous:
+                for item in out:
+                    item["ambiguous"] = True
+                    item["requiresReobserve"] = True
             return self._assign_roles(out)
         finally:
             self._lock.release()
 
     def _refresh_live(
-        self, deadline_t0: float, **kwargs: Any,
+        self, deadline_t0: float, *, candidate_target: str = "", **kwargs: Any,
     ) -> tuple[dict | None, str | None]:
         """Wait for one live refresh at a time and report when the caller must use tracked objects."""
         deadline = deadline_t0 + _LIVE_OBSERVATION_BUDGET_S
@@ -6421,6 +6940,20 @@ class UniversalEgoRuntime:
             return None, "budgetExceeded"
         if not self._live_refresh_lock.acquire(blocking=False):
             return None, "busy"
+        if candidate_target:
+            key = "_".join(_tokens(candidate_target))
+            self._target_scan_attempts = {
+                p: expires for p, expires in self._target_scan_attempts.items() if expires > now
+            }
+            prompts = list(kwargs.get("extra_prompts") or ())
+            if key not in self._target_scan_attempts:
+                if not any("_".join(_tokens(p)) == key for p in prompts):
+                    prompts.append(candidate_target)
+                self._target_scan_attempts[key] = now + _TARGET_SCAN_COOLDOWN_S
+            if not prompts:
+                self._live_refresh_lock.release()
+                return None, None
+            kwargs["extra_prompts"] = prompts
         result: Future[dict] = Future()
 
         def refresh() -> None:
@@ -6428,6 +6961,8 @@ class UniversalEgoRuntime:
                 try:
                     _check_live_observation_deadline(deadline)
                     observation = self._refresh_perception(deadline_t0=deadline_t0, live_deadline=deadline, **kwargs)
+                    if kwargs.get("force"):
+                        self._target_scan_attempts.clear()
                 finally:
                     self._live_refresh_lock.release()
             except BaseException as exc:
@@ -6535,42 +7070,74 @@ class UniversalEgoRuntime:
         if isinstance(prompts_in, list):
             ask.extend(str(p).strip() for p in prompts_in if isinstance(p, str) and p.strip())
         status = None
+        candidate_target = ""
         if (name or ask) and self._sam_client() is not None:
             if not self._lock.acquire(timeout=0.05):
                 return {"candidates": [], "perceptionStatus": "busy"}
             try:
-                if name and not any(self._matches_category(o, name) > 0.2 for o in self.objects.values()):
-                    ask.append(name.strip())
+                vocab = self._prompt_vocab()
+                keys = _specific_prompt_keys(name or "", vocab)
+                adaptive_vlm = VlmConfig.from_env().enabled
+                if keys and not any(
+                    (
+                        _direct_prompt_score(o.sam_prompt_scores, keys, vocab) >= 0.35
+                        or (not adaptive_vlm and _direct_prompt_score(o.prompt_scores, keys, vocab) >= 0.35)
+                        or (
+                            o.vlm_verified
+                            and (o.vlm_focused or not adaptive_vlm)
+                            and keys & _specific_prompt_keys(o.vlm_label or "", vocab)
+                        )
+                    )
+                    for o in self.objects.values()
+                ):
+                    candidate_target = name.strip()
             finally:
                 self._lock.release()
-            if ask:
-                _, status = self._refresh_live(deadline_t0, extra_prompts=ask)
+            if ask or candidate_target:
+                _, status = self._refresh_live(deadline_t0, candidate_target=candidate_target, extra_prompts=ask)
         if not self._lock.acquire(timeout=0.05):
             return {"candidates": [], "perceptionStatus": status or "busy"}
         try:
-            cands = self._rank_candidates(name, size, exclude or (), limit)
+            cands = self._rank_candidates(request, name, size, exclude or (), limit)
         finally:
             self._lock.release()
         return {"candidates": cands, **({"perceptionStatus": status} if status else {})}
 
-    def _rank_candidates(self, name: str | None, size: list[float] | None,
+    def _rank_candidates(self, request: dict, name: str | None, size: list[float] | None,
                          exclude: list[str] | tuple[str, ...], limit: int | None) -> list[dict]:
         objs, evidence, words = self._naming_tables()
-        cands = reflection.candidates(objs, evidence, words, reflection.ReflectionConfig(),
-                                      name, size, exclude or (), limit)
+        excluded_ids = set(exclude)
+        if name:
+            excluded_ids.update(
+                obj.id for obj in self.objects.values() if _conflicts_with_observed_color(obj, name)
+            )
+        operator = str(request.get("operator") or "").strip().lower()
+        anchors = request.get("anchors", [])
+        if not isinstance(anchors, list) or not all(isinstance(a, str) and a for a in anchors):
+            raise ValueError("anchors must be a list of entity ids")
+        relational = bool(operator)
+        name_tokens = _tokens(name) if name else []
+        colors = set(name_tokens) & _COLOR_MODIFIER_WORDS
+        vertical_rank = next((_VERTICAL_RANK_WORDS[t] for t in name_tokens if t in _VERTICAL_RANK_WORDS), None)
+        rerank = relational or bool(colors) or vertical_rank is not None
+        cfg = reflection.ReflectionConfig()
+        cands = reflection.candidates(objs, evidence, words, cfg, name, size, excluded_ids,
+                                      len(objs) if rerank else limit)
         # Also include token-overlap matches if reflection missed multi-word / unseen prototype prompts
         if name and not cands:
             with self._lock:
                 extra_hits = [
                     (self._matches_category(o, name), o)
                     for o in self.objects.values()
-                    if o.id not in (exclude or ())
+                    if o.id not in excluded_ids
                 ]
             extra_hits = [(sc, o) for sc, o in extra_hits if sc > 0.05]
             extra_hits.sort(key=lambda x: -x[0])
             sum_map = {o["id"]: o for o in objs}
-            for sc, o in extra_hits[: (limit or 6)]:
-                so = sum_map[o.id]
+            for sc, o in extra_hits[: (len(objs) if rerank else limit or cfg.candidate_limit)]:
+                so = sum_map.get(o.id)
+                if so is None:
+                    continue
                 cands.append({
                     "id": o.id, "category": o.category, "role": so.get("role"),
                     "extentM": so["extentM"], "color": so["color"], "on": so["on"],
@@ -6588,14 +7155,40 @@ class UniversalEgoRuntime:
                     if o.category in _SUPPORT_CATS and float(max(o.size[0], o.size[1])) >= 0.40
                 ]
                 main_sup_z = max(sup_zs) if sup_zs else None
+            # Prefer a unique full vessel track over an overlapping narrow rim fragment.
+            matching = [o for o in obj_by_id.values() if o.id not in excluded_ids and self._matches_category(o, name) > 0.2]
+            for fragment in matching:
+                frag_area = float(fragment.size[0] * fragment.size[1])
+                if not _is_container_obj(fragment) or min(float(fragment.size[0]), float(fragment.size[1])) > 0.035:
+                    continue
+                fuller = [o for o in matching if o.id != fragment.id
+                          and float(o.size[0] * o.size[1]) >= max(2.0 * frag_area, 0.012)
+                          and np.linalg.norm(o.center[:2] - fragment.center[:2]) <= 0.10]
+                if len(fuller) == 1:
+                    replacement = fuller[0].id
+                    cands = [c for c in cands if c.get("id") != fragment.id]
+                    if not any(c.get("id") == replacement for c in cands):
+                        summary_by_id = {item["id"]: item for item in objs}
+                        whole = summary_by_id.get(replacement)
+                        if whole is not None:
+                            cands.insert(0, {"id": replacement, "category": whole["category"],
+                                "role": whole.get("role"), "extentM": whole["extentM"],
+                                "color": whole["color"], "on": whole["on"],
+                                "position": whole["position"], "lastSeenAgoS": whole["lastSeenAgoS"],
+                                "perceived": dict(fuller[0].categories), "doubts": [],
+                                "score": 1.0, "why": [f"whole container track, supported by rim fragment {fragment.id}"]})
             # Prefer VLM-verified objects resting on/above workspace surfaces over unverified under-surface phantoms
-            if len(cands) >= 2:
+            if len(cands) >= 2 or colors:
                 adjusted = False
                 for c in cands:
                     co = obj_by_id.get(c["id"])
                     if co is None:
                         continue
                     why = list(c.get("why") or [])
+                    if co.color in colors:
+                        c["score"] = round(float(c.get("score", 0.0)) + 0.65, 3)
+                        why.append(f"observed color matches {co.color}")
+                        adjusted = True
                     if co.vlm_verified:
                         c["score"] = round(float(c.get("score", 0.0)) + 0.30, 3)
                         why.append("VLM-verified appearance")
@@ -6624,8 +7217,50 @@ class UniversalEgoRuntime:
                         why.append(f"not a full comparable peer for '{name}'")
                     c["why"] = why
                 cands.sort(key=lambda c: -float(c.get("score", 0.0)))
-                if limit is not None:
-                    cands = cands[:limit]
+            if vertical_rank:
+                for c in cands:
+                    co = obj_by_id[c["id"]]
+                    if self._matches_category(co, name) > 0.2 and (rank := self._vertical_rank(co)):
+                        bonus = 0.80 if rank == vertical_rank else -0.60
+                        c["score"] = round(float(c["score"]) + bonus, 3)
+                        c["why"].append(f"vertical rank is {rank}")
+                cands.sort(key=lambda c: -float(c["score"]))
+        if relational:
+            by_id = {o["id"]: o for o in objs}
+            candidate_ids = {c["id"] for c in cands}
+            eligible = {
+                o.id for o in self.objects.values() if o.id in by_id and o.id not in excluded_ids
+                and (self._matches_category(o, name) > 0.2 if name
+                     else o.id in candidate_ids if size
+                     else o.category not in _STRUCTURAL_CATS)
+            }
+            if anchors and not name and not size and operator in ("between", "beside"):
+                anchor = self.objects.get(anchors[0])
+                eligible = {eid for eid in eligible if anchor is not None and self.objects[eid].category == anchor.category}
+            ranked_id, ambiguous = self._referent_rank(list(self.objects.values()), operator, anchors, eligible_ids=eligible)
+            if ambiguous:
+                for candidate in cands:
+                    candidate["ambiguous"] = True
+                    candidate["requiresReobserve"] = True
+            elif ranked_id is not None:
+                winner = next((c for c in cands if c["id"] == ranked_id), None)
+                if winner is None:
+                    obj = by_id[ranked_id]
+                    support = by_id.get(obj.get("on"))
+                    winner = reflection.describe(obj, evidence.get(ranked_id), words, cfg, support)
+                    if name or size:
+                        score, why = reflection.match(obj, evidence.get(ranked_id), name, size, cfg, support)
+                        winner.update(score=round(score, 3), why=why)
+                else:
+                    cands.remove(winner)
+                winner["relation"] = {"operator": operator, "anchors": anchors}
+                winner.setdefault("why", []).append(f"spatially {operator} {' and '.join(anchors)}")
+                cands.insert(0, winner)
+        cands = cands[:limit or cfg.candidate_limit]
+        contexts = {obj["id"]: obj["spatialContext"] for obj in objs if "spatialContext" in obj}
+        for candidate in cands:
+            if context := contexts.get(candidate["id"]):
+                candidate["spatialContext"] = context
         return cands
 
     def reflect(self, failure: dict) -> dict:

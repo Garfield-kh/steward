@@ -10079,6 +10079,29 @@ class UniversalEgoRuntime:
         hz = min(max(hz, self.spec.lift_min), self.spec.lift_max)
         return hx, hy, hz, nx, ny
 
+    def _directional_spot_on(self, support: _TrackedObject, align_to: str) -> tuple[float, float] | None:
+        """Return a quarter-extent offset inside the support's oriented footprint."""
+        direction = {
+            "back": (1.0, 0.0), "rear": (1.0, 0.0), "front": (-1.0, 0.0),
+            "left": (0.0, 1.0), "right": (0.0, -1.0),
+        }.get(align_to)
+        if direction is None or not (
+            _is_container_obj(support) or _cat_matches_any(support.category, _SUPPORT_CATS | _OPENABLE_CATS)
+            or "support-surface" in support.affordances
+        ):
+            return None
+        angle = float(self.odometry["yaw"])
+        u, v = direction
+        dx = u * math.cos(angle) - v * math.sin(angle)
+        dy = u * math.sin(angle) + v * math.cos(angle)
+        rel = angle - float(support.yaw)
+        along = (abs(u * math.cos(rel) - v * math.sin(rel)), abs(u * math.sin(rel) + v * math.cos(rel)))
+        extent = sum(component * float(size) for component, size in zip(along, support.size[:2]))
+        edge = min(0.5 * float(size) / component
+                   for component, size in zip(along, support.size[:2]) if component > 1e-9)
+        shift = min(0.25 * extent, 0.95 * edge)
+        return float(support.center[0] + dx * shift), float(support.center[1] + dy * shift)
+
     def _free_spot_on(self, support: _TrackedObject, held_size: np.ndarray,
                       offset: list[float] | None, clearance: float = 0.015,
                       *, held_id_override: str | None = None) -> tuple[float, float]:
@@ -10487,9 +10510,17 @@ class UniversalEgoRuntime:
                                     f"({min(float(sup.size[0]), float(sup.size[1])):.2f}m thick) rather than an "
                                     f"interior shelf or cabinet cavity; choose a shelf/cabinet interior entity"
                                 )
-                            sx, sy = self._free_spot_on(sup, held_size, params.get("offset"),
-                                                        float(params.get("clearance", 0.015)),
-                                                        held_id_override=held_id_use)
+                            offset = params.get("offset")
+                            directional_spot = (
+                                self._directional_spot_on(sup, str(params.get("alignTo") or "").strip().lower())
+                                if offset is None else None
+                            )
+                            if directional_spot is not None:
+                                sx, sy = directional_spot
+                            else:
+                                sx, sy = self._free_spot_on(sup, held_size, offset,
+                                                            float(params.get("clearance", 0.015)),
+                                                            held_id_override=held_id_use)
                             is_shelf = (
                                 _is_shelf_cat(sup.category)
                                 or "cabinet shelf" in str(sup.notes or "").lower()
@@ -10502,19 +10533,56 @@ class UniversalEgoRuntime:
                             openable_cavity = (
                                 is_shelf
                                 or _is_drawer_cat(sup.category)
-                                or sup.category in ("microwave", "fridge", "refrigerator", "oven", "toaster_oven")
+                                or sup.category in _APPLIANCE_CAVITY_CATS
                                 or (sup.category in ("cabinet", "open_cabinet", "upper_cabinet", "lower_cabinet", "cabinet_doors") and (into_flag or sup.interior_z is not None or sup.top_z > 1.35))
                             )
-                            use_into = into_flag or openable_cavity or (
-                                _is_container_obj(sup)
-                                and not params.get("alignTo")
-                                and float(held_size[:2].max()) <= float(sup.size[:2].max()) * 0.90
+                            flat_dish = _cat_matches_any(sup.category, {"plate", "dish", "saucer", "stove", "burner"})
+                            is_container = _is_container_obj(sup) and not flat_dish
+                            fits_inside = (
+                                float(held_size[:2].max()) <= float(sup.size[:2].max()) * 0.90
+                                or (
+                                    float(held_size[:2].min()) <= float(sup.size[:2].min()) * 0.85
+                                    and float(held_size[:2].max()) <= float(sup.size[:2].max()) * 0.95
+                                )
                             )
+                            eff_interior_z = sup.interior_z
+                            estimated_interior = (
+                                params.get("into") is not False
+                                and is_container
+                                and eff_interior_z is None
+                                and float(sup.size[2]) >= 0.08
+                                and fits_inside
+                            )
+                            if estimated_interior:
+                                eff_interior_z = max(
+                                    float(sup.bottom_z) + 0.025,
+                                    float(sup.top_z) - min(0.08, 0.55 * float(sup.size[2])),
+                                )
+                            auto_into = (
+                                params.get("into") is not False
+                                and "container" in sup.affordances
+                                and sup.interior_z is not None
+                                and not flat_dish
+                                and sup.top_z - sup.interior_z >= 0.045
+                                and fits_inside
+                            )
+                            use_into = params.get("into") is not False and (
+                                into_flag or openable_cavity or auto_into or estimated_interior or (
+                                    is_container
+                                    and not params.get("alignTo")
+                                    and fits_inside
+                                    and (sup.interior_z is None or sup.top_z - sup.interior_z >= 0.045)
+                                )
+                            )
+                            interior_drop = use_into and eff_interior_z is not None and (not is_shelf or estimated_interior)
+                            center_inside = use_into and is_container and offset is None and directional_spot is None
                             front_normal = None
                             if openable_cavity and not _is_drawer_cat(sup.category):
                                 _, _, _, fnx, fny = self._select_front_point(sup, prefer_protrusion=False)
                                 front_normal = [round(fnx, 4), round(fny, 4)]
-                            if (is_shelf or openable_cavity) and front_normal is not None:
+                            if center_inside:
+                                sx, sy = float(sup.center[0]), float(sup.center[1])
+                            elif (is_shelf or openable_cavity) and front_normal is not None and directional_spot is None:
                                 off_p = params.get("offset")
                                 has_depth_off = isinstance(off_p, (list, tuple)) and len(off_p) >= 2 and abs(float(off_p[1])) > 0.015
                                 if not has_depth_off:
@@ -10527,7 +10595,7 @@ class UniversalEgoRuntime:
                                     add_in = max(0.0, min(inward, max_in - cur_in))
                                     sx -= fnx_t * add_in
                                     sy -= fny_t * add_in
-                            if is_shelf:
+                            if is_shelf and not estimated_interior:
                                 if float(sup.size[2]) > 0.16 and sup.points is not None and len(sup.points) >= 8:
                                     # Tall upper-cabinet cavity segmented as cabinet_shelf: use lower shelf floor (p20), not ceiling (p80/top_z)
                                     p20_z = float(np.percentile(sup.points[:, 2], 20))
@@ -10538,9 +10606,13 @@ class UniversalEgoRuntime:
                                     shelf_surf_z = float(sup.top_z)
                                 sz = max(self.spec.lift_min, shelf_surf_z + 0.015 + 0.45 * held_h)
                                 approach_z = _cap_lift(sz + 0.05, self.spec)
-                            elif use_into and sup.interior_z is not None:
+                            elif use_into and eff_interior_z is not None:
                                 rim = sup.rim_z if sup.rim_z is not None else sup.top_z
-                                sz = max(self.spec.lift_min, float(sup.interior_z) + 0.025 + 0.35 * held_h)
+                                floor_clearance_z = float(eff_interior_z) + 0.025
+                                sz = floor_clearance_z + 0.35 * held_h
+                                if estimated_interior:
+                                    sz = max(floor_clearance_z, min(sz, sup.top_z + 0.03))
+                                sz = max(self.spec.lift_min, sz)
                                 if openable_cavity and not _is_drawer_cat(sup.category) and sup.top_z - sz >= 0.06:
                                     approach_z = _cap_lift(min(sz + 0.04, sup.top_z - 0.03), self.spec)
                                 else:
@@ -10572,7 +10644,10 @@ class UniversalEgoRuntime:
                                             sup_surf_z = min(sup_surf_z, 0.96)
                                     else:
                                         sup_surf_z = min(sup_surf_z, 0.96)
-                                sz = max(self.spec.lift_min, sup_surf_z + 0.015 + 0.45 * held_h)
+                                if flat_dish and _is_container_obj(sup) and float(sup.size[2]) <= 0.035:
+                                    sz = max(self.spec.lift_min, sup_surf_z + 0.006 + 0.42 * held_h)
+                                else:
+                                    sz = max(self.spec.lift_min, sup_surf_z + 0.015 + 0.45 * held_h)
                                 approach_z = _cap_lift(max(sup_surf_z + held_h + 0.06, sz + 0.08), self.spec)
                             sz = min(sz, self.spec.lift_max - 0.01 if self.spec.lift_max > self.spec.lift_min + 0.02 else self.spec.lift_max)
                             normal_arg = tuple(front_normal) if front_normal is not None else None
@@ -10590,7 +10665,7 @@ class UniversalEgoRuntime:
                                     if self.spec.grid_arm.reachable(l_app, rv, wrist_pitch=place_pitch_p)
                                 ]
                                 app_r_cap = (max(app_valid_r) - 0.020) if app_valid_r else (self.spec.reach_max - 0.03)
-                                if reach > app_r_cap:
+                                if reach > app_r_cap and directional_spot is None and not center_inside:
                                     # Keep high-shelf placement inside GridArm reach at pitched entry/retract height
                                     fnx_s, fny_s = float(front_normal[0]), float(front_normal[1])
                                     pull_out = min(0.06, reach - app_r_cap + 0.01)
@@ -10599,7 +10674,7 @@ class UniversalEgoRuntime:
                                     heading, reach, lift = self._target_to_planar(sx, sy, sz, base_xy=(dock_x, dock_y), arm=chosen_arm_p)
                             wy_place = round(float(params["yaw"]), 4) if params.get("yaw") is not None else 0.0
                             obj_spot = [round(sx, 4), round(sy, 4), round(sz, 4)]
-                            if grasp_local_use is not None:
+                            if grasp_local_use is not None and not center_inside:
                                 lx_g, ly_g = grasp_local_use
                                 target_sx, target_sy = sx, sy
                                 cand_h = heading
@@ -10629,7 +10704,8 @@ class UniversalEgoRuntime:
                                     "object": held_id_use or "held",
                                     "support": on_id,
                                     "into": use_into,
-                                    "centerOnSupport": (params.get("offset") is None),
+                                    **({"interiorDrop": True} if interior_drop else {}),
+                                    "centerOnSupport": offset is None and directional_spot is None,
                                     "spot": obj_spot,
                                     "gripSpot": [round(sx, 4), round(sy, 4), round(sz, 4)],
                                     "objectSpot": obj_spot,
@@ -10681,6 +10757,8 @@ class UniversalEgoRuntime:
                         hx, hy, hz, nx, ny = self._resolve_open_handle(
                             obj, prefer_protrusion=(skill == "open"), allow_sam=False
                         )
+                        if skill == "open" and _is_drawer_cat(obj.category):
+                            hz = self._drawer_pull_height(obj)
                     chosen_arm_oc: str | None = None
                     if self.is_dual_arm:
                         chosen_arm_oc = self._select_arm_for_target((hx, hy, hz), requested_arm=raw_arm, action=skill)
@@ -12020,6 +12098,14 @@ class UniversalEgoRuntime:
                 return True
         return False
 
+    @staticmethod
+    def _drawer_pull_height(obj: _TrackedObject) -> float:
+        """Anchor a drawer pull to the tracked drawer's center height."""
+        height = float(obj.center[2])
+        if float(obj.size[2]) >= 0.03 and obj.top_z - obj.bottom_z >= 0.02:
+            height = min(max(height, float(obj.bottom_z) + 0.01), float(obj.top_z) - 0.01)
+        return height
+
     def _resolve_open_handle(
         self,
         obj: _TrackedObject,
@@ -13094,6 +13180,12 @@ class UniversalEgoRuntime:
             obj = self.objects.get(tid)
             if obj is None:
                 raise RuntimeError(f"target {tid} vanished before execution")
+            parent = self.objects.get(obj.on) if obj.on else None
+            if parent is not None and (parent.category.startswith("closed_") or parent.category == "closed"):
+                job.state = "failed"
+                job.message = f"enclosure front {parent.id} is closed"
+                job.postcondition = {"enclosure_closed": True, "front_track_id": parent.id, "requires_reobserve": True}
+                return
             is_fixed_lever = self._is_lever_like_control(obj) and "graspable" not in (obj.affordances or ())
             if _is_pure_pressable_obj(obj) or is_fixed_lever:
                 job.log.append(f"routing pick on non-graspable control {tid} -> press/lever actuation")
@@ -14061,6 +14153,7 @@ class UniversalEgoRuntime:
             sup_place_obj = self.objects.get(sup_id) if isinstance(sup_id, str) else None
         is_short_container = bool(
             not has_front
+            and not plan.get("interiorDrop")
             and (self._episode_horizon() or 9999) <= 120
             and sup_place_obj is not None
             and _is_container_obj(sup_place_obj)
@@ -14306,28 +14399,13 @@ class UniversalEgoRuntime:
         grip_after = (self._extract_side_gripper(hdr_after, arm) or self.gripper_states.get(arm) or {}) if arm else (hdr_after.get("gripper") or self.gripper_state)
         holding_after = bool(self._arm_holding_check(grip_after, arm) or grip_after.get("holding") is True)
         placed_arr = placed_est.copy()
-        actual_on: str | None = sup_id
-        other_held = {x for x in (self.holding_left, self.holding_right, self.held_id) if x is not None}
+        actual_on: str | None = None
+        observed_placement = False
         with self._lock:
             p_obj = self.objects.get(prev_held) if prev_held else None
             if p_obj is not None and obs_t is not None and p_obj.last_seen > pre_reobs_t + 1e-4:
                 placed_arr = p_obj.center.copy()
-                actual_on = p_obj.on
-            elif obs_t is not None:
-                near_fresh = [
-                    o for o in self.objects.values()
-                    if o.id != sup_id and o.id not in other_held and o.last_seen > pre_reobs_t + 1e-4
-                    and o.category not in _SUPPORT_CATS
-                    and math.hypot(float(o.center[0]) - float(placed_est[0]), float(o.center[1]) - float(placed_est[1])) <= 0.18
-                ]
-                if near_fresh:
-                    best_o = min(
-                        near_fresh,
-                        key=lambda o: math.hypot(float(o.center[0]) - float(placed_est[0]), float(o.center[1]) - float(placed_est[1])),
-                    )
-                    placed_arr = best_o.center.copy()
-                    actual_on = best_o.on
-            elif p_obj is not None:
+                observed_placement = True
                 actual_on = p_obj.on
 
             off_target_m: float | None = None
@@ -14337,18 +14415,30 @@ class UniversalEgoRuntime:
                 dest_obj = self.objects[sup_id]
                 off_target_m = round(float(math.hypot(float(placed_arr[0]) - float(dest_obj.center[0]),
                                                       float(placed_arr[1]) - float(dest_obj.center[1]))), 4)
-                tol_d = max(0.55 * float(max(dest_obj.size[0], dest_obj.size[1])), 0.12)
-                on_target = bool(actual_on == sup_id and off_target_m <= tol_d)
-                if not on_target:
-                    off_warning = f" OFF_TARGET(actual_on={actual_on!r}, off_target_m={off_target_m:.3f}m, tol={tol_d:.2f}m)"
+                half_dx = max(0.03, float(dest_obj.size[0]) / 2.0)
+                half_dy = max(0.03, float(dest_obj.size[1]) / 2.0)
+                obj_hx = (float(p_obj.size[0]) / 2.0) if p_obj is not None else 0.0
+                obj_hy = (float(p_obj.size[1]) / 2.0) if p_obj is not None else 0.0
+                tol_x = max(0.035, half_dx - 0.5 * min(obj_hx, half_dx))
+                tol_y = max(0.035, half_dy - 0.5 * min(obj_hy, half_dy))
+                dx, dy = placed_arr[:2] - dest_obj.center[:2]
+                c, sn = math.cos(dest_obj.yaw), math.sin(dest_obj.yaw)
+                footprint_inside = abs(dx * c + dy * sn) <= tol_x and abs(dy * c - dx * sn) <= tol_y
+                if observed_placement:
+                    on_target = bool(actual_on == sup_id and footprint_inside)
+                if on_target is False:
+                    off_warning = f" OFF_TARGET(actual_on={actual_on!r}, off_target_m={off_target_m:.3f}m)"
 
         placed_pos = [round(float(v), 4) for v in placed_arr]
-        job.state = "succeeded"
+        fresh_verified = observed_placement and not holding_after and (sup_id is None or on_target is True)
+        # A stationary simulation clock can leave a completed release without fresh visual evidence.
+        completed = not retract_partial and not holding_after and obs_t is not None and on_target is not False
+        job.state = "succeeded" if completed or fresh_verified else "failed"
         off_str = f", off_target_m={off_target_m:.3f}m" if off_target_m is not None else ""
         retract_str = ", retract_partial=True" if retract_partial else ""
         job.message = (
-            f"placed {prev_held or 'object'}" + (f" on {sup_id}" if sup_id else "")
-            + f" (holding_after={holding_after}, placed_pos={placed_pos}{off_str}, actual_on={actual_on!r}{retract_str}){off_warning}"
+            f"{'placed' if fresh_verified else 'unverified placement of'} {prev_held or 'object'}" + (f" on {sup_id}" if sup_id else "")
+            + f" (holding_after={holding_after}, placed_pos={placed_pos}{off_str}, actual_on={actual_on!r}, verified={fresh_verified}{retract_str}){off_warning}"
         )
         job.postcondition = {
             "released": prev_held,
@@ -14358,6 +14448,8 @@ class UniversalEgoRuntime:
             "gripSpot": [round(sx, 4), round(sy, 4), round(sz, 4)],
             "contactStop": contact_stopped,
             "holding_after": holding_after,
+            "verified": fresh_verified,
+            **({"requires_reobserve": True} if not fresh_verified else {}),
             "placed_pos": placed_pos,
             "off_target_m": off_target_m,
             "actual_on": actual_on,
@@ -14455,6 +14547,8 @@ class UniversalEgoRuntime:
             return
 
         hx, hy, hz, nx, ny = self._resolve_open_handle(obj, prefer_protrusion=(skill == "open"), allow_sam=False)
+        if skill == "open" and _is_drawer_cat(cat):
+            hz = self._drawer_pull_height(obj)
 
         self._active_motion_tid = tid
         try:
@@ -14490,9 +14584,19 @@ class UniversalEgoRuntime:
             self.active_arm = arm
 
         is_drawer_close = (skill == "close" and _is_drawer_cat(cat))
+        is_drawer_open = (skill == "open" and _is_drawer_cat(cat))
         is_upper_door_open = (skill == "open" and hz >= 1.20 and not _is_drawer_cat(cat))
         orig_top_z = float(obj.top_z)
         orig_bottom_z = float(obj.bottom_z)
+        drawer_has_pull_band = float(obj.size[2]) >= 0.03 and orig_top_z - orig_bottom_z >= 0.02
+        drawer_pull_z = hz
+
+        def _bound_pull_height(height: float) -> float:
+            if not is_drawer_open:
+                return height
+            if not drawer_has_pull_band:
+                return drawer_pull_z
+            return min(max(height, orig_bottom_z + 0.01), orig_top_z - 0.01)
 
         def _orient_close_door_normal(door_o: _TrackedObject, cnx: float, cny: float) -> tuple[float, float]:
             """For a thin swung-open cabinet door, push broad face (-n) toward the parent cabinet center, never end-on or outward."""
@@ -14579,7 +14683,7 @@ class UniversalEgoRuntime:
                     )
                     nnx, nny = _orient_close_door_normal(obj, nnx, nny)
                     if _accept_refresh(nhx, nhy, nhz, nnx, nny):
-                        hx, hy, hz, nx, ny = nhx, nhy, nhz, nnx, nny
+                        hx, hy, hz, nx, ny = nhx, nhy, drawer_pull_z if is_drawer_open else nhz, nnx, nny
             except (_EpisodeEnded, _SkillAborted):
                 raise
             except Exception:
@@ -14611,7 +14715,7 @@ class UniversalEgoRuntime:
                 nnx, nny = _orient_close_door_normal(obj, nnx, nny)
                 shift1 = math.hypot(nhx - hx, nhy - hy)
                 if _accept_refresh(nhx, nhy, nhz, nnx, nny):
-                    hx, hy, hz, nx, ny = nhx, nhy, nhz, nnx, nny
+                    hx, hy, hz, nx, ny = nhx, nhy, drawer_pull_z if is_drawer_open else nhz, nnx, nny
                     if shift1 > 0.06 and skill == "open":
                         nbx, nby, nbyaw = self._compute_stand_base(
                             hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=use_standoff, arm=arm
@@ -14632,7 +14736,7 @@ class UniversalEgoRuntime:
                 nnx, nny = _orient_close_door_normal(obj, nnx, nny)
                 shift2 = math.hypot(nhx - hx, nhy - hy)
                 if _accept_refresh(nhx, nhy, nhz, nnx, nny):
-                    hx, hy, hz, nx, ny = nhx, nhy, nhz, nnx, nny
+                    hx, hy, hz, nx, ny = nhx, nhy, drawer_pull_z if is_drawer_open else nhz, nnx, nny
                     if shift2 > 0.06 and skill == "open":
                         nbx, nby, nbyaw = self._compute_stand_base(
                             hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=use_standoff, arm=arm
@@ -14653,7 +14757,7 @@ class UniversalEgoRuntime:
                                 )
                                 shift3 = math.hypot(nh2x - hx, nh2y - hy)
                                 if shift3 <= 0.14:
-                                    hx, hy, hz, nx, ny = nh2x, nh2y, nh2z, nn2x, nn2y
+                                    hx, hy, hz, nx, ny = nh2x, nh2y, drawer_pull_z if is_drawer_open else nh2z, nn2x, nn2y
                                     if shift3 > 0.06:
                                         n2bx, n2by, n2byaw = self._compute_stand_base(
                                             hx, hy, target_z=hz, normal_xy=(nx, ny), prefer_standoff=True, arm=arm
@@ -15075,9 +15179,11 @@ class UniversalEgoRuntime:
                     f"open {tid} (fixed-base top-down): handle ({hx:.3f}, {hy:.3f}, {hz:.3f}) n=({nx:.2f},{ny:.2f})"
                 )
 
-                def _fixed_top_pull(tx_h: float, ty_h: float, pull_z: float, *, close_grip: bool) -> None:
+                def _fixed_top_pull(
+                    tx_h: float, ty_h: float, pull_z: float, *, close_grip: bool, seat_depth: float = 0.0,
+                ) -> None:
                     tx_c, ty_c = self._clamp_xy_to_reach(tx_h, ty_h, arm=arm)
-                    hook_z = min(max(pull_z, self.spec.lift_min), self.spec.lift_max)
+                    hook_z = min(max(_bound_pull_height(pull_z), self.spec.lift_min), self.spec.lift_max)
                     self._set_gripper("open", arm=arm)
                     self._move_world_xyz(
                         tx_c, ty_c, top_z,
@@ -15087,6 +15193,12 @@ class UniversalEgoRuntime:
                         tx_c, ty_c, hook_z,
                         wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.012, allow_base_drive=False, step_m=0.06, arm=arm,
                     )
+                    if seat_depth:
+                        tx_c, ty_c = self._clamp_xy_to_reach(tx_h - nx * seat_depth, ty_h - ny * seat_depth, arm=arm)
+                        self._move_world_xyz(
+                            tx_c, ty_c, hook_z,
+                            wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.012, allow_base_drive=False, step_m=0.06, arm=arm,
+                        )
                     if close_grip:
                         self._set_gripper("close", arm=arm)
                     px_end, py_end = tx_c, ty_c
@@ -15105,9 +15217,15 @@ class UniversalEgoRuntime:
                 _fixed_top_pull(hx, hy, hz - 0.006, close_grip=True)
                 self._safe_post_motion_reobserve(run_vlm=False)
                 disp = _measure_disp(is_open=True)
+                if is_drawer_open and disp < 0.04:
+                    job.log.append(f"open {tid}: closed pull disp={disp:.3f}m; retrying 0.025m deeper")
+                    _fixed_top_pull(hx, hy, drawer_pull_z, close_grip=True, seat_depth=0.025)
+                    self._safe_post_motion_reobserve(run_vlm=False)
+                    disp = max(disp, _measure_disp(is_open=True))
                 if disp < 0.08:
                     job.log.append(f"open {tid}: closed pull disp={disp:.3f}m < 0.08m; retrying open-jaw hook")
-                    _fixed_top_pull(hx - nx * 0.015, hy - ny * 0.015, hz - 0.015, close_grip=False)
+                    hook_z = drawer_pull_z - 0.006 if is_drawer_open else hz - 0.015
+                    _fixed_top_pull(hx - nx * 0.015, hy - ny * 0.015, hook_z, close_grip=False)
                     self._safe_post_motion_reobserve(run_vlm=True)
                     disp = _measure_disp(is_open=True)
                 elif disp < 0.125:
@@ -15133,22 +15251,33 @@ class UniversalEgoRuntime:
                         **({"arm": arm} if self.is_dual_arm and arm else {}),
                     }
                     return
-            elif self.fixed_base and (not self.fixed_heading or arm is not None):
+            elif self.fixed_base and (is_drawer_open or not self.fixed_heading or arm is not None):
                 pre_x, pre_y = self._clamp_xy_to_reach(hx + nx * 0.12, hy + ny * 0.12, arm=arm)
-                eng_x, eng_y = self._clamp_xy_to_reach(hx - nx * 0.018, hy - ny * 0.018, arm=arm)
                 job.log.append(f"open {tid} (fixed-base xyz): handle ({hx:.3f}, {hy:.3f}, {hz:.3f})")
-                self._set_gripper("open", arm=arm)
-                self._move_world_xyz(pre_x, pre_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.020, allow_base_drive=False, step_m=0.16, arm=arm)
-                self._move_world_xyz(eng_x, eng_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.014, allow_base_drive=False, step_m=0.10, arm=arm)
-                self._set_gripper("close", arm=arm)
-                for i in range(1, 7):
-                    px_i, py_i = self._clamp_xy_to_reach(eng_x + nx * (0.24 * (i / 6.0)), eng_y + ny * (0.24 * (i / 6.0)), arm=arm)
-                    self._move_world_xyz(px_i, py_i, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, allow_base_drive=False, step_m=0.08, arm=arm)
-                self._set_gripper("open", arm=arm)
-                ret_x, ret_y = self._clamp_xy_to_reach(eng_x + nx * 0.34, eng_y + ny * 0.34, arm=arm)
-                self._move_world_xyz(ret_x, ret_y, hz, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.024, allow_base_drive=False, step_m=0.18, arm=arm)
-                self._safe_post_motion_reobserve(run_vlm=True)
+
+                def _fixed_xyz_pull(depth: float, pull_z: float) -> None:
+                    eng_x, eng_y = self._clamp_xy_to_reach(hx - nx * depth, hy - ny * depth, arm=arm)
+                    self._set_gripper("open", arm=arm)
+                    self._move_world_xyz(pre_x, pre_y, pull_z, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.020, allow_base_drive=False, step_m=0.16, arm=arm)
+                    self._move_world_xyz(eng_x, eng_y, pull_z, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.014, allow_base_drive=False, step_m=0.10, arm=arm)
+                    self._set_gripper("close", arm=arm)
+                    for i in range(1, 7):
+                        px_i, py_i = self._clamp_xy_to_reach(eng_x + nx * (0.24 * (i / 6.0)), eng_y + ny * (0.24 * (i / 6.0)), arm=arm)
+                        self._move_world_xyz(px_i, py_i, pull_z, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.016, allow_base_drive=False, step_m=0.08, arm=arm)
+                    self._set_gripper("open", arm=arm)
+                    ret_x, ret_y = self._clamp_xy_to_reach(eng_x + nx * 0.34, eng_y + ny * 0.34, arm=arm)
+                    self._move_world_xyz(ret_x, ret_y, pull_z, wrist_yaw=wy_o, wrist_roll=wr_o, wrist_pitch=wp_o, tol=0.024, allow_base_drive=False, step_m=0.18, arm=arm)
+
+                engage_depth = 0.018
+                _fixed_xyz_pull(engage_depth, hz)
+                self._safe_post_motion_reobserve(run_vlm=not is_drawer_open)
                 disp = _measure_disp(is_open=True)
+                if is_drawer_open:
+                    if disp < 0.04:
+                        job.log.append(f"open {tid}: closed pull disp={disp:.3f}m; retrying 0.025m deeper")
+                        _fixed_xyz_pull(engage_depth + 0.025, drawer_pull_z)
+                    self._safe_post_motion_reobserve(run_vlm=True)
+                    disp = max(disp, _measure_disp(is_open=True))
                 if disp < 0.08:
                     job.state = "failed"
                     job.message = (
@@ -15226,6 +15355,7 @@ class UniversalEgoRuntime:
                         aw_y = 0.0 if abs(wy_o) > 0.5 else min(math.pi / 2.0, self.spec.wrist_yaw_max)
                         retry_probes.append((aw_y, 0.0, 0.0, min(self.spec.reach_max, reach_at + 0.020), hz))
                     for alt_wy, alt_wp, alt_wr, retry_r, retry_hz in retry_probes:
+                        retry_hz = _bound_pull_height(retry_hz)
                         if hinge_info is not None and abs(alt_wy - math.pi) < 0.05 and hinge_info[2] > 0.0:
                             alt_wy = -math.pi
                         self._set_gripper("open", arm=arm)
@@ -15616,11 +15746,12 @@ class UniversalEgoRuntime:
                 note_zero = " [no measurable handle movement; retry with different approach or handle]"
             else:
                 note_zero = " [partially opened; call open again to pull further]"
-        job.message = f"{skill} completed on {tid} (handle_displacement_m={disp_r:.3f}m){warn_txt}{note_zero}"
+        job.message = f"{skill} {'unverified' if disp_r < 0.01 else 'completed'} on {tid} (handle_displacement_m={disp_r:.3f}m){warn_txt}{note_zero}"
         job.postcondition = {
             "target": tid,
             "handle_displacement_m": disp_r,
             "partial_warning": partial_warn,
+            **({"verified": False, "requires_reobserve": True, "recovery_hint": "change grasp site or re-observe the front"} if disp_r < 0.01 else {"verified": True}),
             **({"remaining_protrusion_m": round(remaining_protrusion, 4)} if (remaining_protrusion is not None and remaining_protrusion > 0.0) else {}),
             **({"protrusion_unverified": True} if (skill == "close" and protrusion_unverified) else {}),
             **({"arm": arm} if self.is_dual_arm and arm else {}),
@@ -16142,6 +16273,7 @@ class UniversalEgoRuntime:
             raise RuntimeError(f"target {tid!r} missing for {skill}")
         with self._lock:
             obj = self.objects[tid]
+            before_press_pos = obj.center.copy()
         if self._is_lever_like_control(obj):
             self._execute_lever_actuation(job, skill, plan, tid, obj)
             return
@@ -16425,15 +16557,26 @@ class UniversalEgoRuntime:
                 ]
             if sib_list:
                 sib_note = f"; lower-Z sibling controls on same face: {', '.join(sib_list[:4])}"
+        with self._lock:
+            post_press_obj = self.objects.get(tid)
+            displacement_m = (
+                float(np.linalg.norm(post_press_obj.center - before_press_pos))
+                if post_press_obj is not None else 0.0
+            )
+        verified = bool(contact_confirmed and displacement_m >= 0.01)
         job.state = "succeeded"
         job.message = (
             f"{skill} completed on {tid} "
-            f"(pressed_pos={pressed_pos}, contact_confirmed={contact_confirmed}, retracted_m={retracted_m:.3f}m){sib_note}"
+            f"(pressed_pos={pressed_pos}, contact_confirmed={contact_confirmed}, displacement_m={displacement_m:.3f}m, "
+            f"verified={verified}, retracted_m={retracted_m:.3f}m){sib_note}"
         )
         job.postcondition = {
             "target": tid,
             "pressed_pos": pressed_pos,
             "contact_confirmed": contact_confirmed,
+            "displacement_m": round(displacement_m, 4),
+            "verified": verified,
+            **({"requires_reobserve": True, "recovery_hint": "re-observe the control and confirm its postcondition"} if not verified else {}),
             "retracted_m": retracted_m,
             **({"arm": arm} if self.is_dual_arm and arm else {}),
         }

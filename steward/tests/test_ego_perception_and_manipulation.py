@@ -13,10 +13,12 @@ import numpy as np
 import pytest
 
 import steward.ego.universal_runtime as ur
-from steward.ego.universal_runtime import UniversalEgoRuntime, _TrackedObject
+from steward.ego.universal_runtime import UniversalEgoRuntime, _SkillJob, _TrackedObject
 from steward.ego.vlm_grounder import SomBox, VlmBoxAnnotation, VlmConfig, VlmGroundResult, VlmGrounder
+from steward.ego.segmenter import Sam3Client, SegmenterError
 from steward.ego.server import ego_api
 from steward.net import HttpError, call
+from steward.perception_services import Endpoint, Service
 
 
 class _StubLink:
@@ -85,6 +87,28 @@ def _add_obj(
     rt.objects[eid] = obj
     return obj
 
+
+
+def test_live_sam_fails_over_once_per_url_with_the_remaining_budget(monkeypatch):
+    rt = _make_runtime()
+    urls = ("http://a.invalid", "http://b.invalid")
+    service = Service("sam3", "t", "segmentation", urls, "", "/api/health", 30.0,
+                      {"segment": Endpoint("POST", "/api/segment")})
+    calls = []
+
+    def send(client, png, prompts, threshold):
+        calls.append((client.service.urls, client.service.timeout_s))
+        if client.service.urls == urls[:1]:
+            raise SegmenterError("no reachable URL")
+        return []
+
+    monkeypatch.setenv("STEWARD_SAM_RETRY_FIX", "1")
+    monkeypatch.setattr(Sam3Client, "_segment_once", send)
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("nested retry"))
+    assert rt._segment_with_failover(Sam3Client(service), b"png", ["mug"], 0.3,
+                                     live_deadline=time.monotonic() + 5) == []
+    assert [entry[0] for entry in calls] == [urls[:1], urls[1:]]
+    assert 0 < calls[1][1] <= calls[0][1] <= 5
 
 
 def test_live_observation_timeout_and_busy_use_existing_tracks(monkeypatch):
@@ -339,8 +363,10 @@ def test_vlm_low_detail_separates_cache_and_skips_lowres_retries():
     low_res = grounder.ground(rgb, [box], ["ketchup"], cfg=low_cfg)
     assert low_res.attempts == 1 and calls == ["low"]
     assert grounder.ground(rgb, [box], ["ketchup"], cfg=low_cfg).cached
+    quick = grounder.ground(rgb, [box], ["ketchup"], cfg=low_cfg, reasoning_effort="none")
+    assert not quick.cached and calls == ["low", "low"]
     high_res = grounder.ground(rgb, [box], ["ketchup"], cfg=high_cfg)
-    assert not high_res.cached and calls[0] == "low" and len(calls) > 1 and all(d == "high" for d in calls[1:])
+    assert not high_res.cached and len(calls) > 2 and all(d == "high" for d in calls[2:])
 
 
 
@@ -394,3 +420,73 @@ def test_universal_http_status_snapshot_and_spatial_query():
     finally:
         server.stop()
         rt.stop()
+
+
+@pytest.mark.parametrize("wrist_pitch_max", [0.0, 1.0])
+def test_fixed_base_drawer_pull_retry_advances_at_anchored_height(monkeypatch, wrist_pitch_max):
+    rt = _make_runtime(fixed_base=True)
+    rt.spec = dataclasses.replace(rt.spec, fixed_heading=False, wrist_pitch_max=wrist_pitch_max)
+    drawer = _add_obj(rt, "drawer", "drawer", (0.38, 0.10, 0.25), (0.20, 0.24, 0.12), affordances=("pullable",))
+    normal = np.array([-0.8, 0.6])
+    monkeypatch.setattr(rt, "_resolve_open_handle", lambda *args, **kwargs: (0.30, 0.10, 0.08, *normal))
+    monkeypatch.setattr(rt, "_classify_open_posture", lambda *args: (True, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda **kwargs: None)
+    monkeypatch.setattr(rt, "_clamp_xy_to_reach", lambda x, y, **kwargs: (x, y))
+    grip = None
+    moves = []
+    contacts = []
+
+    def move(x, y, z, **kwargs):
+        moves.append((grip, np.array([x, y, z])))
+        return True, False
+
+    def set_gripper(state, **kwargs):
+        nonlocal grip
+        grip = state
+        if state == "close":
+            assert moves[-1][0] == "open"
+            contacts.append(moves[-1][1])
+        return {"holding": state == "close"}
+
+    monkeypatch.setattr(rt, "_move_world_xyz", move)
+    monkeypatch.setattr(rt, "_set_gripper", set_gripper)
+    monkeypatch.setattr(rt, "_measure_articulation_disp", lambda *args, **kwargs: 0.02 if len(contacts) == 1 else 0.15)
+    job = _SkillJob(id="open", skill="open", receipt="receipt")
+    rt._execute_open_close(job, "open", {"target": drawer.id})
+
+    first, retry = contacts
+    assert retry[:2] - first[:2] == pytest.approx(-0.025 * normal)
+    assert retry[2] == pytest.approx(drawer.center[2])
+    assert job.state == "succeeded"
+
+
+def test_place_estimates_deep_container_floor_and_centers_inside(monkeypatch):
+    rt = _make_runtime()
+    rt.link.holding = True
+    held = _add_obj(rt, "e:held", "cylinder", (0.5, -0.2, 0.8), (0.05, 0.05, 0.12))
+    rt.held_id = held.id
+    basket = _add_obj(rt, "e:basket", "basket", (0.5, 0.1, 0.81), (0.24, 0.20, 0.14),
+                      affordances=("container", "support-surface"))
+    free_spot = rt._free_spot_on
+    monkeypatch.setattr(rt, "_free_spot_on", lambda sup, size, offset, *args, **kwargs: (
+        (0.54, 0.08) if offset is None else free_spot(sup, size, offset, *args, **kwargs)
+    ))
+
+    def plan_for(**params):
+        result = rt.predict("place", {"on": basket.id, **params})
+        assert result["feasible"], result
+        return result["plan"]
+
+    plan = plan_for()
+    assert plan["into"] is True and plan["interiorDrop"] is True
+    assert plan["spot"] == pytest.approx([0.5, 0.1, 0.870])
+    assert plan_for(offset=[0.03, 0.02])["spot"][:2] == pytest.approx([0.53, 0.12])
+    assert plan_for(alignTo="left")["spot"][:2] == pytest.approx([0.5, 0.15])
+    assert plan_for(into=False)["into"] is False
+
+    basket.interior_z = basket.top_z - 0.02
+    shallow = plan_for()
+    assert shallow["into"] is False and "interiorDrop" not in shallow
+    explicit = plan_for(into=True)
+    assert explicit["interiorDrop"] is True
+    assert explicit["spot"][2] == pytest.approx(basket.interior_z + 0.025 + 0.35 * held.size[2])

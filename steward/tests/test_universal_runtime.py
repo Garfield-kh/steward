@@ -6409,8 +6409,16 @@ def test_round11_atomic_api_dynamic_camera_and_graceful_fallback(tmp_path):
         port.stop()
 
 
-def test_round11_place_succeeds_on_post_release_retract_stall(tmp_path):
-    """Round-11: place does not fail if retract raises _SkillBudgetExceeded after object is already released."""
+@pytest.mark.parametrize("partial, evidence, state, verified", [
+    (True, "missing", "failed", False),
+    (True, "other_object", "failed", False),
+    (True, "on_support", "succeeded", True),
+    (False, "unchanged", "succeeded", False),
+    (False, "off_support", "failed", False),
+    (False, "on_support", "succeeded", True),
+])
+def test_place_distinguishes_release_from_visual_confirmation(tmp_path, partial, evidence, state, verified):
+    """Only an observed placement can confirm a partial retract."""
     from steward.ego.universal_runtime import _SkillBudgetExceeded, _SkillJob, _TrackedObject
 
     port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 64, 64, 60.0)], [])
@@ -6447,7 +6455,7 @@ def test_round11_place_succeeds_on_post_release_retract_stall(tmp_path):
             return dict(rt.gripper_state)
 
         def _fake_move(tx, ty, tz, **kwargs):
-            if released_flag["opened"]:
+            if partial and released_flag["opened"]:
                 raise _SkillBudgetExceeded("skill stalled during post-release retract")
             return True, False
 
@@ -6458,7 +6466,24 @@ def test_round11_place_succeeds_on_post_release_retract_stall(tmp_path):
             "joints": dict(rt.joints),
             "gripper": dict(rt.gripper_state),
         }
-        rt._safe_post_motion_reobserve = lambda **kw: None
+
+        def reobserve(**kwargs):
+            if evidence == "missing":
+                return None
+            if evidence == "unchanged":
+                return rt.stamp
+            cup = rt.objects["e:cup"]
+            if evidence == "other_object":
+                import copy
+                cup = copy.deepcopy(cup)
+                cup.id = "e:other"
+                rt.objects[cup.id] = cup
+            cup.last_seen = rt.stamp + 0.1
+            cup.on = "e:counter"
+            cup.center = np.array([0.60, 0.5 if evidence == "off_support" else 0.0, 0.95])
+            return cup.last_seen
+
+        rt._safe_post_motion_reobserve = reobserve
 
         job = _SkillJob(id="j_place_r11", skill="place", receipt="rcpt_r11")
         plan = {
@@ -6469,10 +6494,12 @@ def test_round11_place_succeeds_on_post_release_retract_stall(tmp_path):
             "approachLift": 1.05,
         }
         rt._execute_place(job, plan)
-        assert job.state == "succeeded"
+        assert job.state == state
+        assert job.postcondition["verified"] is verified
+        assert job.postcondition.get("requires_reobserve", False) is not verified
         assert job.postcondition.get("holding_after") is False
-        assert job.postcondition.get("retract_partial") is True
-        assert "retract_partial=True" in job.message
+        assert job.postcondition.get("retract_partial", False) is partial
+        assert ("retract_partial=True" in job.message) is partial
     finally:
         port.stop()
 

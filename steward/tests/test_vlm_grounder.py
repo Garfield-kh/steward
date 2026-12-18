@@ -442,6 +442,7 @@ def test_open_close_press_postconditions_and_close_grasp_fallback(monkeypatch, t
             post_pr = res_pr["postcondition"]
             assert isinstance(post_pr["pressed_pos"], list)
             assert post_pr["contact_confirmed"] is True
+            assert post_pr["verified"] is False and post_pr["requires_reobserve"] is True
             assert post_pr["retracted_m"] >= 0.15
 
             # Close fallback: first poke yields <0.02m -> automatically grasps handle & pushes inward
@@ -451,6 +452,7 @@ def test_open_close_press_postconditions_and_close_grasp_fallback(monkeypatch, t
             assert res_cl["state"] == "succeeded"
             assert phase["close_done"] is True
             assert res_cl["postcondition"]["handle_displacement_m"] >= 0.10
+            assert res_cl["postcondition"]["verified"] is True
             assert res_cl["postcondition"]["partial_warning"] is False
 
             # Open partial_warning=True when displacement is between 0.08 and 0.12

@@ -150,7 +150,11 @@ Use `PYTHONPATH=rsi/src .venv/bin/python -m steward_rsi doro-compare --baseline-
 
 ## External benchmark scenarios
 
-In `/console`, choose a benchmark, split and scene ID. The description follows the selected task. Only the matching loaded World shows goal progress. IDs start at zero within each split. **Steward** loads built-in scenes in the current World. Unpartitioned scenes are listed separately. External adapters run independently. Use the smoke test to check the scene without a model, or confirm a single robot-1 run.
+In `/console`, the default **Benchmark** view lets you choose a benchmark, split and scene ID. Use this view for unpartitioned local scenes or when the split manifest differs from the published v1 manifest.
+
+To browse across benchmarks, select **按场景和任务** (by scene and task). The table covers 13,979 scene instances across six environments and 13 primary tasks. Switch to template counts to group variants such as lighting and camera changes under the same task, giving 679 distinct templates overall. Select a count at the intersection of an environment and a task, then choose a template and a scene instance.
+
+Both views use the original zero-based ID within each benchmark split and the same controls. The description follows the selected task. Only the matching loaded World shows goal progress. **Steward** loads built-in scenes in the current World. External adapters run independently. Use the smoke test to check the scene without a model, or confirm a single robot-1 run.
 
 On Windows, install `metaworld==3.1.2` and `gymnasium==1.4.0` in the Steward environment to preview published MetaWorld scenes with native MuJoCo. With the robot-1 Ego profile installed, choose **运行任务** to start a new episode or continue the selected preview. This uses the configured model and phase1 RGB-D with anonymous MuJoCo instance masks, without SAM. The native preview pairs the MuJoCo scene with the robot’s Ego State when a robot profile is configured. Use the four camera presets to compare views. The camera panel shows the scene and wrist images with their phase1 masks. During a run, the console also displays the robot’s read-only conversation, plan, events and the adapter’s metrics. Select Steward to return to the built-in World controls. Each run saves `result.json` and the adapter’s `eval.json` in the displayed directory.
 

@@ -162,6 +162,24 @@ On the first frame of a model the simulation process exports the compiled `MjMod
 
 The worker limits its card memory to `STEWARD_NPU_TEX_MEMORY_FRACTION` of the card (default 0.4). The batch allocation check uses that quota for MuJoCo scenes, including large RoboCasa kitchens. Other T2 callers default to 7680 MiB. A positive integer `STEWARD_NPU_HBM_BUDGET_MB` sets the budget in MiB, capped by the worker quota for MuJoCo. The renderer reuses buffers for compatible camera batches on its creating NPU stream. Call `close()` to release them when disposing of a renderer. Geoms are drawn by the caller's `MjvOption.geomgroup`, as in `mujoco.Renderer`: collision geoms in group 0 are drawn unless the caller hides that group, as robosuite does. Worker messages carry only plain Python values (pixels go through shared memory), so the simulation and worker interpreters may use different NumPy versions, e.g. NumPy 2 for RoboCasa and NumPy 1.26 for the worker. `install()` (used by `python -m steward_npu.renderer_tex`) starts the worker when `NPU_DEVICE` is set and waits until its torch_npu/CANN import is done, so the import does not delay the first frame (a mission thread waits at most 10 s for a frame); `STEWARD_NPU_TEX_EAGER=0` defers the start to the first render. A forked child process starts its own worker.
 
+## RoboTwin rendering on Ascend
+
+Run the benchmark from `steward/npu` in the Linux SAPIEN 3 environment with RoboTwin 2.0 and its assets. Build the T2 package above with the PBR operator. Set `ASCEND_TOOLKIT_HOME` to the matching CANN installation and `RT_ROBOTWIN_ROOT` to the RoboTwin checkout. The worker requires a Python environment with torch_npu.
+
+```sh
+export STEWARD_NPU_PYTHON=/path/to/npu/python
+export STEWARD_NPU_TEX_VENDOR="$PWD/ascendsim/common/npu_ascriptor_t2/build/custom_op/vendors/customize"
+export NPU_DEVICE=0
+export STEWARD_NPU_PBR_BACKEND=ascendc
+python benchmarks/robotwin_bench.py --robotwin-root "$RT_ROBOTWIN_ROOT" --renderer tex_lit --tasks place_empty_cup --seed 100000 --camera-type D435 --no-shadows --warmup 5 --steps 30 --physics-steps 50 --action-steps 0 --save-snapshot run/frames --out run/result.json
+```
+
+`tex_lit` batches the camera geometry pass and applies deferred PBR shading. Set `STEWARD_NPU_PBR_BACKEND=torch` for the PyTorch reference path. With the variable unset the shader can fall back to PyTorch. For operator benchmarks use `ascendc` to fail if the operator is unavailable. Check the capture counts in `runtime` and the reported `shadows_active` value. The benchmark enables shadows for `tex_lit` unless given `--no-shadows`. Outside the benchmark the renderer defaults to shadows off and accepts `SAPIEN3_NPU_SHADOWS=1`.
+
+The renderer uses shared memory, caches scene exports under `SAPIEN3_NPU_CACHE_DIR` or the render work directory and reuses a worker within the host process. Set `SAPIEN3_NPU_RESIDENT_WORKER=0` to stop the worker on close. `SAPIEN3_NPU_REQUEST_TIMEOUT_S` defaults to 180 seconds.
+
+`total_obs` times the render update and RGB-D capture after each physics step. It excludes scene setup, warmup, physics and actions. For parallel workers use `--concurrency 4 --cards 0,1,2,3`. Wall throughput covers the observation loop including physics. The lockstep estimate uses per-index maxima without a barrier on each frame. Use `benchmarks/compare_reports.py` with `--reports`, `--ref-snapshot` and `--test-snapshots` to compare matching task and seed directories such as `run/frames/place_empty_cup/tex_lit`. The separate `benchmarks/kunpeng_phys_bench.py --urdf /path/to/X5A.urdf` measures a synthetic dual-arm workload.
+
 ## Validation
 
 ```sh

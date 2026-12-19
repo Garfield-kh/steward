@@ -116,6 +116,24 @@ python -m steward_npu.renderer_tex <steward.cli 参数>
 
 worker 把显存上限设为整卡的 `STEWARD_NPU_TEX_MEMORY_FRACTION`（默认 0.4）。MuJoCo 的批量分配检查沿用该额度，适用于 RoboCasa 厨房等大贴图场景。其他 T2 调用方的显存预算默认为 7680 MiB。可用正整数 `STEWARD_NPU_HBM_BUDGET_MB` 按 MiB 设置预算，MuJoCo 仍受 worker 额度限制。渲染器在创建时的 NPU 流上复用相同规格的相机批次缓冲区。结束使用时调用 `close()` 释放资源。绘制哪些 geom 由调用方的 `MjvOption.geomgroup` 决定，与 `mujoco.Renderer` 相同：第 0 组的碰撞 geom 会被画出，除非调用方像 robosuite 那样隐藏该组。与 worker 之间的消息只含普通 Python 值（像素走共享内存），所以仿真进程和 worker 可以用不同的 NumPy 版本，例如 RoboCasa 用 NumPy 2、worker 用 NumPy 1.26。`install()`（`python -m steward_npu.renderer_tex` 会调用）在设置了 `NPU_DEVICE` 时启动 worker 并等它导入完 torch_npu/CANN，使导入不拖慢第一帧（任务线程最多等 10 秒）；`STEWARD_NPU_TEX_EAGER=0` 改为在第一次渲染时启动。fork 出的子进程会启动自己的 worker。
 
+## 在昇腾上运行 RoboTwin 渲染
+
+在装有 SAPIEN 3、RoboTwin 2.0 及其资产的 Linux 环境中，进入 `steward/npu` 运行评测。按上文步骤编译包含 PBR 算子的 T2 包。将 `ASCEND_TOOLKIT_HOME` 指向配套的 CANN 安装目录，将 `RT_ROBOTWIN_ROOT` 指向 RoboTwin 仓库。渲染子进程需要装有 torch_npu 的 Python 环境。
+
+```sh
+export STEWARD_NPU_PYTHON=/path/to/npu/python
+export STEWARD_NPU_TEX_VENDOR="$PWD/ascendsim/common/npu_ascriptor_t2/build/custom_op/vendors/customize"
+export NPU_DEVICE=0
+export STEWARD_NPU_PBR_BACKEND=ascendc
+python benchmarks/robotwin_bench.py --robotwin-root "$RT_ROBOTWIN_ROOT" --renderer tex_lit --tasks place_empty_cup --seed 100000 --camera-type D435 --no-shadows --warmup 5 --steps 30 --physics-steps 50 --action-steps 0 --save-snapshot run/frames --out run/result.json
+```
+
+`tex_lit` 批量渲染多相机几何信息，再执行 PBR 延迟着色。用 `STEWARD_NPU_PBR_BACKEND=torch` 运行 PyTorch 参考实现。未设置时允许回退到 PyTorch。评测算子时用 `ascendc`，算子不可用就报错。查看 `runtime` 中各后端的采集次数及 `shadows_active` 的实际值。评测脚本默认给 `tex_lit` 开启阴影，传入 `--no-shadows` 可关闭。评测以外的渲染器默认关闭阴影，可用 `SAPIEN3_NPU_SHADOWS=1` 开启。
+
+渲染器通过共享内存传输图像，在 `SAPIEN3_NPU_CACHE_DIR` 或渲染工作目录中缓存场景，并在同一宿主进程内复用渲染子进程。设置 `SAPIEN3_NPU_RESIDENT_WORKER=0` 后，关闭渲染器会停止子进程。`SAPIEN3_NPU_REQUEST_TIMEOUT_S` 默认为 180 秒。
+
+`total_obs` 统计每次物理步进后的渲染更新及 RGB-D 采集耗时，不含场景初始化、预热、物理步进和动作执行。传入 `--concurrency 4 --cards 0,1,2,3` 可并行运行。按实际经过时间计算的吞吐量包含物理步进。同步吞吐量用相同帧序号的最大耗时估算，进程之间不逐帧同步。使用 `benchmarks/compare_reports.py` 的 `--reports`、`--ref-snapshot`、`--test-snapshots` 比较任务及种子相同的目录，例如 `run/frames/place_empty_cup/tex_lit`。单独运行 `benchmarks/kunpeng_phys_bench.py --urdf /path/to/X5A.urdf` 可测量合成双臂场景。
+
 ## 验证
 
 ```sh

@@ -19,6 +19,8 @@ __all__ = [
     "build_directional_shadow_camera",
     "compute_fast_sapien_key",
     "compute_scene_fingerprint",
+    "export_usd_to_snapshot",
+    "write_episode_pack",
 ]
 
 
@@ -27,4 +29,8 @@ def __getattr__(name: str):
         from . import pbr_shader
 
         return getattr(pbr_shader, name)
+    if name in ("export_usd_to_snapshot", "write_episode_pack"):
+        from . import usd_export
+
+        return getattr(usd_export, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

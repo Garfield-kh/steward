@@ -180,6 +180,22 @@ The renderer uses shared memory, caches scene exports under `SAPIEN3_NPU_CACHE_D
 
 `total_obs` times the render update and RGB-D capture after each physics step. It excludes scene setup, warmup, physics and actions. For parallel workers use `--concurrency 4 --cards 0,1,2,3`. Wall throughput covers the observation loop including physics. The lockstep estimate uses per-index maxima without a barrier on each frame. Use `benchmarks/compare_reports.py` with `--reports`, `--ref-snapshot` and `--test-snapshots` to compare matching task and seed directories such as `run/frames/place_empty_cup/tex_lit`. The separate `benchmarks/kunpeng_phys_bench.py --urdf /path/to/X5A.urdf` measures a synthetic dual-arm workload.
 
+## Offline rendering of OpenUSD scenes
+
+From `steward/npu`, use a Python environment with NumPy, Pillow and OpenUSD (`usd-core`) for export. The example uses the bundled AgileX robot in metres, adds one distant light and derives three 320×240 pinhole views from the mounted cameras. Use the T2 vendor directory and NPU interpreter configured above for rendering. Only the exported pack needs to move between machines.
+
+```sh
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+python benchmarks/agilex_usd_fixture.py --out-dir run/usd
+python -m steward_npu.sim_bridge.usd_export --usd run/usd/agilex.usda --cameras-json run/usd/cameras.json --camera-name head --task agilex --episode pose0 --out-pack-dir run/pack
+STEWARD_NPU_PBR_BACKEND=ascendc "$STEWARD_NPU_PYTHON" benchmarks/isaac_npu_eval.py --pack-dir run/pack --npu-device 0 --warmup 5 --steps 30 --out-dir run/npu
+python benchmarks/compare_reports.py --reports run/npu/isaac_npu_eval.json
+```
+
+For an RTX reference, run `python benchmarks/isaac_bench.py --robodojo-root /path/to/RoboDojo --task-name stack_bowls --resolution 320x240 --save-snapshot run/rtx --out run/rtx.json` in an Isaac Sim 5.1 and Isaac Lab environment with RoboDojo assets. Use a fresh snapshot directory. Export `run/rtx/scene_flat.usdc` with its own `run/rtx/cameras.json` and task name into a separate pack while the referenced assets are accessible. Supply that pack and `--gt-dir run/rtx` to the NPU evaluator. Camera translations and depth use metres.
+
+Each timed sample covers all cameras at one fixed pose, including device synchronization and RGB-D readback. Scene setup, physics and policy inference are excluded. Without reference frames the report contains timings only. With a reference, check `parity_valid` before using RGB PSNR, depth error or silhouette IoU. Missing views, missing channels or no common depth hits invalidate the comparison. Material and lighting conversion approximates RTX shading.
+
 ## Validation
 
 ```sh

@@ -364,7 +364,15 @@ def format_markdown_table(reports: list[dict[str, Any]]) -> str:
     for rep in reports:
         bench = rep.get("benchmark")
         host = _host_label(rep.get("hardware", {}))
-        if bench == "robotwin_2.0":
+        if bench == "isaac_sim_5.1_robodojo":
+            o = rep["total_obs"]
+            lines.append(
+                f"| Isaac Sim 5.1 | {host} | RTX Headless | `{rep['task_name']}` | "
+                f"{rep['app_boot_s']} | {rep['scene_init_s']} | {rep['physics_step']['median_ms']} | "
+                f"{rep['render_for_capture']['median_ms']}+{rep['get_obs']['median_ms']} | "
+                f"{o['median_ms']}/{o['mean_ms']}/{o['p90_ms']} | **{rep['obs_fps_median']}** | — |"
+            )
+        elif bench == "robotwin_2.0":
             for r in rep.get("results", []):
                 o = r["total_obs"]
                 lines.append(
@@ -372,6 +380,17 @@ def format_markdown_table(reports: list[dict[str, Any]]) -> str:
                     f"{r['setup_scene_s']} | {r['renderer_init_s']} | {r['physics_step']['median_ms']} | "
                     f"{r['render_capture']['median_ms']} | "
                     f"{o['median_ms']}/{o['mean_ms']}/{o['p90_ms']} | **{r['obs_fps_median']}** | {r['take_action']['median_ms']} |"
+                )
+        elif bench == "isaac_sim_5.1_ascend_910b3":
+            ep_id = rep.get("episode_id", "?")
+            init_map = rep.get("init_s", {})
+            for r in rep.get("results", []):
+                lat = r["latency"]
+                init_val = r.get("init_s", init_map.get(r.get("render_mode", ""), "—"))
+                lines.append(
+                    f"| OpenUSD offline (Ascend) | {host} | `{r['mode']}` | `{ep_id} ({r.get('resolution', '?')})` | "
+                    f"— | {init_val} | — | {lat['median_ms']} | "
+                    f"{lat['median_ms']}/{lat['mean_ms']}/{lat['p90_ms']} | **{r['fps_median']}** | — |"
                 )
         elif bench == "arx_x5_kunpeng_ascend_closed_loop":
             for idx, r in enumerate(rep.get("results", [])):

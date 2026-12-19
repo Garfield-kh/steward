@@ -203,6 +203,9 @@ Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior
   python -m steward_rsi export-sft steward/rsi/runs/r1 --out steward/rsi/runs/sft_r1.jsonl
   ```
   Exports verified passing episodes (preserving multi-turn `reasoning_content` and `tool_calls`, excluding holdout seeds, deduplicated by digest) to OpenAI SFT JSONL.
+- **Optional World-ICL memory**. Set `enabled = true` under `[world_icl]` in the RSI configuration to use the built-in rules and workflow cards. Omitting the section or setting `enabled = false` leaves prompts, predictions and scoring unchanged and creates no episode memory.
+  RSI matches rules and up to two workflow cards to the task and robot. Optional `playbook_path` and `library_path` select read-only JSON files relative to the configuration. Missing or invalid files stop an enabled run. Each episode saves its selection in `wicl_guidance.json`.
+  The `openai_compat` bridge adds the selection to the system prompt and traces the supplied and cited IDs when recording is enabled. Without the bridge, Universal Ego supplies the selection through `ego_state`. In both cases, `ego_state` reports recent actions and can suggest changing an unsuccessful retry. Advice never blocks a skill or updates the library. Use `export-sft --strip-world-icl` to remove injected system blocks and their citation tags from exported samples.
 - **8-card Ascend NPU templates**: see [`SERVING_NPU.md`](SERVING_NPU.md) and `profiles/npu_8card_{4b,180b_quant,api}.toml`. `check` also probes `npu-smi info` on NPU hosts and flags any configured card reporting `Alarm`.
 
 ## Run one benchmark episode

@@ -145,6 +145,15 @@ class RunConfig:
     pause_on_perception_fault: bool
 
 
+@dataclasses.dataclass(frozen=True)
+class WorldIclConfig:
+    """Opt-in inference only. Optional files replace the built-in read-only memories."""
+
+    enabled: bool = False
+    playbook_path: Path | None = None
+    library_path: Path | None = None
+
+
 @dataclasses.dataclass
 class Config:
     path: Path
@@ -157,6 +166,7 @@ class Config:
     language: str
     controller: ControllerConfig = dataclasses.field(default_factory=ControllerConfig)
     gate: GateConfig = dataclasses.field(default_factory=GateConfig)
+    world_icl: WorldIclConfig = dataclasses.field(default_factory=WorldIclConfig)
 
     @property
     def steward_dir(self) -> Path:
@@ -360,9 +370,17 @@ def parse(data: dict, path: Path) -> Config:
     if controller.provider == "openai_compat" and task.backend != "benchmark" and not run.isolate_harness:
         raise ConfigError('[controller].provider = "openai_compat" writes the model into each episode\'s '
                           'Harness copy and needs [run].isolate_harness = true')
+    memory = _section(data, "world_icl")
+    world_icl = WorldIclConfig()
+    if _get(memory, "enabled", bool, False, "[world_icl]"):
+        world_icl = WorldIclConfig(
+            enabled=True,
+            playbook_path=_path(base, _get(memory, "playbook_path", str, "", "[world_icl]")),
+            library_path=_path(base, _get(memory, "library_path", str, "", "[world_icl]")),
+        )
     return Config(path=path, advisor=provider_config(data, provider), machine=machine, task=task, run=run,
                   repo_root=repo_root, output_dir=output_dir, language=language,
-                  controller=controller, gate=gate)
+                  controller=controller, gate=gate, world_icl=world_icl)
 
 
 def load(path: str | os.PathLike) -> Config:

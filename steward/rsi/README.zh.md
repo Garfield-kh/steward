@@ -209,6 +209,9 @@ curl -s localhost:7400/wca/scene > "$EP/world_state.json"
   python -m steward_rsi export-sft steward/rsi/runs/r1 --out steward/rsi/runs/sft_r1.jsonl
   ```
   仅从官方通过且不在留出集中的回合提取多轮对话（保留 `reasoning_content` 思考文本与 `tool_calls`，按内容哈希去重），导出标准 OpenAI SFT JSONL。
+- **可选的 World-ICL 记忆**。在 RSI 配置的 `[world_icl]` 下设置 `enabled = true` 即可使用内置规则和任务经验卡。省略该节或设置 `enabled = false` 时，提示词、动作预测和评分保持原样，也不记录本轮记忆。
+  RSI 根据任务和机器人选择规则及最多两张经验卡。可通过 `playbook_path` 和 `library_path` 指定相对于配置文件的只读 JSON 文件。启用后，指定文件缺失或无效会中止运行。每轮的选择结果保存在 `wicl_guidance.json` 中。
+  `openai_compat` 代理将所选内容加入系统提示词，开启轨迹记录后还会记录提供给模型和模型实际引用的编号。未使用代理时，Universal Ego 通过 `ego_state` 提供所选内容。两种方式下，`ego_state` 都会提供近期操作记录，并可在原样重试时建议调整抓法。建议不会拦截动作或更新经验库。使用 `export-sft --strip-world-icl` 可从导出样本中移除注入的系统提示块及相应引用标记。
 - **8 卡昇腾 NPU 模板与卡健康体检**：见 [`SERVING_NPU.md`](SERVING_NPU.md) 与 `profiles/npu_8card_{4b,180b_quant,api}.toml`；在 NPU 主机上运行 `check` 会自动检查 `npu-smi info`，拦截处于 `Alarm` 异常状态的卡号。
 
 ## 运行单次基准评测

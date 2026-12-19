@@ -1,7 +1,8 @@
-"""Read-only workflow cards, semantic matching and bounded prompt rendering."""
+"""Versioned workflow cards, semantic matching and bounded prompt rendering."""
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import hashlib
 import json
@@ -201,6 +202,51 @@ def operator_workflow_lessons(ops: set[str] | list[str] | tuple[str, ...]) -> li
     return lessons
 
 
+def classify_operator_family(
+    instruction: str,
+    scopes: list[str] | tuple[str, ...] | set[str] = (),
+) -> str:
+    """Classify an instruction + capability scopes into a general skill/operator family."""
+    verbs, _roles, ops = extract_semantic_tokens(instruction)
+    has_open = bool(ops & {"open_enclosure", "open_first"}) or ("open" in verbs)
+    has_close = bool(ops & {"close_enclosure", "close_after"}) or ("close" in verbs)
+    if has_open and has_close and "inside" in ops:
+        return "open_enclosure+close"
+    if ops & {"multi_object", "put_both"}:
+        return "multi_object"
+    if "compartment_region" in ops:
+        return "compartment_region"
+    if "vertical_rank" in ops:
+        return "vertical_rank"
+    if ops & {"turn_on", "turn_off"}:
+        return "control_actuation"
+    if "stack" in ops:
+        return "stack"
+    if "between" in ops:
+        return "between"
+    if "beside" in ops:
+        return "beside"
+    if has_open or has_close:
+        return "open_enclosure" if has_open else "close_enclosure"
+    if "inside" in ops:
+        return "inside"
+    if "on_top_of" in ops:
+        return "on_top_of"
+    if "handover" in verbs:
+        return "handover"
+    if "mate" in verbs:
+        return "mate"
+    if "press" in verbs:
+        return "press"
+    if "push" in verbs and not (verbs & {"pick", "place"}):
+        return "push"
+    if "SKILL:articulated" in scopes:
+        return "articulated"
+    if "SKILL:pick_place" in scopes:
+        return "pick_place"
+    return "general"
+
+
 def extract_relation_operators(text: str) -> set[str]:
     """Extract a closed set of general spatial/procedural relation operators from text."""
     toks = scope_tokens(text or "")
@@ -305,6 +351,12 @@ def extract_relation_operators(text: str) -> set[str]:
     return ops & set(VALID_RELATION_OPERATORS)
 
 
+def diminishing_alpha(iteration: int) -> float:
+    """Diminishing trust step size ``alpha_k = max(0.2, 10 / (9 + k))`` for ``k >= 1``."""
+    k = max(1, int(iteration))
+    return max(0.2, 10.0 / (9.0 + float(k)))
+
+
 def extract_intent_terms(instruction: str) -> tuple[str, ...]:
     """Extract sorted normalized content terms (nouns/adjectives/spatial anchors) from an instruction."""
     toks = scope_tokens(instruction or "")
@@ -405,6 +457,24 @@ class RelativeParam:
     min_val: float
     max_val: float
     trust_radius: float
+
+    def clamp(self, raw: float) -> float:
+        return round(max(float(self.min_val), min(float(self.max_val), float(raw))), 4)
+
+    def update(self, proposed: float, iteration: int = 1) -> "RelativeParam":
+        """Apply ``alpha_k`` interpolation and trust-radius clamping around the current value."""
+        alpha = diminishing_alpha(iteration)
+        raw_delta = alpha * (float(proposed) - float(self.value))
+        tr = abs(float(self.trust_radius))
+        clamped_delta = max(-tr, min(tr, raw_delta))
+        new_val = self.clamp(float(self.value) + clamped_delta)
+        return RelativeParam(
+            name=self.name,
+            value=new_val,
+            min_val=float(self.min_val),
+            max_val=float(self.max_val),
+            trust_radius=tr,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -622,6 +692,73 @@ class WorkflowCard:
         )
 
 
+def card_signature(card: "WorkflowCard") -> str:
+    """Canonical content of a card (excluding lifecycle counters) used to detect no-op revisions."""
+    payload: dict[str, Any] = {
+        "verbs": card.action_verbs,
+        "roles": card.object_roles,
+        "operators": sorted(set(card.operators)),
+        "body": card.embodiment_tags,
+        "stages": [s.to_dict() for s in card.stages],
+        "lessons": list(card.lessons),
+        "params": {k: v.to_dict() for k, v in sorted(card.params.items())},
+    }
+    if card.intent_terms:
+        payload["intent_terms"] = list(card.intent_terms)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def merge_card_revision(
+    base_card: WorkflowCard,
+    *,
+    proposed_params: dict[str, float] | None = None,
+    extra_stages: list[WorkflowStage] | None = None,
+    stage_postconditions: dict[str, str] | None = None,
+    add_lessons: list[str] | None = None,
+    prioritize_lessons: bool = False,
+    iteration: int | None = None,
+) -> WorkflowCard:
+    """Return a revised card applying ``alpha_k`` trust-radius updates to relative parameters.
+
+    ``k`` defaults to ``base_card.revisions + 1`` so the step size keeps shrinking across
+    rehearsal rounds; ``revisions`` only advances when the card content actually changed.
+    """
+    revised = copy.deepcopy(base_card)
+    k = (base_card.revisions + 1) if iteration is None else max(1, int(iteration))
+    if proposed_params:
+        for pname, pval in proposed_params.items():
+            if pname in revised.params:
+                revised.params[pname] = revised.params[pname].update(float(pval), iteration=k)
+    if extra_stages:
+        existing_fams = [s.action_family for s in revised.stages]
+        for st in extra_stages:
+            if st.action_family not in existing_fams:
+                revised.stages.append(st)
+    if stage_postconditions:
+        for fam, post in stage_postconditions.items():
+            clean_post = str(post or "").strip()[:120]
+            if not clean_post:
+                continue
+            for st in revised.stages:
+                if st.action_family == fam:
+                    st.postcondition = clean_post
+                    break
+    if add_lessons:
+        existing_lower = {x.strip().lower() for x in revised.lessons}
+        for lesson in add_lessons:
+            clean_l = str(lesson or "").strip()[:155]
+            if not clean_l or clean_l.lower() in existing_lower:
+                continue
+            if prioritize_lessons:
+                revised.lessons = [clean_l, *revised.lessons][:4]
+                existing_lower.add(clean_l.lower())
+            elif len(revised.lessons) < 4:
+                revised.lessons.append(clean_l)
+                existing_lower.add(clean_l.lower())
+    revised.revisions = k if card_signature(revised) != card_signature(base_card) else base_card.revisions
+    return revised
+
+
 @dataclasses.dataclass
 class WorkflowLibrary:
     """A versioned collection of workflow cards for inference."""
@@ -635,6 +772,19 @@ class WorkflowLibrary:
     @property
     def version_tag(self) -> str:
         return wicl_version_tag(self.version)
+
+    def clone(self) -> "WorkflowLibrary":
+        return copy.deepcopy(self)
+
+    def by_id(self) -> dict[str, WorkflowCard]:
+        return {c.card_id: c for c in self.cards}
+
+    def upsert(self, card: WorkflowCard) -> None:
+        for idx, cur in enumerate(self.cards):
+            if cur.card_id == card.card_id:
+                self.cards[idx] = card
+                return
+        self.cards.append(card)
 
     @staticmethod
     def _semantic_query_context(

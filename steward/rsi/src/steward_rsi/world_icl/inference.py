@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import Config, ConfigError
+from . import store
 from .bootstrap import build_foundation_playbook
 from .library import LIBRARY_FORMAT, WorkflowLibrary, build_foundation_library
 from .linter import lint_library, lint_playbook, task_denylist
@@ -61,6 +62,8 @@ class InferenceMemory:
         settings = cfg.world_icl
         if not settings.enabled:
             return None
+        if settings.learn:
+            settings = store.read_config(cfg, store.latest(cfg)).world_icl
         try:
             rules = (Playbook.from_dict(_read(settings.playbook_path, PLAYBOOK_FORMAT, "entries"))
                      if settings.playbook_path else build_foundation_playbook())
@@ -73,6 +76,13 @@ class InferenceMemory:
         if errors:
             raise ConfigError(f"Invalid [world_icl] memory: {errors[0]}")
         return cls(rules, cards)
+
+    @classmethod
+    def revision(cls, cfg: Config, revision: int) -> InferenceMemory:
+        memory = cls.load(store.read_config(cfg, revision))
+        if memory is None:
+            raise ConfigError("World-ICL is disabled")
+        return memory
 
     def select(self, benchmark: str, instruction: str) -> Guidance:
         """Match general skills and relations without reading scores, commands or simulator state."""

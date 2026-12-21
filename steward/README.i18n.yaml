@@ -15,8 +15,8 @@
   en: 08038e1548f033c1
   zh: bcfa67326f3f6ace
 /steward/external-benchmark-scenarios:
-  en: 2f1c4e714438caee
-  zh: 890307c72f3e12b0
+  en: 8343cf9e7a208a4f
+  zh: 833e45fdad70d29d
 /steward/merom-house:
   en: 8d85f7281226e4de
   zh: 8b1299987495ed88
@@ -41,6 +41,9 @@
 /steward/windows:
   en: f30ac9d33f3b8015
   zh: b305b19d496f5136
+/steward/windows/native-benchmark-setup:
+  en: f30d976f32438252
+  zh: 4f6a745de64615a0
 /steward/layout:
   en: a0dee73654ed8fe0
   zh: 98347ceb4cde615a

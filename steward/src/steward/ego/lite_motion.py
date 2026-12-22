@@ -234,31 +234,99 @@ class LiteMotion:
                             latched_tcp_odom = _tcp_cmd_to_odom_matrix(cmd["tcp"], pre_state.get("odometry"))
                     else:
                         latched_tcp_odom = np.asarray(cmd["tcp"], dtype=float)
+                has_motion = any(k in cmd for k in ("base", "tcp", "joints"))
+                strict = mode == "strict_arrival"
+                base_pos_tol = 0.015 if strict else 0.020
+                base_yaw_tol = 0.030 if strict else 0.035
+                tcp_pos_tol = 0.012 if strict else 0.020
+                tcp_rot_tol = 0.060 if strict else 0.120
+
                 def _is_arrived(measured):
                     if not isinstance(measured, dict):
                         return False
                     arrived = True
-                    if "base" in cmd and isinstance(measured.get("odometry"), dict):
+                    if "base" in cmd:
+                        if not isinstance(measured.get("odometry"), dict):
+                            return False
                         od = measured["odometry"]
                         bx, by, byaw = cmd["base"]
-                        if math.hypot(float(bx)-float(od.get("x", 0.0)), float(by)-float(od.get("y", 0.0))) > 0.015 or abs((float(byaw)-float(od.get("yaw", 0.0))+math.pi)%(2*math.pi)-math.pi) > 0.03:
+                        if math.hypot(float(bx)-float(od.get("x", 0.0)), float(by)-float(od.get("y", 0.0))) > base_pos_tol or abs((float(byaw)-float(od.get("yaw", 0.0))+math.pi)%(2*math.pi)-math.pi) > base_yaw_tol:
                             arrived = False
-                    if "tcp" in cmd and isinstance(measured.get("tcp"), dict) and "p" in measured["tcp"]:
+                    if "tcp" in cmd:
+                        if not (isinstance(measured.get("tcp"), dict) and "p" in measured["tcp"]):
+                            return False
                         t_mat = latched_tcp_odom if latched_tcp_odom is not None else (_tcp_cmd_to_odom_matrix(cmd["tcp"], measured.get("odometry")) if isinstance(cmd["tcp"], dict) else np.asarray(cmd["tcp"], dtype=float))
                         c_p = measured["tcp"]["p"]
-                        if t_mat is None or math.sqrt(sum((float(a)-float(b))**2 for a, b in zip(t_mat[:3, 3], c_p))) > 0.015:
+                        if t_mat is None or math.sqrt(sum((float(a)-float(b))**2 for a, b in zip(t_mat[:3, 3], c_p))) > tcp_pos_tol:
                             arrived = False
                         elif "q" in measured["tcp"]:
                             c_r = rotation(measured["tcp"]["q"])
                             tr = float(np.clip((np.trace(c_r.T @ t_mat[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))
-                            if math.acos(tr) > 0.08:
+                            if math.acos(tr) > tcp_rot_tol:
                                 arrived = False
-                    if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(measured.get("joints"), dict):
+                    if "joints" in cmd and isinstance(cmd["joints"], dict):
+                        if not isinstance(measured.get("joints"), dict):
+                            return False
                         for jk, jv in cmd["joints"].items():
                             if jk in measured["joints"] and abs(float(jv) - float(measured["joints"][jk])) > 0.04:
                                 arrived = False
                                 break
                     return arrived
+
+                def _residual_info(measured, reason):
+                    res_info = {"waypoint": i, "mode": mode, "reason": reason}
+                    if not isinstance(measured, dict):
+                        return res_info
+                    if "base" in cmd and isinstance(measured.get("odometry"), dict):
+                        od = measured["odometry"]
+                        bx, by, byaw = cmd["base"]
+                        res_info["base_pos_err_m"] = round(math.hypot(float(bx)-float(od.get("x", 0.0)), float(by)-float(od.get("y", 0.0))), 4)
+                        res_info["base_yaw_err_rad"] = round(abs((float(byaw)-float(od.get("yaw", 0.0))+math.pi)%(2*math.pi)-math.pi), 4)
+                    if "tcp" in cmd and isinstance(measured.get("tcp"), dict) and "p" in measured["tcp"]:
+                        t_mat = latched_tcp_odom if latched_tcp_odom is not None else (_tcp_cmd_to_odom_matrix(cmd["tcp"], measured.get("odometry")) if isinstance(cmd["tcp"], dict) else np.asarray(cmd["tcp"], dtype=float))
+                        if t_mat is not None:
+                            c_p = measured["tcp"]["p"]
+                            res_info["tcp_pos_err_m"] = round(math.sqrt(sum((float(a)-float(b))**2 for a, b in zip(t_mat[:3, 3], c_p))), 4)
+                            if "q" in measured["tcp"]:
+                                c_r = rotation(measured["tcp"]["q"])
+                                tr = float(np.clip((np.trace(c_r.T @ t_mat[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))
+                                res_info["tcp_rot_err_rad"] = round(math.acos(tr), 4)
+                    if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(measured.get("joints"), dict):
+                        jerrs = [abs(float(jv) - float(measured["joints"][jk])) for jk, jv in cmd["joints"].items() if jk in measured["joints"]]
+                        if jerrs:
+                            res_info["joint_max_err_rad"] = round(max(jerrs), 4)
+                    return res_info
+
+                def _progress_made(prev_m, cur_m):
+                    if not (isinstance(prev_m, dict) and isinstance(cur_m, dict)):
+                        return True
+                    if "base" in cmd and isinstance(prev_m.get("odometry"), dict) and isinstance(cur_m.get("odometry"), dict):
+                        po, co = prev_m["odometry"], cur_m["odometry"]
+                        if math.hypot(float(co.get("x", 0.0)) - float(po.get("x", 0.0)), float(co.get("y", 0.0)) - float(po.get("y", 0.0))) >= 0.004:
+                            return True
+                        if abs((float(co.get("yaw", 0.0)) - float(po.get("yaw", 0.0)) + math.pi) % (2 * math.pi) - math.pi) >= 0.015:
+                            return True
+                    if "tcp" in cmd and isinstance(prev_m.get("tcp"), dict) and isinstance(cur_m.get("tcp"), dict):
+                        pp, cp = prev_m["tcp"].get("p"), cur_m["tcp"].get("p")
+                        if pp and cp and math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(pp, cp))) >= 0.004:
+                            return True
+                        pq, cq = prev_m["tcp"].get("q"), cur_m["tcp"].get("q")
+                        if pq and cq:
+                            pr, cr = rotation(pq), rotation(cq)
+                            tr = float(np.clip((np.trace(pr.T @ cr) - 1.0) / 2.0, -1.0, 1.0))
+                            if math.acos(tr) >= 0.02:
+                                return True
+                    if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(prev_m.get("joints"), dict) and isinstance(cur_m.get("joints"), dict):
+                        for jk in cmd["joints"]:
+                            if jk in prev_m["joints"] and jk in cur_m["joints"]:
+                                if abs(float(cur_m["joints"][jk]) - float(prev_m["joints"][jk])) >= 0.01:
+                                    return True
+                    return False
+
+                prev_measured = None
+                stall_chunks = 0
+                gripper_settled_sync = False
+                stalled_exit = False
                 for offset in range(0, total, 4):
                     if rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
@@ -276,6 +344,8 @@ class LiteMotion:
                         result = rt.link.command(cmd)
                         if isinstance(result, dict) and result.get("ok") is False:
                             raise ValueError("Robot port declined command")
+                        if isinstance(result, dict) and result.get("gripper_steps_consumed") is not None:
+                            gripper_settled_sync = True
                         intended = cmd
                         sent += 1
                     count = min(4, total-offset)
@@ -284,35 +354,37 @@ class LiteMotion:
                     ticks += count
                     measured = rt.robot.state()
                     rt.audit("actions", execution=ev, measured=measured, clock_ticks=ticks)
+                    # Early exit on RoboCasa gripper-only command already settled synchronously in POST /command
+                    if not has_motion and "gripper" in cmd and rt.robot.group == "robocasa" and mode != "dwell":
+                        if gripper_settled_sync or (offset + count >= 8):
+                            job["log"].append(f"waypoint {i} gripper_settled")
+                            break
                     # Check measured arrival on base/tcp/joints for async ports
-                    if mode != "dwell" and rt.robot.group != "robotwin" and isinstance(measured, dict):
-                        if _is_arrived(measured) and "gripper" not in cmd:
+                    if has_motion and mode != "dwell" and rt.robot.group != "robotwin" and isinstance(measured, dict):
+                        gripper_ok = ("gripper" not in cmd) or (rt.robot.group == "robocasa") or (offset + count >= 8)
+                        if _is_arrived(measured) and gripper_ok:
                             job["log"].append(f"waypoint {i} arrived")
                             break
+                        # Stall early-exit ONLY for arrival/strict_arrival (never contact or dwell)
+                        if mode in ("arrival", "strict_arrival") and offset >= 8 and prev_measured is not None:
+                            if _progress_made(prev_measured, measured):
+                                stall_chunks = 0
+                            else:
+                                stall_chunks += 1
+                                if stall_chunks >= 3:
+                                    waypoint_residuals.append(_residual_info(measured, "stalled"))
+                                    job["log"].append(f"waypoint {i} stalled")
+                                    status = "failed"
+                                    failure_reason = "stalled"
+                                    note = f"Waypoint {i} stalled without reaching target. Check obstacles/residuals and replan."
+                                    stalled_exit = True
+                                    break
+                    prev_measured = measured
                 else:
-                    if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group != "robotwin" and any(k in cmd for k in ("base", "tcp", "joints")):
+                    if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group != "robotwin" and has_motion:
                         measured = rt.robot.state()
                         if not _is_arrived(measured):
-                            res_info = {"waypoint": i, "mode": mode, "reason": "timeout"}
-                            if "base" in cmd and isinstance(measured.get("odometry"), dict):
-                                od = measured["odometry"]
-                                bx, by, byaw = cmd["base"]
-                                res_info["base_pos_err_m"] = round(math.hypot(float(bx)-float(od.get("x", 0.0)), float(by)-float(od.get("y", 0.0))), 4)
-                                res_info["base_yaw_err_rad"] = round(abs((float(byaw)-float(od.get("yaw", 0.0))+math.pi)%(2*math.pi)-math.pi), 4)
-                            if "tcp" in cmd and isinstance(measured.get("tcp"), dict) and "p" in measured["tcp"]:
-                                t_mat = latched_tcp_odom if latched_tcp_odom is not None else (_tcp_cmd_to_odom_matrix(cmd["tcp"], measured.get("odometry")) if isinstance(cmd["tcp"], dict) else np.asarray(cmd["tcp"], dtype=float))
-                                if t_mat is not None:
-                                    c_p = measured["tcp"]["p"]
-                                    res_info["tcp_pos_err_m"] = round(math.sqrt(sum((float(a)-float(b))**2 for a, b in zip(t_mat[:3, 3], c_p))), 4)
-                                    if "q" in measured["tcp"]:
-                                        c_r = rotation(measured["tcp"]["q"])
-                                        tr = float(np.clip((np.trace(c_r.T @ t_mat[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))
-                                        res_info["tcp_rot_err_rad"] = round(math.acos(tr), 4)
-                            if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(measured.get("joints"), dict):
-                                jerrs = [abs(float(jv) - float(measured["joints"][jk])) for jk, jv in cmd["joints"].items() if jk in measured["joints"]]
-                                if jerrs:
-                                    res_info["joint_max_err_rad"] = round(max(jerrs), 4)
-                            waypoint_residuals.append(res_info)
+                            waypoint_residuals.append(_residual_info(measured, "timeout"))
                             job["log"].append(f"waypoint {i} timeout")
                             if mode == "strict_arrival" or item.get("require_arrived"):
                                 status = "failed"
@@ -323,6 +395,8 @@ class LiteMotion:
                                 failure_reason = "partial_progress"
                             continue
                     job["log"].append(f"waypoint {i} elapsed")
+                if stalled_exit:
+                    break
         except InterruptedError as exc:
             status, failure_reason, note = "stopped", "stopped", str(exc)
         except HttpError as exc:

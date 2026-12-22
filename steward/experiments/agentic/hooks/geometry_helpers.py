@@ -189,10 +189,14 @@ def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
                     }
                     if robot_odom is not None:
                         try:
+                            import math as _math
                             pre = reachability_precheck(med, robot_odom)
+                            bx, by, bz = pre["target_base_xyz"]
                             rinfo = {
                                 "ok": pre["reachable"],
                                 "horiz_m": pre["horizontal_reach_m"],
+                                "base_xyz": [round(bx, 3), round(by, 3), round(bz, 3)],
+                                "bearing_deg": round(_math.degrees(_math.atan2(by, bx)), 1),
                             }
                             if not pre["reachable"]:
                                 rinfo["suggested_base"] = pre["suggested_base_pose"]

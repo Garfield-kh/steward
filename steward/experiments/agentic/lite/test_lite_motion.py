@@ -65,15 +65,15 @@ class TestLite(unittest.TestCase):
         token=rec["id"]
         self.assertEqual(rec["plan"]["commands"][0]["ticks"],10)
         self.assertEqual(rec["plan"]["commands"][0]["budget_source"],"explicit")
-        self.assertEqual(rec["plan"]["commands"][1]["ticks"],25)
+        self.assertEqual(rec["plan"]["commands"][1]["ticks"],18)
         self.assertEqual(rec["plan"]["commands"][1]["budget_source"],"auto")
         before=lm.predict(dict(waypoints=[dict(gripper="open")]))["id"]
         job=lm.wait(lm.run(token)["id"])
         self.assertEqual(job["state"],"succeeded")
         self.assertEqual(lm.rt.link.command.call_count,2)
         # TCP arrives on first chunk (1 wait) + 25 auto gripper ticks -> 7 chunks => 8 wait calls
-        self.assertEqual(self.ticks.call_count,8)
-        self.assertEqual(lm.rt.hooks.event.call_count,10)  # two plans and eight motion checks
+        self.assertEqual(self.ticks.call_count,6)
+        self.assertEqual(lm.rt.hooks.event.call_count,8)  # two plans and six motion checks
         self.assertEqual(len(job["postcondition"]["waypoint_budgets"]),2)
         self.assertEqual(lm.rt.after_motion.call_count,1)
         self.assertTrue(lm.receipt(before)["expired"])
@@ -195,14 +195,14 @@ class TestLite(unittest.TestCase):
         ]))
         self.assertTrue(rec["feasible"])
         cmds=rec["plan"]["commands"]
-        self.assertEqual([c["ticks"] for c in cmds], [60, 160, 12])
+        self.assertEqual([c["ticks"] for c in cmds], [46, 120, 12])
         self.assertEqual([c["budget_source"] for c in cmds], ["auto", "auto", "explicit"])
-        self.assertFalse(rec["plan"]["budget_clamped"])
+        self.assertTrue(rec["plan"]["budget_clamped"])
 
-        # Long move clamps at 400 ticks and reports budget_clamped=True
+        # Long move clamps at 120 auto ticks and reports budget_clamped=True
         rec_long=lm.predict(dict(waypoints=[dict(base=[0.0, 6.0, math.pi/2])]))
         self.assertTrue(rec_long["feasible"])
-        self.assertEqual(rec_long["plan"]["commands"][0]["ticks"], 400)
+        self.assertEqual(rec_long["plan"]["commands"][0]["ticks"], 120)
         self.assertTrue(rec_long["plan"]["commands"][0]["budget_clamped"])
         self.assertTrue(rec_long["plan"]["budget_clamped"])
 
@@ -263,6 +263,33 @@ class TestLite(unittest.TestCase):
         rec_req = lm.predict(dict(waypoints=[dict(gripper="open")]))
         self.assertFalse(rec_req["feasible"])
         self.assertIn("inactive", rec_req["issues"][0].lower())
+
+    def test_robocasa_gripper_early_exit_and_stall_protection(self):
+        # 1. Combined tcp + gripper exits early on arrival (4 ticks, NOT 60 ticks!)
+        lm = setup("robocasa-panda-omron")
+        wp = dict(tcp=lm.rt.robot.state()["tcp"], gripper="open", ticks=60)
+        rec = lm.predict(dict(waypoints=[wp]))
+        job = lm.wait(lm.run(rec["id"])["id"], 10.)
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(job["postcondition"]["ticks"], 4)
+        self.assertEqual(job["log"], ["waypoint 0 arrived"])
+
+        # 2. Stationary/blocked base triggers stall early-exit in 20 ticks (NOT 100 ticks!)
+        lm2 = setup("robocasa-panda-omron")
+        lm2.rt.link.command.side_effect = None
+        lm2.rt.link.command.return_value = {"ok": True}
+        rec2 = lm2.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], ticks=100)]))
+        job2 = lm2.wait(lm2.run(rec2["id"])["id"], 10.)
+        self.assertEqual(job2["state"], "failed")
+        self.assertEqual(job2["postcondition"]["failure_reason"], "stalled")
+        self.assertEqual(job2["postcondition"]["ticks"], 20)
+        self.assertEqual(job2["log"], ["waypoint 0 stalled"])
+
+        # 3. Contact mode does NOT stall-abort even when stationary
+        rec3 = lm2.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], mode="contact", ticks=24)]))
+        job3 = lm2.wait(lm2.run(rec3["id"])["id"], 10.)
+        self.assertEqual(job3["state"], "succeeded")
+        self.assertEqual(job3["postcondition"]["ticks"], 24)
 
 
 if __name__=='__main__':

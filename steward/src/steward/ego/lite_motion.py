@@ -7,7 +7,7 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from steward.ego.lite_port_motion import number, pose, prepare, xyzq
+from steward.ego.lite_port_motion import _tcp_cmd_to_odom_matrix, number, pose, prepare, rotation, xyzq
 from steward.net import call, HttpError
 
 
@@ -47,8 +47,8 @@ def _atomic(robot, verb, args):
         o = s["odometry"]
         if base:
             wp["base"] = [o["x"] + dx, o["y"] + dy, o["yaw"] + yaw]
-        elif robot.group == "robocasa":
-            # Preserve measured wrist pitch and roll, not any earlier latched target.
+        elif robot.group == "robocasa" and not isinstance(s.get("tcp"), dict):
+            # Legacy planar fallback only when port state lacks full 3D TCP pose.
             c, sn = math.cos(o["yaw"]), math.sin(o["yaw"])
             if abs(c * dy - sn * dx) > .002:
                 raise ValueError("RoboCasa TCP must stay on the base forward axis; align base separately.")
@@ -121,7 +121,12 @@ class LiteMotion:
             else:
                 raise ValueError("Supply waypoints or program_id.")
             cmds = prepare(rt.robot, wps, rt.corrections.snapshot())
-            plan.update(waypoints=deepcopy(wps), commands=cmds, ticks=sum(c["ticks"] for c in cmds))
+            plan.update(
+                waypoints=deepcopy(wps),
+                commands=cmds,
+                ticks=sum(c["ticks"] for c in cmds),
+                budget_clamped=any(bool(c.get("budget_clamped", False)) for c in cmds),
+            )
             verdict = self._event(skill, "on_plan", self._context(plan))
             if verdict.get("reject"):
                 raise ValueError("plugin veto: " + verdict["reject"])
@@ -208,6 +213,43 @@ class LiteMotion:
             params = self._context(plan)
             for i, item in enumerate(plan["commands"]):
                 cmd, total = item["command"], item["ticks"]
+                mode = str(item.get("mode") or "arrival")
+                latched_tcp_odom = None
+                if "tcp" in cmd:
+                    if isinstance(cmd["tcp"], dict):
+                        try:
+                            pre_state = rt.robot.state()
+                        except Exception:
+                            pre_state = None
+                        if isinstance(pre_state, dict):
+                            latched_tcp_odom = _tcp_cmd_to_odom_matrix(cmd["tcp"], pre_state.get("odometry"))
+                    else:
+                        latched_tcp_odom = np.asarray(cmd["tcp"], dtype=float)
+                def _is_arrived(measured):
+                    if not isinstance(measured, dict):
+                        return False
+                    arrived = True
+                    if "base" in cmd and isinstance(measured.get("odometry"), dict):
+                        od = measured["odometry"]
+                        bx, by, byaw = cmd["base"]
+                        if math.hypot(float(bx)-float(od.get("x", 0.0)), float(by)-float(od.get("y", 0.0))) > 0.015 or abs((float(byaw)-float(od.get("yaw", 0.0))+math.pi)%(2*math.pi)-math.pi) > 0.03:
+                            arrived = False
+                    if "tcp" in cmd and isinstance(measured.get("tcp"), dict) and "p" in measured["tcp"]:
+                        t_mat = latched_tcp_odom if latched_tcp_odom is not None else (_tcp_cmd_to_odom_matrix(cmd["tcp"], measured.get("odometry")) if isinstance(cmd["tcp"], dict) else np.asarray(cmd["tcp"], dtype=float))
+                        c_p = measured["tcp"]["p"]
+                        if t_mat is None or math.sqrt(sum((float(a)-float(b))**2 for a, b in zip(t_mat[:3, 3], c_p))) > 0.015:
+                            arrived = False
+                        elif "q" in measured["tcp"]:
+                            c_r = rotation(measured["tcp"]["q"])
+                            tr = float(np.clip((np.trace(c_r.T @ t_mat[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))
+                            if math.acos(tr) > 0.08:
+                                arrived = False
+                    if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(measured.get("joints"), dict):
+                        for jk, jv in cmd["joints"].items():
+                            if jk in measured["joints"] and abs(float(jv) - float(measured["joints"][jk])) > 0.04:
+                                arrived = False
+                                break
+                    return arrived
                 for offset in range(0, total, 4):
                     if rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
@@ -231,8 +273,29 @@ class LiteMotion:
                     if rt.robot.group != "robotwin":
                         call("POST", rt.link.url + "/clock/wait", dict(seconds=.05*count,timeoutS=70),timeout=90)
                     ticks += count
-                    rt.audit("actions", execution=ev, measured=rt.robot.state(), clock_ticks=ticks)
-                job["log"].append(f"waypoint {i} elapsed")
+                    measured = rt.robot.state()
+                    rt.audit("actions", execution=ev, measured=measured, clock_ticks=ticks)
+                    # Check measured arrival on base/tcp/joints for async ports
+                    if mode != "dwell" and rt.robot.group != "robotwin" and isinstance(measured, dict):
+                        if _is_arrived(measured) and "gripper" not in cmd:
+                            job["log"].append(f"waypoint {i} arrived")
+                            break
+                else:
+                    if mode in ("arrival", "strict_arrival") and rt.robot.group != "robotwin" and any(k in cmd for k in ("base", "tcp", "joints")):
+                        measured = rt.robot.state()
+                        if not _is_arrived(measured):
+                            job["log"].append(f"waypoint {i} timeout")
+                            if mode == "strict_arrival":
+                                if rt.robot.group == "robocasa":
+                                    try:
+                                        rt.link.command({"hold": "all"})
+                                    except Exception:
+                                        pass
+                                status = "failed"
+                                note = f"Waypoint {i} timeout before arrival. Check actual poses and fresh RGB-D."
+                                break
+                            continue
+                    job["log"].append(f"waypoint {i} elapsed")
         except InterruptedError as exc:
             status, note = "stopped", str(exc)
         except HttpError as exc:
@@ -245,9 +308,19 @@ class LiteMotion:
             actual = {}
         # after_motion reads the completed state, while polling must not return a
         # terminal job before receipt invalidation and the scene update finish.
+        waypoint_budgets = [
+            dict(
+                ticks=c["ticks"],
+                budget_source=c.get("budget_source"),
+                estimated_seconds=c.get("estimated_seconds"),
+                budget_clamped=bool(c.get("budget_clamped", False)),
+            )
+            for c in plan.get("commands", [])
+        ]
         job = deepcopy(job)
         job.update(state=status, message=note, postcondition=dict(actual=actual, intended=intended,
-                   commands=sent, ticks=ticks, verification="Re-observe all relevant objects after motion"))
+                   commands=sent, ticks=ticks, waypoint_budgets=waypoint_budgets,
+                   verification="Re-observe all relevant objects after motion"))
         job["timing"].append(dict(phase=job["skill"], wallS=round(time.monotonic()-start, 4)))
         self.current = job
         try:

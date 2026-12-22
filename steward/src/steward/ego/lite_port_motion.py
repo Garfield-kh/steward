@@ -110,7 +110,7 @@ COMMON=('All poses are absolute in odometry metres, +Z up, radians, quaternion [
         'Optional q or yaw_rad. Gripper strings open/close. Goals stay latched. '
         'No automatic object classification or avoidance. Reobserve after contact.')
 GUIDES={
-    'libero':('Fixed Panda. Waypoint fields tcp (grasp center), gripper, ticks (1..100 default 8 at 20 Hz). '
+    'libero':('Fixed Panda. Waypoint fields tcp (grasp center), gripper, ticks (1..400 at 20 Hz; auto-scaled from motion distance when omitted). '
               'tcp accepts xyz for vertical jaws, optional yaw_rad about +Z, q for arbitrary grip-site orientation, or 4x4 transform. '
               'Vertical default has local +Z down and local Y jaw opening along odometry X. '
               'Finger encoder gap is evidence only. Close and allow time to settle. '),
@@ -119,14 +119,163 @@ GUIDES={
                 'gripper_left/right (open,close or fraction 1 open), or joints map such as L_joint1, R_joint2 in radians instead of that arm TCP. '
                 'Each waypoint sends one official synchronous action; gripper settling can cost additional actions. No ticks parameter. '
                 'Hooks operate at action boundaries. Measured poses use fixed base axes +X forward +Y left. '),
-    'robocasa':('Mobile Panda. Waypoint fields base:[x,y,yaw] for pivot odometry or joints:{lift,reach,wrist_yaw,wrist_pitch,wrist_roll} for arm, '
-                'optional gripper and ticks (1..100 default 8 at 20 Hz). Move base separately before arm. '
-                'TCP is constrained to base forward axis at 0.21+reach metres from pivot, lift metres above floor. '
-                'Use base pose and target for alignment; no automatic driving. Optional tcp instead of joints if already aligned within 10 mm. '
-                'TCP angles use yaw_rad around +Z relative to base, vertical tool by default, jaws along forward axis. '
+    'robocasa':('Mobile Panda. Waypoint fields tcp (FULL 6-DoF 3D target: [x,y,z], {p,q}, {key,offset_m}, or 4x4 transform, '
+                'with optional q in odometry frame or yaw_rad around +Z relative to base; vertical tool by default with jaws along forward axis), '
+                'base:[x,y,yaw] for pivot odometry, or planar joints:{lift,reach,wrist_yaw,wrist_pitch,wrist_roll}, '
+                'plus optional gripper, keep_arm:true (on gripper commands to preserve the active arm target), '
+                'mode ("arrival" default, "contact" to push/pull drawers/doors/racks against resistance without stall-cancel, '
+                'or "dwell" for sustained press for exact ticks), and ticks (1..400 at 20 Hz; auto-scaled from motion distance when omitted). '
+                'Full 3D tcp works anywhere within arm reach (~0.85 m from shoulder, z in [0.40, 1.85] m) — no need to move the mobile base for small sideways adjustments; '
+                'move base separately only when the target is out of arm reach. '
                 'A changed gripper command itself can advance up to 20 extra official steps. ')
 }
 PLANAR={'lift','reach','wrist_yaw','wrist_roll','wrist_pitch'}
+VALID_MOTION_MODES=('arrival','strict_arrival','contact','dwell')
+ROBOCASA_LATERAL_TOLERANCE_M=0.01
+ROBOCASA_MAX_HORIZONTAL_REACH_M=0.95
+ROBOCASA_MIN_Z_M=0.40
+ROBOCASA_MAX_Z_M=2.25
+MAX_ASYNC_TICKS=400
+DEFAULT_MOTION_BUDGET_CONFIG={
+    'base_mps':0.30,
+    'base_radps':0.50,
+    'arm_mps':0.10,
+    'arm_radps':0.50,
+    'safety_factor':1.5,
+    'settle_seconds':0.5,
+    'gripper_settle_seconds':0.5,
+    'min_ticks':8,
+    'max_auto_ticks':MAX_ASYNC_TICKS,
+}
+
+
+def wrap_pi(angle:float)->float:
+    return math.atan2(math.sin(angle),math.cos(angle))
+
+
+def _tcp_cmd_to_odom_matrix(tcp_cmd,odom=None)->np.ndarray:
+    if isinstance(tcp_cmd,dict):
+        t_local=rigid(tcp_cmd['position'],rotation(tcp_cmd['orientation']))
+        if tcp_cmd.get('frame')=='base' and isinstance(odom,dict) and all(k in odom for k in ('x','y','yaw')):
+            return base_pose(odom)@t_local
+        return t_local
+    return np.asarray(tcp_cmd,dtype=float)
+
+
+def estimate_motion_ticks(cmd:dict,ref_state:dict,control_hz:float=20.0,config:dict|None=None)->dict:
+    cfg=dict(DEFAULT_MOTION_BUDGET_CONFIG)
+    if config:
+        cfg.update(config)
+    hz=number(control_hz)
+    if hz<=0:
+        raise ValueError('control_hz must be positive')
+    ref=ref_state or {}
+
+    base_time=0.0
+    has_base='base' in cmd and cmd['base'] is not None
+    if has_base:
+        tb=cmd['base']
+        odom=ref.get('odometry') or {}
+        ax=float(odom.get('x',tb[0]))
+        ay=float(odom.get('y',tb[1]))
+        ayaw=float(odom.get('yaw',tb[2]))
+        dist_xy=math.hypot(float(tb[0])-ax,float(tb[1])-ay)
+        dyaw=abs(wrap_pi(float(tb[2])-ayaw))
+        base_time=max(dist_xy/float(cfg['base_mps']),dyaw/float(cfg['base_radps']))
+
+    arm_time=0.0
+    has_tcp='tcp' in cmd and cmd['tcp'] is not None
+    if has_tcp:
+        target_m=_tcp_cmd_to_odom_matrix(cmd['tcp'],ref.get('odometry'))
+        ref_tcp=ref.get('tcp')
+        if ref_tcp is not None:
+            ref_m=pose(ref_tcp) if isinstance(ref_tcp,dict) else np.asarray(ref_tcp,dtype=float)
+            tcp_dist=float(np.linalg.norm(target_m[:3,3]-ref_m[:3,3]))
+            r_rel=ref_m[:3,:3].T@target_m[:3,:3]
+            tcp_rot=float(Rotation.from_matrix(r_rel).magnitude())
+            arm_time=max(arm_time,tcp_dist/float(cfg['arm_mps']),tcp_rot/float(cfg['arm_radps']))
+        elif isinstance(cmd['tcp'],dict) and cmd['tcp'].get('frame')=='base':
+            ref_j=ref.get('joints') or {}
+            if 'lift' in ref_j and 'reach' in ref_j:
+                ref_p_base=np.array([0.21+float(ref_j['reach']),0.0,float(ref_j['lift'])],dtype=float)
+                tcp_dist=float(np.linalg.norm(np.asarray(cmd['tcp']['position'],dtype=float)-ref_p_base))
+                arm_time=max(arm_time,tcp_dist/float(cfg['arm_mps']))
+
+    target_j=cmd.get('joints') or {}
+    has_joints=bool(target_j)
+    if has_joints:
+        ref_j=ref.get('joints') or {}
+        if set(target_j)&PLANAR:
+            dlift=float(target_j['lift'])-float(ref_j.get('lift',target_j['lift'])) if 'lift' in target_j else 0.0
+            dreach=float(target_j['reach'])-float(ref_j.get('reach',target_j['reach'])) if 'reach' in target_j else 0.0
+            tcp_dist=math.hypot(dlift,dreach)
+            # Reconstruct exact 3D wrist rotation magnitude (including implicit 0.0 pitch/roll reset on RoboCasa planar cmds)
+            cur_y=float(ref_j.get('wrist_yaw',0.0))
+            cur_p=float(ref_j.get('wrist_pitch',0.0))
+            cur_r=float(ref_j.get('wrist_roll',0.0))
+            tgt_y=float(target_j.get('wrist_yaw',cur_y))
+            tgt_p=float(target_j.get('wrist_pitch',0.0))
+            tgt_r=float(target_j.get('wrist_roll',0.0))
+            r0=Rotation.from_euler('ZYX',[cur_y,cur_p,cur_r]).as_matrix()
+            r1=Rotation.from_euler('ZYX',[tgt_y,tgt_p,tgt_r]).as_matrix()
+            tcp_rot=float(Rotation.from_matrix(r0.T@r1).magnitude())
+            arm_time=max(arm_time,tcp_dist/float(cfg['arm_mps']),tcp_rot/float(cfg['arm_radps']))
+        else:
+            max_j=max((abs(float(v)-float(ref_j.get(k,v))) for k,v in target_j.items()),default=0.0)
+            arm_time=max(arm_time,max_j/float(cfg['arm_radps']))
+
+    has_arm=has_tcp or has_joints
+    has_gripper='gripper' in cmd and cmd['gripper'] is not None
+    motion_time=max(base_time,arm_time)
+    if has_gripper and not has_base and not has_arm:
+        motion_time+=float(cfg.get('gripper_settle_seconds',0.5))
+
+    estimated_seconds=float(cfg['settle_seconds'])+float(cfg['safety_factor'])*motion_time
+    raw_ticks=math.ceil(hz*estimated_seconds-1e-9)
+    min_ticks=int(cfg['min_ticks'])
+    max_auto_ticks=int(cfg['max_auto_ticks'])
+    clamped_ticks=max(min_ticks,min(max_auto_ticks,raw_ticks))
+    return dict(
+        ticks=int(clamped_ticks),
+        estimated_seconds=round(float(estimated_seconds),4),
+        budget_source='auto',
+        budget_clamped=bool(raw_ticks>max_auto_ticks),
+    )
+
+
+class LateralAlignmentError(ValueError):
+    """Raised when a RoboCasa TCP target exceeds the forward-axis lateral margin."""
+
+    def __init__(self,message:str,diagnostics:dict):
+        super().__init__(message)
+        self.diagnostics=diagnostics
+
+
+def diagnose_robocasa_lateral(odom,target_p,tolerance_m:float=ROBOCASA_LATERAL_TOLERANCE_M)->dict:
+    p=np.asarray(target_p,dtype=float)
+    local=np.linalg.inv(base_pose(odom))@np.r_[p[:3],1.]
+    forward_m=float(local[0])
+    lateral_m=float(local[1])
+    lateral_mm=lateral_m*1000.0
+    tolerance_mm=float(tolerance_m)*1000.0
+    excess_mm=max(0.0,abs(lateral_mm)-tolerance_mm)
+    yaw=float(odom['yaw'])
+    dx=-math.sin(yaw)*lateral_m
+    dy=math.cos(yaw)*lateral_m
+    delta_yaw=math.atan2(lateral_m,forward_m)
+    return dict(
+        within_tolerance=abs(lateral_m)<=tolerance_m,
+        forward_offset_m=round(forward_m,4),
+        lateral_offset_m=round(lateral_m,4),
+        lateral_offset_mm=round(lateral_mm,2),
+        tolerance_mm=round(tolerance_mm,2),
+        excess_mm=round(excess_mm,2),
+        direction='left' if lateral_m>0 else ('right' if lateral_m<0 else 'aligned'),
+        suggested_base_shift_m=[round(dx,4),round(dy,4)],
+        suggested_base_pose_shift=[round(float(odom['x'])+dx,4),round(float(odom['y'])+dy,4),round(yaw,4)],
+        suggested_base_yaw_delta_rad=round(delta_yaw,4),
+        suggested_base_yaw_rad=round(yaw+delta_yaw,4),
+    )
 
 
 def request(v,tracks):
@@ -154,6 +303,12 @@ def prepare(robot,waypoints,tracks):
     if not isinstance(waypoints,list) or not 1<=len(waypoints)<=40:raise ValueError('supply 1..40 waypoints')
     st=robot.state()
     q=st['joints'].copy()
+    cur_ref_state={
+        'joints':dict(st.get('joints') or {}),
+        'odometry':dict(st.get('odometry') or {}),
+    }
+    if 'tcp' in st:
+        cur_ref_state['tcp']=dict(st['tcp']) if isinstance(st['tcp'],dict) else st['tcp']
     rig=robot.rig
     plans=[]
     moved=False
@@ -161,14 +316,38 @@ def prepare(robot,waypoints,tracks):
         if not isinstance(wp,dict):raise ValueError('each waypoint must be an object')
         params=wp.copy();cmd={};errors={}
         twin=robot.group=='robotwin'
-        ticks=params.pop('ticks',1 if twin else 8)
-        if type(ticks)!=int or not 1<=ticks<=(1 if twin else 100):raise ValueError('invalid ticks for this port')
+        mode=params.pop('mode','arrival')
+        if not isinstance(mode,str) or mode not in VALID_MOTION_MODES:
+            raise ValueError(f'invalid mode {mode!r}; expected one of {list(VALID_MOTION_MODES)}')
+        keep_arm=params.pop('keep_arm',False)
+        if not isinstance(keep_arm,bool):
+            raise ValueError('keep_arm must be a boolean')
+        has_explicit_ticks='ticks' in params
+        explicit_ticks=params.pop('ticks',None)
+        if twin:
+            ticks=1 if not has_explicit_ticks else explicit_ticks
+            if type(ticks)!=int or ticks!=1:raise ValueError('invalid ticks for this port')
+        elif has_explicit_ticks:
+            if type(explicit_ticks)!=int or not 1<=explicit_ticks<=MAX_ASYNC_TICKS:raise ValueError('invalid ticks for this port')
+            ticks=explicit_ticks
         for k in ('gripper_left','gripper_right') if twin else ('gripper',):
             if k not in params:continue
             g=params.pop(k)
             if g not in ('open','close') and not (twin and 0<=number(g)<=1):raise ValueError('expected open or close')
             if twin:cmd.setdefault('gripper',{})[k[8].upper()]=g
             else:cmd['gripper']=g
+        if not twin and 'tcp' not in params and 'p' in params:
+            tcp_alias={'p':params.pop('p')}
+            if 'q' in params:tcp_alias['q']=params.pop('q')
+            if 'yaw_rad' in params:tcp_alias['yaw_rad']=params.pop('yaw_rad')
+            elif 'yaw' in params:tcp_alias['yaw_rad']=params.pop('yaw')
+            params['tcp']=tcp_alias
+        elif not twin and 'tcp' in params and isinstance(params['tcp'],(list,tuple)) and ('q' in params or 'yaw' in params or 'yaw_rad' in params):
+            tcp_alias={'p':params.pop('tcp')}
+            if 'q' in params:tcp_alias['q']=params.pop('q')
+            if 'yaw_rad' in params:tcp_alias['yaw_rad']=params.pop('yaw_rad')
+            elif 'yaw' in params:tcp_alias['yaw_rad']=params.pop('yaw')
+            params['tcp']=tcp_alias
         if twin:
             joints=params.pop('joints',{})
             if not isinstance(joints,dict):raise ValueError('joints must map names to radians')
@@ -199,14 +378,77 @@ def prepare(robot,waypoints,tracks):
             elif 'tcp' in params:
                 if moved:raise ValueError('recheck base odometry before predicting tcp')
                 p,r,yaw=request(params.pop('tcp'),tracks)
-                if r is not None:raise ValueError('use planar wrist angles instead of q')
-                local=np.linalg.inv(base_pose(st['odometry']))@np.r_[p,1.]
-                if abs(local[1])>.01:raise ValueError(f'off forward axis by {local[1]:.3f} m, align base first')
-                cmd['joints']=dict(lift=float(p[2]),reach=float(local[0]-rig.arm['tool_offset']),wrist_yaw=yaw or 0.,wrist_pitch=0.,wrist_roll=0.)
+                odom=st['odometry']
+                t_bp=base_pose(odom)
+                if r is None:
+                    r_in_base=Rotation.from_euler('z',yaw or 0.).as_matrix()@np.asarray(rig.arm['tcp']['tool_down'],dtype=float)
+                    r_odom=t_bp[:3,:3]@r_in_base
+                else:
+                    r_odom=r
+                t_base=np.linalg.inv(t_bp)@rigid(p,r_odom)
+                bx,by,bz=float(t_base[0,3]),float(t_base[1,3]),float(t_base[2,3])
+                shoulder_x=float(rig.arm.get('tool_offset',0.21))
+                horiz_reach=math.hypot(bx-shoulder_x,by)
+                if horiz_reach>ROBOCASA_MAX_HORIZONTAL_REACH_M:
+                    syaw=math.atan2(float(p[1])-float(odom['y']),float(p[0])-float(odom['x']))
+                    standoff=shoulder_x+0.34
+                    sx=float(p[0])-standoff*math.cos(syaw)
+                    sy=float(p[1])-standoff*math.sin(syaw)
+                    raise ValueError(
+                        f"TCP target out of Panda 3D arm reach: horizontal distance {horiz_reach:.3f} m from shoulder "
+                        f"exceeds {ROBOCASA_MAX_HORIZONTAL_REACH_M:.2f} m (base-frame xyz=[{bx:.3f}, {by:.3f}, {bz:.3f}]); "
+                        f"move base closer first, e.g. base=[{sx:.3f}, {sy:.3f}, {syaw:.3f}]"
+                    )
+                if not ROBOCASA_MIN_Z_M<=bz<=ROBOCASA_MAX_Z_M:
+                    raise ValueError(
+                        f"TCP target z={bz:.3f} m out of Panda vertical reach "
+                        f"[{ROBOCASA_MIN_Z_M:.2f}, {ROBOCASA_MAX_Z_M:.2f}] m "
+                        f"(base-frame xyz=[{bx:.3f}, {by:.3f}, {bz:.3f}])"
+                    )
+                q_base=np.roll(Rotation.from_matrix(t_base[:3,:3]).as_quat(),1)
+                q_base=q_base/float(np.linalg.norm(q_base))
+                if q_base[0]<0:
+                    q_base=-q_base
+                cmd['tcp']={
+                    'action':'move_tcp',
+                    'frame':'base',
+                    'position':[bx,by,bz],
+                    'orientation':[float(v) for v in q_base],
+                }
             else:
                 j=params.pop('joints',{})
                 if not isinstance(j,dict) or set(j)-PLANAR:raise ValueError('check planar joint names')
                 if j:cmd['joints']={k:number(v) for k,v in j.items()}
+        if keep_arm and robot.group=='robocasa' and 'gripper' in cmd:
+            cmd['keep_arm']=True
         if params or not cmd:raise ValueError(f'waypoint {i} missing command or unknown fields {list(params)}. Check motionAPI.')
-        plans.append(dict(command=cmd,ticks=ticks,ik=errors))
+        if twin:
+            budget_source='explicit' if has_explicit_ticks else 'synchronous'
+            estimated_seconds=None
+            budget_clamped=False
+        elif has_explicit_ticks:
+            budget_source='explicit'
+            estimated_seconds=round(ticks/20.0,4)
+            budget_clamped=False
+        else:
+            budget=estimate_motion_ticks(cmd,cur_ref_state)
+            ticks=budget['ticks']
+            budget_source=budget['budget_source']
+            estimated_seconds=budget['estimated_seconds']
+            budget_clamped=budget['budget_clamped']
+        if 'base' in cmd:
+            cur_ref_state['odometry']=dict(x=float(cmd['base'][0]),y=float(cmd['base'][1]),yaw=float(cmd['base'][2]))
+        if 'tcp' in cmd:
+            cur_ref_state['tcp']=xyzq(_tcp_cmd_to_odom_matrix(cmd['tcp'],cur_ref_state.get('odometry')))
+        if 'joints' in cmd:
+            cur_ref_state['joints'].update({k:float(v) for k,v in cmd['joints'].items()})
+        plans.append(dict(
+            command=cmd,
+            ticks=ticks,
+            mode=mode,
+            ik=errors,
+            budget_source=budget_source,
+            estimated_seconds=estimated_seconds,
+            budget_clamped=budget_clamped,
+        ))
     return plans

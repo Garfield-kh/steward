@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -99,6 +100,29 @@ class PythonPerception:
         episode, sample = public_frame(self.runtime, camera, sam)
         if policy:
             sample.update(self.runtime.program_snapshot(episode))
+        primary_cam = str(sample["camera"])
+        extra_samples = {}
+        cam_manifest = {}
+        all_cams = list(getattr(self.runtime.estimator, "cameras", {}) or [])
+        intrinsics = getattr(getattr(self.runtime, "link", None), "intrinsics", None) or {}
+        if re.fullmatch(r"[A-Za-z0-9_-]+", primary_cam):
+            cam_manifest[primary_cam] = f"cam_{primary_cam}.npz"
+        for other_cam in all_cams:
+            if not isinstance(other_cam, str) or other_cam == primary_cam:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", other_cam):
+                continue
+            try:
+                other_ep, other_sample = public_frame(self.runtime, other_cam, sam)
+            except Exception:
+                continue
+            if other_ep != episode:
+                continue
+            if other_cam in intrinsics:
+                other_sample["K"] = intrinsics[other_cam]
+            extra_samples[other_cam] = other_sample
+            cam_manifest[other_cam] = f"cam_{other_cam}.npz"
+        sample["cameras_json"] = np.array(json.dumps({"primary": primary_cam, "cameras": cam_manifest}))
         if episode != self.episode:
             self.frames.clear()
             self.programs.clear()
@@ -123,6 +147,10 @@ class PythonPerception:
         with tempfile.TemporaryDirectory(dir=self.root) as temp:
             staged = Path(temp)
             np.savez_compressed(staged / "f0.npz", **sample)
+            if primary_cam in cam_manifest:
+                shutil.copyfile(staged / "f0.npz", staged / cam_manifest[primary_cam])
+            for other_cam, other_sample in extra_samples.items():
+                np.savez_compressed(staged / cam_manifest[other_cam], **other_sample)
             for index, old in enumerate(previous, 1):
                 destination = staged / f"f{index}.npz"
                 try:

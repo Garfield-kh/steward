@@ -16,7 +16,7 @@ from PIL import Image
 
 
 IMAGE = os.environ.get("STEWARD_PERCEPTION_PYTHON_IMAGE", "steward-perception-python:1")
-FRAME = re.compile(r"f[0-9]+(?:_masks)?\.npz")
+FRAME = re.compile(r"(?:f[0-9]+(?:_masks)?|cam_[A-Za-z0-9_-]+)\.npz")
 STDOUT_LIMIT = 6 * 1024 * 1024
 STDERR_LIMIT = 128 * 1024
 

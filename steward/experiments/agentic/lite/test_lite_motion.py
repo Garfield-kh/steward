@@ -65,15 +65,15 @@ class TestLite(unittest.TestCase):
         token=rec["id"]
         self.assertEqual(rec["plan"]["commands"][0]["ticks"],10)
         self.assertEqual(rec["plan"]["commands"][0]["budget_source"],"explicit")
-        self.assertEqual(rec["plan"]["commands"][1]["ticks"],18)
+        self.assertEqual(rec["plan"]["commands"][1]["ticks"],25)
         self.assertEqual(rec["plan"]["commands"][1]["budget_source"],"auto")
         before=lm.predict(dict(waypoints=[dict(gripper="open")]))["id"]
         job=lm.wait(lm.run(token)["id"])
         self.assertEqual(job["state"],"succeeded")
         self.assertEqual(lm.rt.link.command.call_count,2)
         # TCP arrives on first chunk (1 wait) + 25 auto gripper ticks -> 7 chunks => 8 wait calls
-        self.assertEqual(self.ticks.call_count,6)
-        self.assertEqual(lm.rt.hooks.event.call_count,8)  # two plans and six motion checks
+        self.assertEqual(self.ticks.call_count,8)
+        self.assertEqual(lm.rt.hooks.event.call_count,10)  # two plans and eight motion checks
         self.assertEqual(len(job["postcondition"]["waypoint_budgets"]),2)
         self.assertEqual(lm.rt.after_motion.call_count,1)
         self.assertTrue(lm.receipt(before)["expired"])
@@ -285,11 +285,28 @@ class TestLite(unittest.TestCase):
         self.assertEqual(job2["postcondition"]["ticks"], 20)
         self.assertEqual(job2["log"], ["waypoint 0 stalled"])
 
-        # 3. Contact mode does NOT stall-abort even when stationary
-        rec3 = lm2.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], mode="contact", ticks=24)]))
+        # 3. Contact mode does NOT stall-abort or gripper-early-exit even when at target/stationary
+        rec3 = lm2.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], gripper="close", mode="contact", ticks=24)]))
         job3 = lm2.wait(lm2.run(rec3["id"])["id"], 10.)
         self.assertEqual(job3["state"], "succeeded")
         self.assertEqual(job3["postcondition"]["ticks"], 24)
+
+        # 4. Steady slow motion (+3mm/chunk = +9mm over 12-tick window) does NOT false-stall
+        from unittest.mock import patch
+        import copy as _copy
+        from steward.ego import lite_motion as _lm_mod
+        lm3 = setup("robocasa-panda-omron")
+        lm3.rt.link.command.side_effect = None
+        lm3.rt.link.command.return_value = {"ok": True}
+        st3 = lm3.rt.robot.state()
+        def _step_slow(*_a, **_kw):
+            st3["odometry"]["y"] += 0.003
+        lm3.rt.robot.state = lambda: _copy.deepcopy(st3)
+        with patch.object(_lm_mod, "call", side_effect=_step_slow):
+            rec4 = lm3.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], ticks=28)]))
+            job4 = lm3.wait(lm3.run(rec4["id"])["id"], 10.)
+        self.assertNotEqual(job4["postcondition"]["failure_reason"], "stalled")
+        self.assertEqual(job4["postcondition"]["ticks"], 28)
 
 
 if __name__=='__main__':

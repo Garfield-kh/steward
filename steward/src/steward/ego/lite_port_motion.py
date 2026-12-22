@@ -137,6 +137,17 @@ ROBOCASA_MIN_Z_M=0.40
 ROBOCASA_MAX_Z_M=2.25
 MAX_ASYNC_TICKS=400
 DEFAULT_MOTION_BUDGET_CONFIG={
+    'base_mps':0.30,
+    'base_radps':0.50,
+    'arm_mps':0.10,
+    'arm_radps':0.50,
+    'safety_factor':1.5,
+    'settle_seconds':0.5,
+    'gripper_settle_seconds':0.5,
+    'min_ticks':8,
+    'max_auto_ticks':MAX_ASYNC_TICKS,
+}
+ROBOCASA_MOTION_BUDGET_CONFIG={
     'base_mps':0.35,
     'base_radps':0.85,
     'arm_mps':0.20,
@@ -474,7 +485,8 @@ def prepare(robot,waypoints,tracks):
             estimated_seconds=round(ticks/20.0,4)
             budget_clamped=False
         else:
-            budget=estimate_motion_ticks(cmd,cur_ref_state)
+            budget_cfg=ROBOCASA_MOTION_BUDGET_CONFIG if robot.group=='robocasa' else None
+            budget=estimate_motion_ticks(cmd,cur_ref_state,config=budget_cfg)
             ticks=budget['ticks']
             budget_source=budget['budget_source']
             estimated_seconds=budget['estimated_seconds']

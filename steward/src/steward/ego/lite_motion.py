@@ -297,34 +297,34 @@ class LiteMotion:
                             res_info["joint_max_err_rad"] = round(max(jerrs), 4)
                     return res_info
 
-                def _progress_made(prev_m, cur_m):
-                    if not (isinstance(prev_m, dict) and isinstance(cur_m, dict)):
+                def _progress_made(anchor_m, cur_m):
+                    if not (isinstance(anchor_m, dict) and isinstance(cur_m, dict)):
                         return True
-                    if "base" in cmd and isinstance(prev_m.get("odometry"), dict) and isinstance(cur_m.get("odometry"), dict):
-                        po, co = prev_m["odometry"], cur_m["odometry"]
-                        if math.hypot(float(co.get("x", 0.0)) - float(po.get("x", 0.0)), float(co.get("y", 0.0)) - float(po.get("y", 0.0))) >= 0.004:
+                    if "base" in cmd and isinstance(anchor_m.get("odometry"), dict) and isinstance(cur_m.get("odometry"), dict):
+                        po, co = anchor_m["odometry"], cur_m["odometry"]
+                        if math.hypot(float(co.get("x", 0.0)) - float(po.get("x", 0.0)), float(co.get("y", 0.0)) - float(po.get("y", 0.0))) >= 0.006:
                             return True
-                        if abs((float(co.get("yaw", 0.0)) - float(po.get("yaw", 0.0)) + math.pi) % (2 * math.pi) - math.pi) >= 0.015:
+                        if abs((float(co.get("yaw", 0.0)) - float(po.get("yaw", 0.0)) + math.pi) % (2 * math.pi) - math.pi) >= 0.02:
                             return True
-                    if "tcp" in cmd and isinstance(prev_m.get("tcp"), dict) and isinstance(cur_m.get("tcp"), dict):
-                        pp, cp = prev_m["tcp"].get("p"), cur_m["tcp"].get("p")
-                        if pp and cp and math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(pp, cp))) >= 0.004:
+                    if "tcp" in cmd and isinstance(anchor_m.get("tcp"), dict) and isinstance(cur_m.get("tcp"), dict):
+                        pp, cp = anchor_m["tcp"].get("p"), cur_m["tcp"].get("p")
+                        if pp and cp and math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(pp, cp))) >= 0.006:
                             return True
-                        pq, cq = prev_m["tcp"].get("q"), cur_m["tcp"].get("q")
+                        pq, cq = anchor_m["tcp"].get("q"), cur_m["tcp"].get("q")
                         if pq and cq:
                             pr, cr = rotation(pq), rotation(cq)
                             tr = float(np.clip((np.trace(pr.T @ cr) - 1.0) / 2.0, -1.0, 1.0))
-                            if math.acos(tr) >= 0.02:
+                            if math.acos(tr) >= 0.025:
                                 return True
-                    if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(prev_m.get("joints"), dict) and isinstance(cur_m.get("joints"), dict):
+                    if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(anchor_m.get("joints"), dict) and isinstance(cur_m.get("joints"), dict):
                         for jk in cmd["joints"]:
-                            if jk in prev_m["joints"] and jk in cur_m["joints"]:
-                                if abs(float(cur_m["joints"][jk]) - float(prev_m["joints"][jk])) >= 0.01:
+                            if jk in anchor_m["joints"] and jk in cur_m["joints"]:
+                                if abs(float(cur_m["joints"][jk]) - float(anchor_m["joints"][jk])) >= 0.015:
                                     return True
                     return False
 
-                prev_measured = None
-                stall_chunks = 0
+                window_anchor = None
+                window_chunks = 0
                 gripper_settled_sync = False
                 stalled_exit = False
                 for offset in range(0, total, 4):
@@ -354,32 +354,36 @@ class LiteMotion:
                     ticks += count
                     measured = rt.robot.state()
                     rt.audit("actions", execution=ev, measured=measured, clock_ticks=ticks)
-                    # Early exit on RoboCasa gripper-only command already settled synchronously in POST /command
-                    if not has_motion and "gripper" in cmd and rt.robot.group == "robocasa" and mode != "dwell":
-                        if gripper_settled_sync or (offset + count >= 8):
-                            job["log"].append(f"waypoint {i} gripper_settled")
-                            break
-                    # Check measured arrival on base/tcp/joints for async ports
-                    if has_motion and mode != "dwell" and rt.robot.group != "robotwin" and isinstance(measured, dict):
-                        gripper_ok = ("gripper" not in cmd) or (rt.robot.group == "robocasa") or (offset + count >= 8)
-                        if _is_arrived(measured) and gripper_ok:
-                            job["log"].append(f"waypoint {i} arrived")
-                            break
-                        # Stall early-exit ONLY for arrival/strict_arrival (never contact or dwell)
-                        if mode in ("arrival", "strict_arrival") and offset >= 8 and prev_measured is not None:
-                            if _progress_made(prev_measured, measured):
-                                stall_chunks = 0
-                            else:
-                                stall_chunks += 1
-                                if stall_chunks >= 3:
-                                    waypoint_residuals.append(_residual_info(measured, "stalled"))
-                                    job["log"].append(f"waypoint {i} stalled")
-                                    status = "failed"
-                                    failure_reason = "stalled"
-                                    note = f"Waypoint {i} stalled without reaching target. Check obstacles/residuals and replan."
-                                    stalled_exit = True
-                                    break
-                    prev_measured = measured
+                    # Early exit ONLY on arrival/strict_arrival (contact and dwell preserve full tick budget)
+                    if mode in ("arrival", "strict_arrival") and rt.robot.group != "robotwin":
+                        if not has_motion and "gripper" in cmd and rt.robot.group == "robocasa":
+                            if gripper_settled_sync or (offset + count >= 8):
+                                job["log"].append(f"waypoint {i} gripper_settled")
+                                break
+                        if has_motion and isinstance(measured, dict):
+                            gripper_ok = ("gripper" not in cmd) or (rt.robot.group == "robocasa") or (offset + count >= 8)
+                            if _is_arrived(measured) and gripper_ok:
+                                job["log"].append(f"waypoint {i} arrived")
+                                break
+                            # Cumulative 12-tick window stall detection (never false-stalls steady slow motion)
+                            if offset >= 4:
+                                if window_anchor is None:
+                                    window_anchor = measured
+                                    window_chunks = 0
+                                else:
+                                    window_chunks += 1
+                                    if window_chunks >= 3:
+                                        if _progress_made(window_anchor, measured):
+                                            window_anchor = measured
+                                            window_chunks = 0
+                                        else:
+                                            waypoint_residuals.append(_residual_info(measured, "stalled"))
+                                            job["log"].append(f"waypoint {i} stalled")
+                                            status = "failed"
+                                            failure_reason = "stalled"
+                                            note = f"Waypoint {i} stalled without reaching target. Check obstacles/residuals and replan."
+                                            stalled_exit = True
+                                            break
                 else:
                     if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group != "robotwin" and has_motion:
                         measured = rt.robot.state()

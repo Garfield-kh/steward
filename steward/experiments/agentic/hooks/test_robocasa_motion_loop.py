@@ -1164,6 +1164,29 @@ class TestBasePlannerSandboxExposure(unittest.TestCase):
         wrapped = rt.with_sandbox_helpers({"source": "render_multiview_grid(DATA, 'view.png')\n"})
         self.assertIn("def render_multiview_grid", wrapped["source"])
 
+    def test_astra_base_to_tcp_chaining_and_arrival_gating(self):
+        from port_motion import prepare
+
+        # 1. Chaining base -> tcp in one sequence is allowed, computes TCP in target base frame,
+        # and automatically marks the base waypoint with require_arrived=True.
+        sim = _SimPortServer(base_step_m=0.02)
+        rt = TestBridgeMotionLoop._make_bridge(self, sim, group="robocasa")
+        plans = prepare(rt.link, [
+            {"base": [2.0, 0.0, 0.0], "ticks": 8},
+            {"tcp": [2.5, 0.1, 1.0]},
+        ], {})
+        self.assertEqual(len(plans), 2)
+        self.assertTrue(plans[0].get("require_arrived"))
+        self.assertAlmostEqual(plans[1]["command"]["tcp"]["position"][0], 0.5, places=3)
+        self.assertAlmostEqual(plans[1]["command"]["tcp"]["position"][1], 0.1, places=3)
+
+        # 2. If the base waypoint times out before arrival, require_arrived=True MUST abort before tcp runs.
+        job, last_motion = TestBridgeMotionLoop._run_plan(self, rt, plans)
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(len(last_motion["waypoints"]), 1)
+        self.assertEqual(last_motion["waypoints"][0]["stop_reason"], "timeout")
+        self.assertFalse(any("tcp" in c for c in sim.commands))
+
 
 if __name__ == "__main__":
     unittest.main()

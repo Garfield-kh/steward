@@ -877,7 +877,7 @@ class Bridge:
                     note=f'Waypoint {i} stopped: official step horizon exhausted.'
                     break
                 if wp_reason in ('stalled','timeout'):
-                    if mode == 'strict_arrival':
+                    if mode == 'strict_arrival' or w.get('require_arrived'):
                         status='failed'
                         stop_reason=wp_reason
                         note=f'Waypoint {i} {wp_reason} before arrival. Verify the physical result from fresh RGB-D.'
@@ -909,13 +909,17 @@ class Bridge:
         try:state=self.link.state()
         except Exception:state={}
         for track in self.link.tracks.values():track.python_needs_pose=True
+        all_arrived = bool(wp_records) and all(
+            r.get('stop_reason') in ('arrived', 'settled', 'contact_elapsed', 'dwell_complete')
+            for r in wp_records
+        )
         post={'actual':state,'verification':'all previous object poses require new observation after a motion',
-              'stop_reason':stop_reason,'arrived':stop_reason in ('arrived','settled'),
+              'stop_reason':stop_reason,'arrived':all_arrived and stop_reason in ('arrived','settled'),
               'residual':last_residual,'waypoints':wp_records,
               'cancel_status':cancel_status,'cancel_error':cancel_error,
               'suggested_next_ticks':suggested_next_ticks,'remaining_residual':remaining_residual}
         self.registry.last_action=dict(job=job['id'],state=status,stop_reason=stop_reason,
-                                       arrived=stop_reason in ('arrived','settled'),
+                                       arrived=all_arrived and stop_reason in ('arrived','settled'),
                                        residual=last_residual,waypoints=wp_records,
                                        cancel_status=cancel_status,cancel_error=cancel_error,
                                        suggested_next_ticks=suggested_next_ticks,

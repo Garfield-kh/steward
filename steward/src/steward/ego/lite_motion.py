@@ -285,7 +285,7 @@ class LiteMotion:
                         measured = rt.robot.state()
                         if not _is_arrived(measured):
                             job["log"].append(f"waypoint {i} timeout")
-                            if mode == "strict_arrival":
+                            if mode == "strict_arrival" or item.get("require_arrived"):
                                 status = "failed"
                                 note = f"Waypoint {i} timeout before arrival. Check actual poses and fresh RGB-D."
                                 break

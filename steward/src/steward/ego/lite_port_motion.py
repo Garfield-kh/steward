@@ -125,8 +125,8 @@ GUIDES={
                 'plus optional gripper, keep_arm:true (on gripper commands to preserve the active arm target), '
                 'mode ("arrival" default, "contact" to push/pull drawers/doors/racks against resistance without stall-cancel, '
                 'or "dwell" for sustained press for exact ticks), and ticks (1..400 at 20 Hz; auto-scaled from motion distance when omitted). '
-                'Full 3D tcp works anywhere within arm reach (~0.85 m from shoulder, z in [0.40, 1.85] m) — no need to move the mobile base for small sideways adjustments; '
-                'move base separately only when the target is out of arm reach. '
+                'Full 3D tcp works anywhere within arm reach (~0.95 m from shoulder, z in [0.40, 2.25] m) — no need to move the mobile base for small sideways adjustments; '
+                'you may chain base followed by tcp in one waypoint sequence (the base waypoint automatically gates arrival before the arm moves). '
                 'A changed gripper command itself can advance up to 20 extra official steps. ')
 }
 PLANAR={'lift','reach','wrist_yaw','wrist_roll','wrist_pitch'}
@@ -376,9 +376,13 @@ def prepare(robot,waypoints,tracks):
             if 'base' in params:
                 cmd['base']=vector(params.pop('base'));moved=True
             elif 'tcp' in params:
-                if moved:raise ValueError('recheck base odometry before predicting tcp')
                 p,r,yaw=request(params.pop('tcp'),tracks)
-                odom=st['odometry']
+                odom=cur_ref_state['odometry']
+                if moved:
+                    for prev_p in reversed(plans):
+                        if 'base' in prev_p.get('command',{}):
+                            prev_p['require_arrived']=True
+                            break
                 t_bp=base_pose(odom)
                 if r is None:
                     r_in_base=Rotation.from_euler('z',yaw or 0.).as_matrix()@np.asarray(rig.arm['tcp']['tool_down'],dtype=float)

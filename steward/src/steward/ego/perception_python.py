@@ -103,26 +103,58 @@ class PythonPerception:
         primary_cam = str(sample["camera"])
         extra_samples = {}
         cam_manifest = {}
+        missing_cams = []
         all_cams = list(getattr(self.runtime.estimator, "cameras", {}) or [])
         intrinsics = getattr(getattr(self.runtime, "link", None), "intrinsics", None) or {}
         if re.fullmatch(r"[A-Za-z0-9_-]+", primary_cam):
             cam_manifest[primary_cam] = f"cam_{primary_cam}.npz"
-        for other_cam in all_cams:
-            if not isinstance(other_cam, str) or other_cam == primary_cam:
-                continue
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", other_cam):
-                continue
+        other_list = [
+            c for c in all_cams
+            if isinstance(c, str) and c != primary_cam and re.fullmatch(r"[A-Za-z0-9_-]+", c)
+        ]
+        # Grab extra camera RGB-D packets first; batch-segment concurrently when SAM is enabled.
+        raw_extras = []
+        for other_cam in other_list:
             try:
-                other_ep, other_sample = public_frame(self.runtime, other_cam, sam)
+                other_ep, other_sample = public_frame(self.runtime, other_cam, False)
             except Exception:
+                missing_cams.append(other_cam)
                 continue
             if other_ep != episode:
+                missing_cams.append(other_cam)
                 continue
             if other_cam in intrinsics:
                 other_sample["K"] = intrinsics[other_cam]
+            raw_extras.append((other_cam, other_sample))
+        if sam and raw_extras:
+            seg = getattr(self.runtime, "segmenter", None)
+            if seg is not None and hasattr(seg, "segment_frames"):
+                try:
+                    preds = seg.segment_frames([(s["rgb"], None) for _, s in raw_extras])
+                    for (_, s), pred in zip(raw_extras, preds):
+                        s.update(sam_mask=pred.mask, labels_json=np.array(json.dumps(pred.labels)))
+                except Exception:
+                    for _, s in raw_extras:
+                        try:
+                            pred = seg.segment(s["rgb"])
+                            s.update(sam_mask=pred.mask, labels_json=np.array(json.dumps(pred.labels)))
+                        except Exception:
+                            pass
+            elif seg is not None:
+                for _, s in raw_extras:
+                    try:
+                        pred = seg.segment(s["rgb"])
+                        s.update(sam_mask=pred.mask, labels_json=np.array(json.dumps(pred.labels)))
+                    except Exception:
+                        pass
+        for other_cam, other_sample in raw_extras:
             extra_samples[other_cam] = other_sample
             cam_manifest[other_cam] = f"cam_{other_cam}.npz"
-        sample["cameras_json"] = np.array(json.dumps({"primary": primary_cam, "cameras": cam_manifest}))
+        sample["cameras_json"] = np.array(json.dumps({
+            "primary": primary_cam,
+            "cameras": cam_manifest,
+            "missing": missing_cams,
+        }))
         if episode != self.episode:
             self.frames.clear()
             self.programs.clear()

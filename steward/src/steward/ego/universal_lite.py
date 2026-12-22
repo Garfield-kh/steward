@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+from pathlib import Path
 import numpy as np
 from steward.ego.universal_plus import UniversalPlusRuntime
 from steward.ego.universal_runtime import _SkillAborted
@@ -105,7 +106,26 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
             if isinstance(reuse, str):
                 self.programs.pop(reuse, None)
             self._cell_seq += 1
-            reply = self._original_cell(body)
+            body_to_run = body
+            src = body.get('source') if isinstance(body, dict) else None
+            if isinstance(src, str) and any(
+                tok in src for tok in ('depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid')
+            ):
+                helper = Path(__file__).resolve().parents[3] / 'experiments/agentic/hooks/geometry_helpers.py'
+                if helper.is_file():
+                    lib = helper.read_text(encoding='utf8')
+                    # Strip duplicate __future__ imports cleanly when prepending
+                    future, kept = [], []
+                    for block in (lib, src):
+                        for line in block.splitlines():
+                            st = line.strip()
+                            if st.startswith('from __future__ import '):
+                                if st not in future:
+                                    future.append(st)
+                            else:
+                                kept.append(line)
+                    body_to_run = dict(body, source=('\n'.join(future) + '\n' if future else '') + '\n'.join(kept))
+            reply = self._original_cell(body_to_run)
             if 'recent_programs' in reply:
                 for pid in list(self.programs):
                     if pid not in self.cells.python.programs:

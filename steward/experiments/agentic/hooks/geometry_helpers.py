@@ -409,7 +409,7 @@ def orient_tcp(approach, jaw_axis=None, *, group: str = "robocasa", base_yaw: fl
         if not np.all(np.isfinite(j_raw)):
             raise ValueError("jaw_axis must be finite")
     else:
-        cand = np.array([math.cos(base_yaw), math.sin(base_yaw), 0.0], dtype=np.float64)
+        cand = np.array([-math.sin(base_yaw), math.cos(base_yaw), 0.0], dtype=np.float64) if group == "robocasa" else np.array([math.cos(base_yaw), math.sin(base_yaw), 0.0], dtype=np.float64)
         if abs(float(np.dot(cand, a))) > 0.9:
             cand = np.array([0.0, 0.0, 1.0], dtype=np.float64)
             if abs(float(np.dot(cand, a))) > 0.9:

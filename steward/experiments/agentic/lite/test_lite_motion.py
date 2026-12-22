@@ -233,11 +233,34 @@ class TestLite(unittest.TestCase):
         self.assertEqual(cmds[3]["ticks"], 16)
         self.assertEqual(cmds[3]["budget_source"], "explicit")
 
-        # Out-of-reach 3D TCP and invalid mode are marked infeasible
+        # Out-of-reach 3D TCP returns structured constraints and invalid mode is marked infeasible
         rec_far=lm.predict(dict(waypoints=[dict(tcp=[0.0, 1.8, 1.0])]))
         self.assertFalse(rec_far["feasible"])
+        self.assertTrue(rec_far["constraints"])
+        self.assertEqual(rec_far["constraints"][0]["waypoint_index"], 0)
+        self.assertEqual(rec_far["constraints"][0]["name"], "horizontal_reach_m")
+        self.assertGreater(rec_far["constraints"][0]["excess"], 0.0)
+        self.assertIn("base=", rec_far["constraints"][0]["suggestion"])
         rec_bad_mode=lm.predict(dict(waypoints=[dict(gripper="open", mode="slam")]))
         self.assertFalse(rec_bad_mode["feasible"])
+
+    def test_optional_plugin_in_universal_lite_only(self):
+        lm = setup("robocasa-panda-omron")
+        rt = lm.rt
+        rt.require_plugin = False
+        rt.hooks.active = False
+        # Without custom plugin installed, LiteMotion predict and run succeed
+        rec = lm.predict(dict(waypoints=[dict(gripper="open")]))
+        self.assertTrue(rec["feasible"])
+        self.assertEqual(rec["constraints"], [])
+        job = lm.run(rec["id"])
+        done = lm.wait(job["id"], 10.)
+        self.assertEqual(done["state"], "succeeded")
+        # With require_plugin=True (default for UniversalPlus), inactive plugin still fails
+        rt.require_plugin = True
+        rec_req = lm.predict(dict(waypoints=[dict(gripper="open")]))
+        self.assertFalse(rec_req["feasible"])
+        self.assertIn("inactive", rec_req["issues"][0].lower())
 
 
 if __name__=='__main__':

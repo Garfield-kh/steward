@@ -175,10 +175,11 @@ def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
     return out
 
 
-def render_multiview_grid(data_dir, out_path="view.png", cell_size: int = 256, max_labels: int = 16) -> list:
-    """Render all staged cameras side-by-side with SAM mask ID overlays into one image.
+def render_multiview_grid(data_dir, out_path="view.png", cell_size: int = 256, max_labels: int = 16) -> np.ndarray:
+    """Render all staged cameras side-by-side with SAM mask ID overlays into one RGB uint8 array.
 
-    Pure visualization helper (no task logic). Returns list of rendered camera names.
+    Pure visualization helper (no task logic). Also saves to out_path if provided.
+    Assign the return value directly to `view` in ego_run_python so the model sees it.
     """
     import json
     from pathlib import Path
@@ -196,7 +197,6 @@ def render_multiview_grid(data_dir, out_path="view.png", cell_size: int = 256, m
                 cam_name = str(f0["camera"]) if "camera" in f0 else "f0"
                 cam_files = {cam_name: "f0.npz"}
     tiles = []
-    rendered = []
     palette = [
         (255, 80, 80), (80, 220, 120), (80, 160, 255), (255, 200, 60),
         (220, 100, 255), (60, 230, 230), (255, 140, 60), (180, 255, 80),
@@ -237,10 +237,104 @@ def render_multiview_grid(data_dir, out_path="view.png", cell_size: int = 256, m
             draw.rectangle([0, 0, cell_size, 16], fill=(0, 0, 0))
             draw.text((4, 2), cam_name[:34], fill=(255, 255, 255))
             tiles.append(img)
-            rendered.append(cam_name)
-    if tiles:
-        canvas = Image.new("RGB", (cell_size * len(tiles), cell_size), (0, 0, 0))
-        for idx, tile in enumerate(tiles):
-            canvas.paste(tile, (idx * cell_size, 0))
+    if not tiles:
+        raise ValueError(f"render_multiview_grid found no valid RGB cameras in {data_dir}")
+    canvas = Image.new("RGB", (cell_size * len(tiles), cell_size), (0, 0, 0))
+    for idx, tile in enumerate(tiles):
+        canvas.paste(tile, (idx * cell_size, 0))
+    if out_path:
         canvas.save(out_path)
-    return rendered
+    return np.asarray(canvas, dtype=np.uint8)
+
+
+def reachability_precheck(target_odom, T_odom_base, limits: dict | None = None) -> dict:
+    """Pure workspace-geometry reachability precheck from robot calibration limits.
+
+    Does NOT execute motion and does NOT guarantee collision-free clearance.
+    Accepts T_odom_base as a 4x4 homogeneous matrix or odometry dict {'x','y','yaw'}.
+    """
+    import math
+
+    p = np.asarray(target_odom, dtype=np.float64).reshape(3)
+    if not np.all(np.isfinite(p)):
+        raise ValueError("target_odom must contain 3 finite numbers")
+    if isinstance(T_odom_base, dict):
+        ox = float(T_odom_base["x"])
+        oy = float(T_odom_base["y"])
+        oyaw = float(T_odom_base["yaw"])
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        t_bp = np.array(
+            [[c, -s, 0.0, ox], [s, c, 0.0, oy], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+    else:
+        t_bp = np.asarray(T_odom_base, dtype=np.float64)
+        if t_bp.shape != (4, 4) or not np.all(np.isfinite(t_bp)):
+            raise ValueError("T_odom_base must be a 4x4 finite matrix or {'x','y','yaw'} dict")
+        ox, oy = float(t_bp[0, 3]), float(t_bp[1, 3])
+        oyaw = float(math.atan2(t_bp[1, 0], t_bp[0, 0]))
+
+    lim = dict(limits or {})
+    shoulder_x = float(lim.get("shoulder_x_m", 0.21))
+    max_horiz = float(lim.get("max_horizontal_reach_m", 0.95))
+    min_z = float(lim.get("min_z_m", 0.40))
+    max_z = float(lim.get("max_z_m", 2.25))
+    standoff = float(lim.get("standoff_m", shoulder_x + 0.34))
+
+    local = np.linalg.inv(t_bp) @ np.array([p[0], p[1], p[2], 1.0], dtype=np.float64)
+    bx, by, bz = float(local[0]), float(local[1]), float(local[2])
+    horiz_reach = float(math.hypot(bx - shoulder_x, by))
+    horiz_excess = max(0.0, horiz_reach - max_horiz)
+    z_low_excess = max(0.0, min_z - bz)
+    z_high_excess = max(0.0, bz - max_z)
+
+    syaw = float(math.atan2(p[1] - oy, p[0] - ox))
+    sx = float(p[0] - standoff * math.cos(syaw))
+    sy = float(p[1] - standoff * math.sin(syaw))
+    suggested_base = [round(sx, 4), round(sy, 4), round(syaw, 4)]
+
+    constraints = []
+    if horiz_excess > 0.0:
+        constraints.append({
+            "name": "horizontal_reach_m",
+            "measured": round(horiz_reach, 4),
+            "limit": round(max_horiz, 4),
+            "excess": round(horiz_excess, 4),
+            "suggestion": f"move base closer first, e.g. base={suggested_base}",
+        })
+    if z_low_excess > 0.0:
+        constraints.append({
+            "name": "min_z_m",
+            "measured": round(bz, 4),
+            "limit": round(min_z, 4),
+            "excess": round(z_low_excess, 4),
+            "suggestion": f"raise target z by at least {z_low_excess:.3f} m into [{min_z:.2f}, {max_z:.2f}] m",
+        })
+    if z_high_excess > 0.0:
+        constraints.append({
+            "name": "max_z_m",
+            "measured": round(bz, 4),
+            "limit": round(max_z, 4),
+            "excess": round(z_high_excess, 4),
+            "suggestion": f"lower target z by at least {z_high_excess:.3f} m into [{min_z:.2f}, {max_z:.2f}] m",
+        })
+
+    return {
+        "reachable": len(constraints) == 0,
+        "target_base_xyz": [round(bx, 4), round(by, 4), round(bz, 4)],
+        "horizontal_reach_m": round(horiz_reach, 4),
+        "limits": {
+            "shoulder_x_m": round(shoulder_x, 4),
+            "max_horizontal_reach_m": round(max_horiz, 4),
+            "min_z_m": round(min_z, 4),
+            "max_z_m": round(max_z, 4),
+        },
+        "excess": {
+            "horizontal_reach_m": round(horiz_excess, 4),
+            "min_z_m": round(z_low_excess, 4),
+            "max_z_m": round(z_high_excess, 4),
+        },
+        "suggested_base_pose": suggested_base if horiz_excess > 0.0 else [round(ox, 4), round(oy, 4), round(oyaw, 4)],
+        "constraints": constraints,
+        "scope_note": "Workspace kinematics bounds only; does not guarantee collision-free clearance.",
+    }

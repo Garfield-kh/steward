@@ -35,7 +35,7 @@ function liteMotionView(r) {
 
 function universalLiteTools(ego, profile, attachments) {
     const output = { schema: JSON_OUTPUT, render: (_a, value) => text(value) };
-    const gate = "Before moving, complete ego_run_python(sam=true) and install the three callbacks. ";
+    const gate = "Before moving, complete ego_run_python(sam=true). Custom estimator plugin is optional. ";
     const verify = "Check postcondition.actual and fresh RGB-D after each action. A successful job only confirms controller execution. ";
     const legacy = process.env.STEWARD_LITE_LEGACY_SKILLS === "1";
     const allowed = new Set([
@@ -155,7 +155,7 @@ function universalLiteTools(ego, profile, attachments) {
     });
     tools.push(
         atomic("ego_move_tcp_delta", "/ego/move-tcp-delta",
-            "Fine-tune the measured gripper centre along odometry axes by at most 0.12 m total, preserving orientation unless dyaw is specified. On RoboCasa translate only vertically and along the current base forward direction.",
+            "Fine-tune the measured gripper centre along odometry axes by at most 0.12 m total, preserving orientation unless dyaw is specified. Full 3D translation is supported within RoboCasa arm reach.",
             { dx, dy, dz: { type: "number", required: true, description: "Vertical displacement in metres, positive up." }, dyaw, arm, ticks }),
         atomic("ego_gripper", "/ego/gripper",
             "Open or close one gripper at its current position. Opening can release a load. Verify contact and object identity from sensors.",

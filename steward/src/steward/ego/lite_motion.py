@@ -7,7 +7,7 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from steward.ego.lite_port_motion import _tcp_cmd_to_odom_matrix, number, pose, prepare, rotation, xyzq
+from steward.ego.lite_port_motion import ReachabilityError, _tcp_cmd_to_odom_matrix, number, pose, prepare, rotation, xyzq
 from steward.net import call, HttpError
 
 
@@ -91,6 +91,8 @@ class LiteMotion:
 
     def _event(self, skill, phase, params, execution=None):
         if not self.rt.hooks.active:
+            if not getattr(self.rt, "require_plugin", True):
+                return {"action": "continue"}
             raise ValueError("The motion plugin is inactive. Check plugin status.")
         local = self.rt.binding.local
         local.skill = skill
@@ -109,6 +111,7 @@ class LiteMotion:
             raise ValueError("Motion in progress")
         plan = dict(waypoints=[], commands=[], ticks=0)
         issues = []
+        constraints = []
         try:
             if set(params) == {"program_id"}:
                 entry = rt.programs.get(params["program_id"])
@@ -130,6 +133,9 @@ class LiteMotion:
             verdict = self._event(skill, "on_plan", self._context(plan))
             if verdict.get("reject"):
                 raise ValueError("plugin veto: " + verdict["reject"])
+        except ReachabilityError as exc:
+            issues.append(str(exc)[:900])
+            constraints = deepcopy(exc.constraints)
         except (TypeError, KeyError, RuntimeError, ValueError, OverflowError) as exc:
             issues.append(str(exc)[:900])
         key = f"lite-rcpt-{len(self.receipts)+1}"
@@ -138,7 +144,7 @@ class LiteMotion:
                    trackRevision=rt.corrections.revision, expiresAt=time.time()+180,
                    feasible=not issues, withinRiskLimit=not issues, risk=int(bool(issues)),
                    maxRisk=.35, riskScope="Waypoint checks and plugin veto only. No collision guarantee.",
-                   issues=issues, blockers=[], plan=plan)
+                   issues=issues, constraints=constraints, blockers=[], plan=plan)
         self.receipts[key] = rec
         rt.audit("native_hooks", event="predict", receipt=rec)
         return deepcopy(rec)

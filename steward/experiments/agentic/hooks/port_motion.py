@@ -17,7 +17,8 @@ else:
 __all__ = (
     "COMMON", "GUIDES", "PLANAR", "Rig", "base_pose", "number", "pose",
     "prepare", "request", "rigid", "rotation", "vector", "xyzq",
-    "LateralAlignmentError", "VALID_MOTION_MODES", "MAX_ASYNC_TICKS",
+    "LateralAlignmentError", "ReachabilityError", "reachability_precheck",
+    "VALID_MOTION_MODES", "MAX_ASYNC_TICKS",
     "estimate_motion_ticks", "_tcp_cmd_to_odom_matrix",
 )
 globals().update({name: getattr(_motion, name) for name in __all__})

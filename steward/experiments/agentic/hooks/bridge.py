@@ -949,7 +949,7 @@ class Bridge:
         defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
         refs = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
         needed_files = []
-        if ({'depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid'} & refs) - defined:
+        if ({'depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid', 'reachability_precheck'} & refs) - defined:
             needed_files.append('geometry_helpers.py')
         if not needed_files:
             return request

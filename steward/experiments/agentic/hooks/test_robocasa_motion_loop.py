@@ -1156,13 +1156,34 @@ class TestBasePlannerSandboxExposure(unittest.TestCase):
             np.savez_compressed(d / "cam_cam_l.npz", rgb=rgb, sam_mask=sm, camera=np.array("cam_l"))
             np.savez_compressed(d / "cam_cam_r.npz", rgb=rgb, sam_mask=sm, camera=np.array("cam_r"))
             out_png = d / "view.png"
-            names = render_multiview_grid(d, str(out_png), cell_size=128)
-            self.assertEqual(names, ["cam_l", "cam_r"])
+            grid = render_multiview_grid(d, str(out_png), cell_size=128)
+            self.assertIsInstance(grid, np.ndarray)
+            self.assertEqual(grid.dtype, np.uint8)
+            self.assertEqual(grid.shape, (128, 256, 3))
             self.assertTrue(out_png.is_file())
             with Image.open(out_png) as im:
                 self.assertEqual(im.size, (256, 128))
-        wrapped = rt.with_sandbox_helpers({"source": "render_multiview_grid(DATA, 'view.png')\n"})
+        with tempfile.TemporaryDirectory() as empty_td:
+            with self.assertRaises(ValueError):
+                render_multiview_grid(empty_td)
+        wrapped = rt.with_sandbox_helpers({"source": "view = render_multiview_grid(DATA)\n"})
         self.assertIn("def render_multiview_grid", wrapped["source"])
+        wrapped_rc = rt.with_sandbox_helpers({"source": "r = reachability_precheck([1,0,1], {'x':0,'y':0,'yaw':0})\n"})
+        self.assertIn("def reachability_precheck", wrapped_rc["source"])
+
+    def test_reachability_precheck_pure_geometry(self):
+        from geometry_helpers import reachability_precheck
+        ok = reachability_precheck([0.55, 0.2, 1.0], {"x": 0.0, "y": 0.0, "yaw": 0.0})
+        self.assertTrue(ok["reachable"])
+        self.assertEqual(ok["constraints"], [])
+        far = reachability_precheck([2.0, 0.0, 0.2], {"x": 0.0, "y": 0.0, "yaw": 0.0})
+        self.assertFalse(far["reachable"])
+        names = {c["name"] for c in far["constraints"]}
+        self.assertIn("horizontal_reach_m", names)
+        self.assertIn("min_z_m", names)
+        self.assertGreater(far["excess"]["horizontal_reach_m"], 0.0)
+        self.assertGreater(far["excess"]["min_z_m"], 0.0)
+        self.assertEqual(len(far["suggested_base_pose"]), 3)
 
     def test_astra_base_to_tcp_chaining_and_arrival_gating(self):
         from port_motion import prepare

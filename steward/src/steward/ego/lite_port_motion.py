@@ -251,6 +251,37 @@ class LateralAlignmentError(ValueError):
         self.diagnostics=diagnostics
 
 
+class ReachabilityError(ValueError):
+    """Raised when a waypoint violates calibrated workspace reachability bounds."""
+
+    def __init__(self, message: str, waypoint_index: int, constraints: list, precheck: dict | None = None):
+        super().__init__(message)
+        self.waypoint_index = int(waypoint_index)
+        self.constraints = [dict(c, waypoint_index=int(waypoint_index)) for c in (constraints or [])]
+        self.precheck = precheck
+
+
+def _load_reachability_precheck():
+    import importlib.util
+    helper_path = Path(__file__).resolve().parents[3] / "experiments/agentic/hooks/geometry_helpers.py"
+    spec = importlib.util.spec_from_file_location("_steward_geometry_helpers", helper_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load geometry_helpers from {helper_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.reachability_precheck
+
+
+_REACHABILITY_PRECHECK = None
+
+
+def reachability_precheck(target_odom, T_odom_base, limits=None):
+    global _REACHABILITY_PRECHECK
+    if _REACHABILITY_PRECHECK is None:
+        _REACHABILITY_PRECHECK = _load_reachability_precheck()
+    return _REACHABILITY_PRECHECK(target_odom, T_odom_base, limits)
+
+
 def diagnose_robocasa_lateral(odom,target_p,tolerance_m:float=ROBOCASA_LATERAL_TOLERANCE_M)->dict:
     p=np.asarray(target_p,dtype=float)
     local=np.linalg.inv(base_pose(odom))@np.r_[p[:3],1.]
@@ -392,23 +423,31 @@ def prepare(robot,waypoints,tracks):
                 t_base=np.linalg.inv(t_bp)@rigid(p,r_odom)
                 bx,by,bz=float(t_base[0,3]),float(t_base[1,3]),float(t_base[2,3])
                 shoulder_x=float(rig.arm.get('tool_offset',0.21))
-                horiz_reach=math.hypot(bx-shoulder_x,by)
-                if horiz_reach>ROBOCASA_MAX_HORIZONTAL_REACH_M:
-                    syaw=math.atan2(float(p[1])-float(odom['y']),float(p[0])-float(odom['x']))
-                    standoff=shoulder_x+0.34
-                    sx=float(p[0])-standoff*math.cos(syaw)
-                    sy=float(p[1])-standoff*math.sin(syaw)
-                    raise ValueError(
-                        f"TCP target out of Panda 3D arm reach: horizontal distance {horiz_reach:.3f} m from shoulder "
-                        f"exceeds {ROBOCASA_MAX_HORIZONTAL_REACH_M:.2f} m (base-frame xyz=[{bx:.3f}, {by:.3f}, {bz:.3f}]); "
-                        f"move base closer first, e.g. base=[{sx:.3f}, {sy:.3f}, {syaw:.3f}]"
-                    )
-                if not ROBOCASA_MIN_Z_M<=bz<=ROBOCASA_MAX_Z_M:
-                    raise ValueError(
-                        f"TCP target z={bz:.3f} m out of Panda vertical reach "
-                        f"[{ROBOCASA_MIN_Z_M:.2f}, {ROBOCASA_MAX_Z_M:.2f}] m "
-                        f"(base-frame xyz=[{bx:.3f}, {by:.3f}, {bz:.3f}])"
-                    )
+                pre=reachability_precheck(
+                    p,
+                    t_bp,
+                    limits={
+                        'shoulder_x_m':shoulder_x,
+                        'max_horizontal_reach_m':ROBOCASA_MAX_HORIZONTAL_REACH_M,
+                        'min_z_m':ROBOCASA_MIN_Z_M,
+                        'max_z_m':ROBOCASA_MAX_Z_M,
+                    },
+                )
+                if not pre['reachable']:
+                    parts=[]
+                    for c in pre['constraints']:
+                        if c['name']=='horizontal_reach_m':
+                            parts.append(
+                                f"TCP target out of Panda 3D arm reach: horizontal distance {c['measured']:.3f} m from shoulder "
+                                f"exceeds {c['limit']:.2f} m (base-frame xyz=[{bx:.3f}, {by:.3f}, {bz:.3f}]); {c['suggestion']}"
+                            )
+                        else:
+                            parts.append(
+                                f"TCP target z={bz:.3f} m out of Panda vertical reach "
+                                f"[{ROBOCASA_MIN_Z_M:.2f}, {ROBOCASA_MAX_Z_M:.2f}] m "
+                                f"(base-frame xyz=[{bx:.3f}, {by:.3f}, {bz:.3f}]); {c['suggestion']}"
+                            )
+                    raise ReachabilityError('; '.join(parts), waypoint_index=i, constraints=pre['constraints'], precheck=pre)
                 q_base=np.roll(Rotation.from_matrix(t_base[:3,:3]).as_quat(),1)
                 q_base=q_base/float(np.linalg.norm(q_base))
                 if q_base[0]<0:

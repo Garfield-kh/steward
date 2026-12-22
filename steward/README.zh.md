@@ -328,6 +328,12 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
+如需录制 Ego 或 Doro 决策，在启动前将 `STEWARD_DECISION_TRACE_DIR` 设为私有目录的绝对路径。未设置时关闭录制。每个会话新建一个目录。`run.jsonl` 的可选标签来自 `STEWARD_CODE_VERSION`、`STEWARD_POLICY_VERSION`、`STEWARD_EXPERIENCE_VERSION` 和 `STEWARD_PERCEPTION_MODE`，未设置时记为 null。
+
+按 turn、step、attempt 关联 `requests.jsonl` 和 `responses.jsonl`。读取独立系统提示时，也要按顺序保留消息中的系统提示。图片块按输入顺序引用 `images/<sha256>`。在 `tools.jsonl` 中按调用 ID 配对调用和结果，按父调用 ID 关联嵌套调用。排除标记为不完整的请求、未配对的尝试和缺少 `turns.jsonl` 结束记录的轮次。
+
+录制点位于 DSH 内部，早于 Provider 序列化和代理追加 World-ICL 等内容。插件跳过私有推理块和认证元数据。复用前仍需检查自由文本、工具参数和图片中的敏感信息。
+
 控制台按场景顺序选择第一个已确认 Ego API 身份的机器人。控制台名称、首轮任务指引和控制请求都使用同一个绑定。机器人、运行时实例或上报能力变化时，下一次任务会开启新会话。外接 API 的要求见 [Ego API 身份信息](../docs/upgrade-guide/v0.2.2-alpha.2/steward-ego-identity/guide.zh.md)。
 
 ## Git 版本 A/B 测试

@@ -328,6 +328,12 @@ echo 'DEEPSEEK_API_KEY=sk-...' > .env     # 已被 Git 忽略，运行脚本自�
 .venv/bin/steward services                # 检查远程感知服务（SAM 3.1、NovelAnything、NVS、SLARM）是否可达
 ```
 
+To record Ego or Doro decisions, set `STEWARD_DECISION_TRACE_DIR` to an absolute private directory before launch. Leave it unset to disable recording. Each session writes a new directory. In `run.jsonl`, the optional labels `STEWARD_CODE_VERSION`, `STEWARD_POLICY_VERSION`, `STEWARD_EXPERIENCE_VERSION` and `STEWARD_PERCEPTION_MODE` default to null.
+
+Join `requests.jsonl` and `responses.jsonl` by turn, step and attempt. Read system messages in order alongside any separate system prompt. Image blocks reference `images/<sha256>` in input order. In `tools.jsonl`, match calls and results by call ID and link nested calls by parent ID. Exclude incomplete requests, unmatched attempts and turns missing an entry in `turns.jsonl`.
+
+The recorder captures DSH input before provider serialization and proxy additions such as World-ICL. It skips private reasoning blocks and authentication metadata. Review free text, tool arguments and images for sensitive data before reuse.
+
 The console sends tasks to the first robot in scenario order with an identified Ego API. Its label, first-message instructions, and control requests all use that binding. If the robot, runtime instance, or reported capabilities change, the next task starts a fresh conversation. For external APIs, see [Ego API identity](../docs/upgrade-guide/v0.2.2-alpha.2/steward-ego-identity/guide.md).
 
 ## Compare Git revisions

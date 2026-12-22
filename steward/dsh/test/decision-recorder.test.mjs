@@ -28,7 +28,8 @@ async function harness(t) {
     },
   }
   apply(ctx, { directory, profile: 'ego' })
-  const step = step => listeners['session/event']({ id: 'session' }, { type: 'step/start', data: { turn: 1, step } })
+  const emit = (type, data) => listeners['session/event']({ id: 'session' }, { type, data })
+  const step = step => emit('step/start', { turn: 1, step })
   const stream = (options, next) => listeners['llm/stream']({
     provider: 'fixture', model: 'vision', sessionId: 'session', messages: [], ...options,
   }, next)
@@ -36,7 +37,7 @@ async function harness(t) {
     assert.deepEqual(await Array.fromAsync(stream(options, async function* () { yield* chunks })), chunks)
   }
   step(1)
-  return { directory, send, step, stream, ctx }
+  return { directory, send, step, stream, ctx, emit }
 }
 
 test('each step retains its own history and tools, with ordered references to unique image bytes', async t => {
@@ -126,4 +127,39 @@ test('tool history preserves deferred additions and removals for providers that 
   const [request] = await read('requests')
   assert.deepEqual(request.messages[0].content, content)
   assert.deepEqual(request.tools, [tool('Observe'), { ...tool('Plan'), deferLoading: true }])
+})
+
+test('a recorder assembly error passes every chunk through and invalidates only that attempt', async t => {
+  const { directory, send } = await harness(t)
+  await send({}, [{ type: 'extension-chunk' }, { type: 'text-delta', index: 0, text: 'continued' }, stop])
+  await send({}, [{ type: 'block-start', index: 0, blockType: 'extension' }, stop])
+  await send({})
+  const { read } = await readTrace(directory)
+  assert.deepEqual((await read('responses')).map(r => r.finish), ['invalid', 'invalid', 'stop'])
+})
+
+test('a turn ending before its first step has no previous step or attempt', async t => {
+  const { directory, send, emit } = await harness(t)
+  await send({})
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  emit('turn/start', { turn: 2 })
+  emit('turn/end', { turn: 2, reason: { kind: 'aborted' } })
+  const { read } = await readTrace(directory)
+  const turns = await read('turns')
+  assert.deepEqual(turns.map(r => [r.turn, r.step, r.attempt]), [[1, 1, 1], [2, undefined, undefined]])
+})
+
+test('late tool and nested dispatch results retain the originating step and retry', async t => {
+  const { directory, send, step, emit } = await harness(t)
+  await send({})
+  await send({})
+  emit('tool/call', { turn: 1, step: 1, callId: 'program', name: 'run_code', arguments: '{}' })
+  step(2)
+  await send({})
+  emit('tool/ptc-dispatch', { rootCallId: 'program', parentCallId: 'program', subCallId: 'nested',
+    name: 'ego_predict', arguments: {}, isError: false, content: [] })
+  emit('tool/result', { turn: 1, step: 1, message: { toolCallId: 'program', content: [] } })
+  emit('tool/result', { turn: 1, step: 3, message: { toolCallId: 'other', content: [] } })
+  const { read } = await readTrace(directory)
+  assert.deepEqual((await read('tools')).map(r => [r.step, r.attempt]), [[1, 2], [1, 2], [1, 2], [3, undefined]])
 })

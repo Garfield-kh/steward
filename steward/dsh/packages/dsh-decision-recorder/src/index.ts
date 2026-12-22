@@ -41,7 +41,14 @@ function schema({ name, description, parameters, deferLoading }: ToolSchema) {
   return { name, description, parameters, deferLoading }
 }
 
+interface ToolPosition {
+  turn: number
+  step: number
+  attempt?: number
+}
+
 class Trace {
+  readonly pending = new Map<string, ToolPosition>()
   private readonly directory: string
   private readonly images = new Set<string>()
   private failed = false
@@ -113,7 +120,7 @@ export function apply(ctx: Context, config: Config) {
   ctx.on('session/event', (session, event) => {
     const id = session.id
     let trace = traces.get(id)
-    if (event.type === 'step/start') {
+    if (event.type === 'step/start' || event.type === 'turn/end') {
       if (!trace) {
         try {
           trace = new Trace(config, id)
@@ -123,33 +130,46 @@ export function apply(ctx: Context, config: Config) {
           return
         }
       }
-      const { turn, step } = event.data
-      trace.position = { turn, step, attempt: 0 }
-      return
+      if (event.type === 'step/start') {
+        const { turn, step } = event.data
+        trace.position = { turn, step, attempt: 0 }
+        return
+      }
     }
     if (!trace) return
-    const base = { ...trace.position, type: event.type, seq: event.seq, time: event.time }
+    const base = { type: event.type, seq: event.seq, time: event.time }
     switch (event.type) {
-      case 'tool/call': {
-        const { callId, name, arguments: args } = event.data
-        trace.write('tools', { ...base, callId, name, arguments: args })
-        break
-      }
+      case 'tool/call':
       case 'tool/result': {
-        const { toolCallId, content, isError } = event.data.message
-        trace.write('tools', { ...base, callId: toolCallId, isError: !!isError, content: content.map(visible).filter(Boolean) })
+        const { turn, step } = event.data
+        const callId = event.type === 'tool/call' ? event.data.callId : event.data.message.toolCallId
+        const origin = trace.pending.get(callId) ?? trace.position
+        const attempt = origin.turn === turn && origin.step === step ? origin.attempt : undefined
+        const position = { turn, step, attempt }
+        if (event.type === 'tool/call') {
+          trace.pending.set(callId, position)
+          trace.write('tools', { ...base, ...position, callId, name: event.data.name, arguments: event.data.arguments })
+        } else {
+          trace.pending.delete(callId)
+          const { content, isError } = event.data.message
+          trace.write('tools', { ...base, ...position, callId, isError: !!isError, content: content.map(visible).filter(Boolean) })
+        }
         break
       }
       case 'tool/ptc-dispatch-start':
       case 'tool/ptc-dispatch': {
         const { rootCallId, parentCallId, subCallId, name, arguments: args } = event.data
-        trace.write('tools', { ...base, rootCallId, parentCallId, callId: subCallId, name, arguments: args,
+        trace.write('tools', { ...base, ...trace.pending.get(rootCallId), rootCallId, parentCallId, callId: subCallId, name, arguments: args,
           ...(event.type === 'tool/ptc-dispatch' && { isError: !!event.data.isError, content: event.data.content.map(visible).filter(Boolean) }) })
         break
       }
-      case 'turn/end':
-        trace.write('turns', { ...base, reason: event.data.reason.kind })
+      case 'turn/end': {
+        const { turn, reason } = event.data
+        const last = trace.position.turn === turn ? trace.position : undefined
+        trace.write('turns', { ...base, ...last, turn, reason: reason.kind })
+        trace.pending.clear()
         break
+      }
       default: break // Other session events can contain private state.
     }
   })
@@ -169,32 +189,41 @@ export function apply(ctx: Context, config: Config) {
     }
     const assembler = new BlockAssembler()
     const start = performance.now()
+    let invalid = false
     let finished = false
     let status = 'interrupted'
     try {
       for await (const chunk of next()) {
-        assembler.push(chunk)
-        if (chunk.type === 'finish') finished = true
+        if (!invalid) {
+          try {
+            assembler.push(chunk)
+            if (chunk.type === 'finish') finished = true
+          } catch (error) {
+            invalid = true
+          }
+        }
         yield chunk
       }
     } catch (error) {
       status = 'error'
       throw error
     } finally {
-      const reason = assembler.finish
-      const usage = assembler.usage
-      let finish = finished ? reason.kind : options.signal?.aborted ? 'aborted' : status
-      let blocks: ContentBlock[]
-      try {
-        blocks = finished && finish !== 'aborted' && finish !== 'error' ? assembler.blocks() : assembler.interruptedBlocks()
-      } catch (error) {
-        blocks = assembler.interruptedBlocks()
-        finish = 'invalid'
+      const record = { ...position, elapsedMs: performance.now() - start }
+      if (!invalid) {
+        try {
+          const reason = assembler.finish
+          const usage = assembler.usage
+          const finish = finished ? reason.kind : options.signal?.aborted ? 'aborted' : status
+          const blocks = finished && finish !== 'aborted' && finish !== 'error' ? assembler.blocks() : assembler.interruptedBlocks()
+          trace.write('responses', { ...record, finish, content: blocks.map(visible).filter(Boolean),
+            failureCode: 'failure' in reason ? reason.failure.code : undefined,
+            usage: usage && { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens,
+              cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens, reasoningTokens: usage.reasoningTokens } })
+        } catch (error) {
+          invalid = true
+        }
       }
-      trace.write('responses', { ...position, finish, elapsedMs: performance.now() - start,
-        failureCode: 'failure' in reason ? reason.failure.code : undefined, content: blocks.map(visible).filter(Boolean),
-        usage: usage && { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens,
-          cacheReadTokens: usage.cacheReadTokens, cacheWriteTokens: usage.cacheWriteTokens, reasoningTokens: usage.reasoningTokens } })
+      if (invalid) trace.write('responses', { ...record, finish: 'invalid', content: [] })
     }
   })
 }

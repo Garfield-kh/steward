@@ -82,6 +82,18 @@ class TestLiteIntegration(unittest.TestCase):
         self.assertEqual(len(self.events), 2, self.events)
         self.assertEqual(rt.link.commands, [])
 
+    def test_program_requests_stay_out_of_world_replay(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                rt = self.runtime(legacy=legacy)
+                with patch.object(server, "JsonServer", side_effect=lambda handlers, **kw: handlers):
+                    routes = server.ego_api(rt)
+                with (patch.object(rt, "apply") as record,
+                      patch.object(rt.cells, "run", return_value={"ok": True})):
+                    self.assertTrue(routes["POST", "/ego/perception/python"]({}, {"source": "result = {}"})["ok"])
+                    self.assertIn("api", routes["POST", "/ego/estimator/plugin"]({}, {"action": "inspect"}))
+                    record.assert_not_called()
+
     def test_explicit_only(self):
         rt = self.runtime("robocasa-panda-omron")
         with patch.object(server, "JsonServer", side_effect=lambda handlers, **kw: handlers):

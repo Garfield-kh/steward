@@ -36,8 +36,6 @@ from steward.viewloop import ViewSettings, frame_response
 # Requests that neither change the robot's state nor draw on the world's randomness; all others are
 # applied at a world instant and recorded (:meth:`EgoRuntime.apply`).
 UNRECORDED = frozenset({
-    # Agent programs and plugin changes have episode-local audits. Never replay them.
-    ("POST", "/ego/perception/python"), ("POST", "/ego/estimator/plugin"),
     ("GET", "/ego/state"), ("GET", "/ego/control"), ("GET", "/ego/alerts"), ("GET", "/ego/dropped"), ("GET", "/ego/view"),
     ("POST", "/ego/view"),
     ("GET", "/ego/segmentation"),
@@ -68,8 +66,11 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
                 raise HttpError(500, f"{type(exc).__name__}: {exc}") from None
         return wrapped
 
+    # Only Lite has episode-local program audits. Never replay agent code as world inputs.
+    program_routes = runtime.plus_routes() if getattr(runtime, "engine_name", None) == "universal_lite" else {}
+
     def recorded(route, fn):
-        if route in UNRECORDED:
+        if route in UNRECORDED or route in program_routes:
             return fn
         method, path = route
         return lambda q, b: runtime.apply({"method": method, "path": path, "query": q, "body": b}, lambda: fn(q, b))
@@ -114,8 +115,7 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
         routes[("POST", "/ego/move-tcp-delta")] = lambda q, b: runtime.move_tcp_delta(b)
         routes[("POST", "/ego/gripper")] = lambda q, b: runtime.actuate_gripper(b)
         routes[("POST", "/ego/base-delta")] = lambda q, b: runtime.base_delta(b)
-    if getattr(runtime, "engine_name", None) == "universal_lite":
-        routes.update(runtime.plus_routes())
+    routes.update(program_routes)
     for route in getattr(runtime, "unsupported_ego_routes", ()):
         routes.pop(route, None)
     handlers = {k: guarded(k, recorded(k, v)) for k, v in routes.items()}

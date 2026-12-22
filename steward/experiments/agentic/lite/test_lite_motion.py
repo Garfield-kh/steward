@@ -320,20 +320,23 @@ class TestLite(unittest.TestCase):
         from geometry_helpers import orient_tcp
         from steward.ego import lite_motion as _lm_mod
 
-        # 1. Matches PandaOmron TOOL_DOWN when approach=[0,0,-1], jaw_axis=[1,0,0]
-        r_down = orient_from_vectors([0, 0, -1], [1, 0, 0], group="robocasa")
+        # 1. Matches PandaOmron TOOL_DOWN when approach=[0,0,-1], jaw_axis=[0,1,0] (local +X is PandaOmron finger slide axis!)
+        r_down = orient_from_vectors([0, 0, -1], [0, 1, 0], group="robocasa")
         np.testing.assert_allclose(r_down, [[0, 1, 0], [1, 0, 0], [0, 0, -1]], atol=1e-9)
         self.assertAlmostEqual(float(np.linalg.det(r_down)), 1.0, places=9)
 
         # 2. Bar-straddle (approach=[0,0,-1], jaw_axis=[0,1,0]) & horizontal grasp (approach=[1,0,0], jaw_axis=[0,1,0])
         r_bar = orient_from_vectors([0, 0, -1], [0, 1, 0], group="robocasa")
         np.testing.assert_allclose(r_bar[:, 2], [0, 0, -1], atol=1e-9)
-        np.testing.assert_allclose(r_bar[:, 1], [0, 1, 0], atol=1e-9)
+        np.testing.assert_allclose(r_bar[:, 0], [0, 1, 0], atol=1e-9)
         self.assertAlmostEqual(float(np.linalg.det(r_bar)), 1.0, places=9)
         r_horiz = orient_from_vectors([1, 0, 0], [0, 1, 0], group="robocasa")
         np.testing.assert_allclose(r_horiz[:, 2], [1, 0, 0], atol=1e-9)
-        np.testing.assert_allclose(r_horiz[:, 1], [0, 1, 0], atol=1e-9)
+        np.testing.assert_allclose(r_horiz[:, 0], [0, 1, 0], atol=1e-9)
         self.assertAlmostEqual(float(np.linalg.det(r_horiz)), 1.0, places=9)
+        # 180-deg symmetric minimum-roll selection respects ref_rot
+        r_flip = orient_from_vectors([1, 0, 0], [0, 1, 0], group="robocasa", ref_rot=orient_from_vectors([1, 0, 0], [0, -1, 0], group="robocasa"))
+        np.testing.assert_allclose(r_flip[:, 0], [0, -1, 0], atol=1e-9)
 
         # orient_tcp matches orient_from_vectors
         q_bar = orient_tcp([0, 0, -1], [0, 1, 0])

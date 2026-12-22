@@ -323,12 +323,16 @@ def diagnose_robocasa_lateral(odom,target_p,tolerance_m:float=ROBOCASA_LATERAL_T
     )
 
 
-def orient_from_vectors(approach, jaw_axis=None, *, group: str = 'robocasa', base_yaw: float = 0.0) -> np.ndarray:
+def orient_from_vectors(approach, jaw_axis=None, *, group: str = 'robocasa', base_yaw: float = 0.0, ref_rot=None) -> np.ndarray:
     """Build a right-handed 3x3 rotation matrix in odometry frame from semantic approach & jaw_axis vectors.
 
-    PandaOmron & LIBERO: local +Z = approach (finger pointing), local +Y = jaw_axis (finger opening/closing),
-    local +X = local +Y x local +Z (matches TOOL_DOWN when approach=[0,0,-1], jaw_axis=[1,0,0]).
+    RoboCasa PandaOmron: local +Z = approach (finger pointing), local +X = jaw_axis (actual finger slide axis
+    verified from gripper0_right_leftfinger origin R[:,1]=[-1,0,0]), local +Y = local +Z x local +X
+    (matches TOOL_DOWN when approach=[0,0,-1], jaw_axis=[0,1,0]).
+    LIBERO: local +Z = approach, local +Y = jaw_axis, local +X = local +Y x local +Z.
     RoboTwin: local +X = approach, local +Y = jaw_axis, local +Z = local +X x local +Y.
+    When ref_rot (current TCP 3x3 rotation) is given, picks the 180-deg symmetric jaw sign (+j vs -j)
+    closest to ref_rot to avoid unnecessary wrist-roll joint limits.
     """
     a = np.asarray(vector(approach, 3), dtype=np.float64)
     an = float(np.linalg.norm(a))
@@ -338,7 +342,7 @@ def orient_from_vectors(approach, jaw_axis=None, *, group: str = 'robocasa', bas
     if jaw_axis is not None:
         j_raw = np.asarray(vector(jaw_axis, 3), dtype=np.float64)
     else:
-        cand = np.array([math.cos(base_yaw), math.sin(base_yaw), 0.0], dtype=np.float64)
+        cand = np.array([-math.sin(base_yaw), math.cos(base_yaw), 0.0], dtype=np.float64) if group == 'robocasa' else np.array([math.cos(base_yaw), math.sin(base_yaw), 0.0], dtype=np.float64)
         if abs(float(np.dot(cand, a))) > 0.9:
             cand = np.array([0.0, 0.0, 1.0], dtype=np.float64)
             if abs(float(np.dot(cand, a))) > 0.9:
@@ -349,14 +353,25 @@ def orient_from_vectors(approach, jaw_axis=None, *, group: str = 'robocasa', bas
     if jn < 1e-4:
         raise ValueError('jaw_axis must not be parallel to approach')
     j = j_orth / jn
-    if group == 'robotwin':
-        z = np.cross(a, j)
-        return np.column_stack([a, j, z])
-    x = np.cross(j, a)
-    return np.column_stack([x, j, a])
+
+    def _build(jv):
+        if group == 'robotwin':
+            return np.column_stack([a, jv, np.cross(a, jv)])
+        if group == 'robocasa':
+            return np.column_stack([jv, np.cross(a, jv), a])
+        return np.column_stack([np.cross(jv, a), jv, a])
+
+    r_pos = _build(j)
+    if ref_rot is not None:
+        ref = np.asarray(ref_rot, dtype=np.float64)
+        if ref.shape == (3, 3) and np.all(np.isfinite(ref)):
+            r_neg = _build(-j)
+            if float(np.trace(ref.T @ r_neg)) > float(np.trace(ref.T @ r_pos)):
+                return r_neg
+    return r_pos
 
 
-def request(v,tracks,*,group:str='robocasa',base_yaw:float=0.0):
+def request(v,tracks,*,group:str='robocasa',base_yaw:float=0.0,ref_rot=None):
     if isinstance(v,list) and len(v)==4 and isinstance(v[0],list):
         t=np.asarray([vector(x,4) for x in v])
         if not np.allclose(t[3],[0,0,0,1]) or not np.allclose(t[:3,:3].T@t[:3,:3],np.eye(3),atol=1e-4) or np.linalg.det(t[:3,:3])<.999:
@@ -379,7 +394,7 @@ def request(v,tracks,*,group:str='robocasa',base_yaw:float=0.0):
         if 'offset_m' in v:raise ValueError('offset_m requires key')
         p=np.array(vector(v.get('p')))
     if has_sem:
-        q = orient_from_vectors(v.get('approach', [0.0, 0.0, -1.0]), v.get('jaw_axis'), group=group, base_yaw=base_yaw)
+        q = orient_from_vectors(v.get('approach', [0.0, 0.0, -1.0]), v.get('jaw_axis'), group=group, base_yaw=base_yaw, ref_rot=ref_rot)
         return p, q, None
     q=rotation(vector(v['q'],4)) if has_q else None
     return p,q,number(v['yaw_rad']) if has_yaw else None
@@ -474,7 +489,9 @@ def prepare(robot,waypoints,tracks):
                 cmd['base']=vector(params.pop('base'));moved=True
             elif 'tcp' in params:
                 odom=cur_ref_state['odometry']
-                p,r,yaw=request(params.pop('tcp'),tracks,group='robocasa',base_yaw=float(odom.get('yaw',0.0)))
+                cur_tcp=cur_ref_state.get('tcp')
+                cur_rot=rotation(cur_tcp['q']) if isinstance(cur_tcp,dict) and 'q' in cur_tcp else None
+                p,r,yaw=request(params.pop('tcp'),tracks,group='robocasa',base_yaw=float(odom.get('yaw',0.0)),ref_rot=cur_rot)
                 if moved:
                     for prev_p in reversed(plans):
                         if 'base' in prev_p.get('command',{}):

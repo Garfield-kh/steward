@@ -422,6 +422,8 @@ def orient_tcp(approach, jaw_axis=None, *, group: str = "robocasa", base_yaw: fl
     j = j_orth / jn
     if group == "robotwin":
         rmat = np.column_stack([a, j, np.cross(a, j)])
+    elif group == "robocasa":
+        rmat = np.column_stack([j, np.cross(a, j), a])
     else:
         rmat = np.column_stack([np.cross(j, a), j, a])
     q_wxyz = np.roll(Rotation.from_matrix(rmat).as_quat(), 1)

@@ -242,7 +242,9 @@ def render_multiview_grid(data_dir, out_path=None, cell_size: int = 256, max_lab
             valid_items.append((cam_name, cpath))
     if not valid_items:
         raise ValueError(f"render_multiview_grid found no valid RGB cameras in {data_dir}")
-    eff_cell = min(int(cell_size), max(64, 960 // max(1, len(valid_items))))
+    if not isinstance(cell_size, int) or isinstance(cell_size, bool) or cell_size <= 0:
+        raise ValueError("cell_size must be a positive integer")
+    eff_cell = min(int(cell_size), max(1, 960 // max(1, len(valid_items))))
     tiles = []
     palette = [
         (255, 80, 80), (80, 220, 120), (80, 160, 255), (255, 200, 60),

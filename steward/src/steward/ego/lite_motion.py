@@ -304,6 +304,14 @@ class LiteMotion:
                                 if t_mat is not None:
                                     c_p = measured["tcp"]["p"]
                                     res_info["tcp_pos_err_m"] = round(math.sqrt(sum((float(a)-float(b))**2 for a, b in zip(t_mat[:3, 3], c_p))), 4)
+                                    if "q" in measured["tcp"]:
+                                        c_r = rotation(measured["tcp"]["q"])
+                                        tr = float(np.clip((np.trace(c_r.T @ t_mat[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))
+                                        res_info["tcp_rot_err_rad"] = round(math.acos(tr), 4)
+                            if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(measured.get("joints"), dict):
+                                jerrs = [abs(float(jv) - float(measured["joints"][jk])) for jk, jv in cmd["joints"].items() if jk in measured["joints"]]
+                                if jerrs:
+                                    res_info["joint_max_err_rad"] = round(max(jerrs), 4)
                             waypoint_residuals.append(res_info)
                             job["log"].append(f"waypoint {i} timeout")
                             if mode == "strict_arrival" or item.get("require_arrived"):
@@ -311,6 +319,8 @@ class LiteMotion:
                                 failure_reason = "timeout"
                                 note = f"Waypoint {i} timeout before arrival. Check actual poses and fresh RGB-D."
                                 break
+                            if failure_reason == "ok":
+                                failure_reason = "partial_progress"
                             continue
                     job["log"].append(f"waypoint {i} elapsed")
         except InterruptedError as exc:
@@ -352,6 +362,7 @@ class LiteMotion:
             rt.after_motion()
             rt.audit("native_hooks", event="job", job=job, commands=sent, ticks=ticks)
         except Exception as exc:
+            job["postcondition"]["failure_reason"] = "post_motion_error"
             job.update(state="failed", message=f"{note} / post-motion update failed: {exc}")
         finally:
             self.jobs[job["id"]] = job

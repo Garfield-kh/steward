@@ -1,4 +1,5 @@
 """Universal perception with explicit motion and opt-in native skills."""
+import ast
 import copy
 import json
 import os
@@ -108,23 +109,31 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
             self._cell_seq += 1
             body_to_run = body
             src = body.get('source') if isinstance(body, dict) else None
-            if isinstance(src, str) and any(
-                tok in src for tok in ('depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid')
-            ):
-                helper = Path(__file__).resolve().parents[3] / 'experiments/agentic/hooks/geometry_helpers.py'
-                if helper.is_file():
-                    lib = helper.read_text(encoding='utf8')
-                    # Strip duplicate __future__ imports cleanly when prepending
-                    future, kept = [], []
-                    for block in (lib, src):
-                        for line in block.splitlines():
-                            st = line.strip()
-                            if st.startswith('from __future__ import '):
-                                if st not in future:
-                                    future.append(st)
-                            else:
-                                kept.append(line)
-                    body_to_run = dict(body, source=('\n'.join(future) + '\n' if future else '') + '\n'.join(kept))
+            if isinstance(src, str):
+                try:
+                    tree = ast.parse(src)
+                except (SyntaxError, ValueError):
+                    tree = None
+                if tree is not None:
+                    defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+                    refs = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+                    if ({'depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid'} & refs) - defined:
+                        helper = Path(__file__).resolve().parents[3] / 'experiments/agentic/hooks/geometry_helpers.py'
+                        if helper.is_file():
+                            lib = helper.read_text(encoding='utf8')
+                            # Insert library immediately after any leading module docstring / __future__ imports
+                            insert_after = 0
+                            for node in tree.body:
+                                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and insert_after == 0:
+                                    insert_after = getattr(node, 'end_lineno', node.lineno)
+                                elif isinstance(node, ast.ImportFrom) and node.module == '__future__':
+                                    insert_after = getattr(node, 'end_lineno', node.lineno)
+                                else:
+                                    break
+                            lib_lines = [l for l in lib.splitlines() if not l.strip().startswith('from __future__ import ')]
+                            src_lines = src.splitlines()
+                            merged = src_lines[:insert_after] + lib_lines + src_lines[insert_after:]
+                            body_to_run = dict(body, source='\n'.join(merged) + '\n')
             reply = self._original_cell(body_to_run)
             if 'recent_programs' in reply:
                 for pid in list(self.programs):

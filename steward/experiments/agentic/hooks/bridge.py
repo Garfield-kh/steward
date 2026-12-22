@@ -876,8 +876,13 @@ class Bridge:
                     stop_reason='horizon_exhausted'
                     note=f'Waypoint {i} stopped: official step horizon exhausted.'
                     break
+                if w.get('require_arrived') and not wp_rec['arrived']:
+                    status='failed'
+                    stop_reason=wp_reason
+                    note=f'Waypoint {i} ({wp_reason}) did not reach required base pose before dependent TCP waypoint.'
+                    break
                 if wp_reason in ('stalled','timeout'):
-                    if mode == 'strict_arrival' or w.get('require_arrived'):
+                    if mode == 'strict_arrival':
                         status='failed'
                         stop_reason=wp_reason
                         note=f'Waypoint {i} {wp_reason} before arrival. Verify the physical result from fresh RGB-D.'

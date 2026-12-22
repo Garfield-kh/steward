@@ -281,7 +281,7 @@ class LiteMotion:
                             job["log"].append(f"waypoint {i} arrived")
                             break
                 else:
-                    if mode in ("arrival", "strict_arrival") and rt.robot.group != "robotwin" and any(k in cmd for k in ("base", "tcp", "joints")):
+                    if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group != "robotwin" and any(k in cmd for k in ("base", "tcp", "joints")):
                         measured = rt.robot.state()
                         if not _is_arrived(measured):
                             job["log"].append(f"waypoint {i} timeout")

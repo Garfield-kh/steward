@@ -410,6 +410,8 @@ def prepare(robot,waypoints,tracks):
             raise ValueError('keep_arm must be a boolean')
         stop_on_contact_n=params.pop('stop_on_contact_n',None)
         if stop_on_contact_n is not None:
+            if robot.group!='robocasa':
+                raise ValueError('stop_on_contact_n is only supported on ports with ee_contact telemetry (robocasa)')
             stop_on_contact_n=number(stop_on_contact_n)
             if not 0.5<=stop_on_contact_n<=200.0:
                 raise ValueError('stop_on_contact_n must be between 0.5 and 200.0 N')

@@ -216,7 +216,7 @@ class LiteMotion:
         waypoint_residuals = []
         peak_net_force_n = 0.0
         net_force_samples = []
-        in_contact_chunks = 0
+        in_contact_ticks = 0
         stopped_on_contact = False
         last_ee_contact = None
         sent = ticks = 0
@@ -368,9 +368,14 @@ class LiteMotion:
                         if net_n > peak_net_force_n:
                             peak_net_force_n = net_n
                         if ec.get("in_contact"):
-                            in_contact_chunks += 1
+                            in_contact_ticks += count
                         if stop_on_contact_n is not None and net_n >= float(stop_on_contact_n):
                             stopped_on_contact = True
+                            if rt.robot.group == "robocasa":
+                                try:
+                                    rt.link.command({"hold": "all"})
+                                except Exception:
+                                    pass
                             job["log"].append(f"waypoint {i} contact_reached ({net_n:.2f}N)")
                             break
                     # Early exit ONLY on arrival/strict_arrival (contact and dwell preserve full tick budget)
@@ -451,7 +456,7 @@ class LiteMotion:
             "peak_net_force_n": round(peak_net_force_n, 3),
             "mean_net_force_n": round(sum(net_force_samples) / len(net_force_samples), 3) if net_force_samples else 0.0,
             "final_net_force_xyz": last_ee_contact.get("net_force_xyz") if isinstance(last_ee_contact, dict) else None,
-            "in_contact_ticks": in_contact_chunks * 4,
+            "in_contact_ticks": in_contact_ticks,
             "finger_contact_both": bool(last_ee_contact.get("finger_contact_both", False)) if isinstance(last_ee_contact, dict) else False,
             "stopped_on_contact": stopped_on_contact,
         }

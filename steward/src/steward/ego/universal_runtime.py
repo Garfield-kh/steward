@@ -1338,17 +1338,17 @@ class DirectRobotLink:
             raise ValueError(f"Controller for {body!r} cannot drive {actual!r}; use steward ego --body {actual}")
         return ident
 
-    def sensors(self, *, timeout: float = 10.0) -> dict:
+    def sensors(self, *, timeout: float = 30.0) -> dict:
         return call("GET", f"{self.url}/sensors", timeout=timeout)
 
-    def proprioception(self) -> dict:
-        return call("GET", f"{self.url}/sensors/proprioception")
+    def proprioception(self, *, timeout: float = 30.0) -> dict:
+        return call("GET", f"{self.url}/sensors/proprioception", timeout=timeout)
 
-    def rgbd(self, camera: str | None = None, *, timeout: float = 10.0) -> bytes:
+    def rgbd(self, camera: str | None = None, *, timeout: float = 30.0) -> bytes:
         return call("GET", f"{self.url}/sensors/rgbd" + ("" if camera is None else f"?camera={camera}"), timeout=timeout)
 
-    def command(self, cmd: dict) -> dict | None:
-        return call("POST", f"{self.url}/command", cmd)
+    def command(self, cmd: dict, *, timeout: float = 90.0) -> dict | None:
+        return call("POST", f"{self.url}/command", cmd, timeout=timeout)
 
     def telemetry(self, scene: dict) -> None:
         call("POST", f"{self.url}/telemetry", scene)

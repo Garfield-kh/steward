@@ -214,6 +214,11 @@ class LiteMotion:
         status, note = "succeeded", "Sequence ended. Check actual poses and fresh RGB-D."
         failure_reason = "ok"
         waypoint_residuals = []
+        peak_net_force_n = 0.0
+        net_force_samples = []
+        in_contact_chunks = 0
+        stopped_on_contact = False
+        last_ee_contact = None
         sent = ticks = 0
         intended = None
         start = time.monotonic()
@@ -223,6 +228,7 @@ class LiteMotion:
             for i, item in enumerate(plan["commands"]):
                 cmd, total = item["command"], item["ticks"]
                 mode = str(item.get("mode") or "arrival")
+                stop_on_contact_n = item.get("stop_on_contact_n")
                 latched_tcp_odom = None
                 if "tcp" in cmd:
                     if isinstance(cmd["tcp"], dict):
@@ -354,6 +360,19 @@ class LiteMotion:
                     ticks += count
                     measured = rt.robot.state()
                     rt.audit("actions", execution=ev, measured=measured, clock_ticks=ticks)
+                    if isinstance(measured, dict) and isinstance(measured.get("ee_contact"), dict):
+                        ec = measured["ee_contact"]
+                        last_ee_contact = ec
+                        net_n = float(ec.get("net_force_n") or 0.0)
+                        net_force_samples.append(net_n)
+                        if net_n > peak_net_force_n:
+                            peak_net_force_n = net_n
+                        if ec.get("in_contact"):
+                            in_contact_chunks += 1
+                        if stop_on_contact_n is not None and net_n >= float(stop_on_contact_n):
+                            stopped_on_contact = True
+                            job["log"].append(f"waypoint {i} contact_reached ({net_n:.2f}N)")
+                            break
                     # Early exit ONLY on arrival/strict_arrival (contact and dwell preserve full tick budget)
                     if mode in ("arrival", "strict_arrival") and rt.robot.group != "robotwin":
                         if not has_motion and "gripper" in cmd and rt.robot.group == "robocasa":
@@ -428,9 +447,18 @@ class LiteMotion:
             )
             for c in plan.get("commands", [])
         ]
+        contact_summary = {
+            "peak_net_force_n": round(peak_net_force_n, 3),
+            "mean_net_force_n": round(sum(net_force_samples) / len(net_force_samples), 3) if net_force_samples else 0.0,
+            "final_net_force_xyz": last_ee_contact.get("net_force_xyz") if isinstance(last_ee_contact, dict) else None,
+            "in_contact_ticks": in_contact_chunks * 4,
+            "finger_contact_both": bool(last_ee_contact.get("finger_contact_both", False)) if isinstance(last_ee_contact, dict) else False,
+            "stopped_on_contact": stopped_on_contact,
+        }
         job = deepcopy(job)
         job.update(state=status, message=note, postcondition=dict(actual=actual, intended=intended,
                    commands=sent, ticks=ticks, failure_reason=failure_reason,
+                   contact_summary=contact_summary,
                    waypoint_residuals=waypoint_residuals, waypoint_budgets=waypoint_budgets,
                    verification="Re-observe all relevant objects after motion"))
         job["timing"].append(dict(phase=job["skill"], wallS=round(time.monotonic()-start, 4)))

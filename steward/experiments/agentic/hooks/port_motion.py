@@ -18,6 +18,7 @@ __all__ = (
     "COMMON", "GUIDES", "PLANAR", "Rig", "base_pose", "number", "pose",
     "prepare", "request", "rigid", "rotation", "vector", "xyzq",
     "LateralAlignmentError", "ReachabilityError", "reachability_precheck",
+    "orient_from_vectors",
     "VALID_MOTION_MODES", "MAX_ASYNC_TICKS",
     "estimate_motion_ticks", "_tcp_cmd_to_odom_matrix",
 )

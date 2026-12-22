@@ -308,6 +308,77 @@ class TestLite(unittest.TestCase):
         self.assertNotEqual(job4["postcondition"]["failure_reason"], "stalled")
         self.assertEqual(job4["postcondition"]["ticks"], 28)
 
+    def test_orient_from_vectors_and_stop_on_contact_n(self):
+        from steward.ego.lite_port_motion import orient_from_vectors
+        from unittest.mock import patch
+        import copy as _copy
+        import sys
+        from pathlib import Path
+        hooks_dir = str(Path(__file__).resolve().parents[1] / "hooks")
+        if hooks_dir not in sys.path:
+            sys.path.insert(0, hooks_dir)
+        from geometry_helpers import orient_tcp
+        from steward.ego import lite_motion as _lm_mod
+
+        # 1. Matches PandaOmron TOOL_DOWN when approach=[0,0,-1], jaw_axis=[1,0,0]
+        r_down = orient_from_vectors([0, 0, -1], [1, 0, 0], group="robocasa")
+        np.testing.assert_allclose(r_down, [[0, 1, 0], [1, 0, 0], [0, 0, -1]], atol=1e-9)
+        self.assertAlmostEqual(float(np.linalg.det(r_down)), 1.0, places=9)
+
+        # 2. Bar-straddle (approach=[0,0,-1], jaw_axis=[0,1,0]) & horizontal grasp (approach=[1,0,0], jaw_axis=[0,1,0])
+        r_bar = orient_from_vectors([0, 0, -1], [0, 1, 0], group="robocasa")
+        np.testing.assert_allclose(r_bar[:, 2], [0, 0, -1], atol=1e-9)
+        np.testing.assert_allclose(r_bar[:, 1], [0, 1, 0], atol=1e-9)
+        self.assertAlmostEqual(float(np.linalg.det(r_bar)), 1.0, places=9)
+        r_horiz = orient_from_vectors([1, 0, 0], [0, 1, 0], group="robocasa")
+        np.testing.assert_allclose(r_horiz[:, 2], [1, 0, 0], atol=1e-9)
+        np.testing.assert_allclose(r_horiz[:, 1], [0, 1, 0], atol=1e-9)
+        self.assertAlmostEqual(float(np.linalg.det(r_horiz)), 1.0, places=9)
+
+        # orient_tcp matches orient_from_vectors
+        q_bar = orient_tcp([0, 0, -1], [0, 1, 0])
+        from steward.ego.lite_port_motion import rotation
+        np.testing.assert_allclose(rotation(q_bar), r_bar, atol=1e-5)
+
+        # Parallel vectors raise ValueError
+        with self.assertRaises(ValueError):
+            orient_from_vectors([0, 0, -1], [0, 0, 1])
+
+        # 3. Waypoint with semantic approach+jaw_axis & stop_on_contact_n stops cleanly on force threshold
+        lm = setup("robocasa-panda-omron")
+        lm.rt.link.command.side_effect = None
+        lm.rt.link.command.return_value = {"ok": True}
+        st = lm.rt.robot.state()
+        call_n = {"n": 0}
+        def _step_contact(*_a, **_kw):
+            call_n["n"] += 1
+            f = 5.2 if call_n["n"] >= 2 else 0.1
+            st["ee_contact"] = {
+                "net_force_n": f,
+                "net_force_xyz": [0.0, 0.0, f],
+                "grip_force_n": 2.0,
+                "in_contact": f >= 0.5,
+                "left_finger_contact": f >= 0.5,
+                "right_finger_contact": f >= 0.5,
+                "finger_contact_both": f >= 0.5,
+            }
+        lm.rt.robot.state = lambda: _copy.deepcopy(st)
+        with patch.object(_lm_mod, "call", side_effect=_step_contact):
+            rec = lm.predict(dict(waypoints=[dict(
+                tcp=dict(p=[-0.1, 0.55, 1.0], approach=[0, 0, -1], jaw_axis=[0, 1, 0]),
+                mode="contact",
+                stop_on_contact_n=3.0,
+                ticks=40,
+            )]))
+            self.assertTrue(rec["feasible"], rec.get("issues"))
+            job = lm.wait(lm.run(rec["id"])["id"], 10.)
+        self.assertEqual(job["state"], "succeeded")
+        self.assertEqual(job["postcondition"]["ticks"], 8)
+        cs = job["postcondition"]["contact_summary"]
+        self.assertTrue(cs["stopped_on_contact"])
+        self.assertAlmostEqual(cs["peak_net_force_n"], 5.2, places=3)
+        self.assertTrue(cs["finger_contact_both"])
+
 
 if __name__=='__main__':
     unittest.main()

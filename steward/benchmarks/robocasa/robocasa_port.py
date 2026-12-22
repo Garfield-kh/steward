@@ -458,6 +458,32 @@ class RoboCasaPort:
         self.grip_steps = GRIP_SETTLE_STEPS
         self.grip_steps_side = {s: GRIP_SETTLE_STEPS for s in self.arm_sides}
         self.grip_prev_side = {s: 0.0 for s in self.arm_sides}
+        # Precompute robot & end-effector geom sets for pure-physics wrist F/T & finger tactile telemetry
+        self.robot_geoms: set[int] = set()
+        self.ee_geoms: set[int] = set()
+        self.left_finger_geoms: set[int] = set()
+        self.right_finger_geoms: set[int] = set()
+        for gid in range(int(m.ngeom)):
+            gname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+            bid = int(m.geom_bodyid[gid])
+            bchain = []
+            cur = bid
+            while cur > 0:
+                bname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, cur) or ""
+                bchain.append(bname)
+                cur = int(m.body_parentid[cur])
+            if gname.startswith(("robot0_", "gripper0_", "mobilebase0_")) or any(
+                bn.startswith(("robot0_", "gripper0_", "mobilebase0_")) for bn in bchain
+            ):
+                self.robot_geoms.add(gid)
+            if any("gripper0_right_" in bn or bn.endswith("_right_hand") or bn == "robot0_right_hand" for bn in bchain):
+                self.ee_geoms.add(gid)
+            if any("leftfinger" in bn or "left_finger" in bn for bn in bchain):
+                self.left_finger_geoms.add(gid)
+                self.ee_geoms.add(gid)
+            if any("rightfinger" in bn or "right_finger" in bn for bn in bchain):
+                self.right_finger_geoms.add(gid)
+                self.ee_geoms.add(gid)
         if self.is_gr1:
             self._fk_d = mujoco.MjData(m)
             self.arm_joint_names = {s: list(self.arm_ctrls[s].joint_names) for s in self.arm_sides}
@@ -713,6 +739,47 @@ class RoboCasaPort:
             "done": self._episode_done(),
         }
 
+    def ee_contact(self) -> dict:
+        """Pure-physics wrist external force vector (O_F_ext_hat_K equivalent) & dual-finger tactile flags.
+
+        Aggregates contacts between EE/finger geoms and non-robot environment geoms only.
+        Never exposes object names, body IDs, or task/scoring state.
+        """
+        net = np.zeros(3, dtype=np.float64)
+        grip_force = 0.0
+        left_hit = False
+        right_hit = False
+        wrench = np.zeros(6, dtype=np.float64)
+        for i in range(int(self.d.ncon)):
+            c = self.d.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            if g1 in self.ee_geoms and g2 not in self.robot_geoms:
+                ee_g, sign = g1, -1.0  # mj_contactForce is force BY g1 ON g2 -> force ON g1 is -f
+            elif g2 in self.ee_geoms and g1 not in self.robot_geoms:
+                ee_g, sign = g2, 1.0   # force ON g2 is +f
+            else:
+                continue
+            mujoco.mj_contactForce(self.m, self.d, i, wrench)
+            f_world = sign * (c.frame.reshape(3, 3).T @ wrench[:3])
+            net += f_world
+            fn = float(np.linalg.norm(wrench[:3]))
+            if ee_g in self.left_finger_geoms and fn > 0.05:
+                left_hit = True
+                grip_force += fn
+            if ee_g in self.right_finger_geoms and fn > 0.05:
+                right_hit = True
+                grip_force += fn
+        net_n = float(np.linalg.norm(net))
+        return {
+            "net_force_n": round(net_n, 3),
+            "net_force_xyz": [round(float(v), 3) for v in net],
+            "grip_force_n": round(grip_force, 3),
+            "in_contact": bool(net_n >= 0.5 or left_hit or right_hit),
+            "left_finger_contact": left_hit,
+            "right_finger_contact": right_hit,
+            "finger_contact_both": bool(left_hit and right_hit),
+        }
+
     def proprioception(self) -> dict:
         if not self.is_gr1:
             g = self.gripper()
@@ -724,7 +791,8 @@ class RoboCasaPort:
                     "tcpAtTarget": self.arm_goal is not None and bool(np.linalg.norm(p - self.arm_goal[0]) <= ARM_AT_TARGET_M)
                     and bool(np.linalg.norm(_rotvec(self.arm_goal[1] @ R.T)) <= ARM_AT_TARGET_RAD),
                     "stamp": float(self.d.time), "episode": self.episode, "joints": self.joints(),
-                    "grippers": {"gripper": g}, "gripper": g, **self.step_metadata()}
+                    "grippers": {"gripper": g}, "gripper": g, "ee_contact": self.ee_contact(),
+                    **self.step_metadata()}
         g_left = self._gr1_gripper_entry("left")
         g_right = self._gr1_gripper_entry("right")
         grippers = {"left": g_left, "right": g_right}

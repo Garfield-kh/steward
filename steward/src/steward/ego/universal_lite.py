@@ -38,7 +38,7 @@ class _MeasuredBody:
         self.id.setdefault('joints', list(self.rig.arm['limits']))
 
     def body(self,s):
-        state = {k:s[k] for k in ('stamp','joints','grippers','odometry') if k in s}
+        state = {k:s[k] for k in ('stamp','joints','grippers','odometry','ee_contact') if k in s}
         for key in self.rig.tips:
             field={'tcp_L':'tcp_left','tcp_R':'tcp_right','tcp':'tcp'}[key]
             state[field] = xyzq(self.rig.tip(key, s['joints'], s['odometry']))
@@ -118,7 +118,7 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
                 if tree is not None:
                     defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
                     refs = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-                    if ({'depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid', 'reachability_precheck'} & refs) - defined:
+                    if ({'depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid', 'reachability_precheck', 'orient_tcp'} & refs) - defined:
                         helper = Path(__file__).resolve().parents[3] / 'experiments/agentic/hooks/geometry_helpers.py'
                         if helper.is_file():
                             lib = helper.read_text(encoding='utf8')

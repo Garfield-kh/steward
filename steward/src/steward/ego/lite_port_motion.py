@@ -119,12 +119,15 @@ GUIDES={
                 'gripper_left/right (open,close or fraction 1 open), or joints map such as L_joint1, R_joint2 in radians instead of that arm TCP. '
                 'Each waypoint sends one official synchronous action; gripper settling can cost additional actions. No ticks parameter. '
                 'Hooks operate at action boundaries. Measured poses use fixed base axes +X forward +Y left. '),
-    'robocasa':('Mobile Panda. Waypoint fields tcp (FULL 6-DoF 3D target: [x,y,z], {p,q}, {key,offset_m}, or 4x4 transform, '
-                'with optional q in odometry frame or yaw_rad around +Z relative to base; vertical tool by default with jaws along forward axis), '
+    'robocasa':('Mobile Panda. Waypoint fields tcp (FULL 6-DoF 3D target: [x,y,z], {p,q}, {p,approach,jaw_axis}, {key,offset_m}, or 4x4 transform; '
+                'instead of raw q, prefer semantic orientation: approach:[ax,ay,az] finger-pointing direction in odom + optional jaw_axis:[jx,jy,jz] finger opening/closing axis perpendicular to bar/handle, '
+                'e.g. approach:[0,0,-1], jaw_axis:[0,1,0] to straddle an X-aligned bar from above, or approach:[1,0,0], jaw_axis:[0,1,0] for horizontal grasp), '
                 'base:[x,y,yaw] for pivot odometry, or planar joints:{lift,reach,wrist_yaw,wrist_pitch,wrist_roll}, '
                 'plus optional gripper, keep_arm:true (on gripper commands to preserve the active arm target), '
                 'mode ("arrival" default, "contact" to push/pull drawers/doors/racks against resistance without stall-cancel, '
-                'or "dwell" for sustained press for exact ticks), and ticks (1..400 at 20 Hz; auto-scaled from motion distance when omitted). '
+                'or "dwell" for sustained press for exact ticks), stop_on_contact_n (Newtons; stops waypoint cleanly when ee_contact.net_force_n reaches threshold), '
+                'and ticks (1..400 at 20 Hz; auto-scaled from motion distance when omitted). '
+                'Every job returns postcondition.contact_summary (peak_net_force_n, mean_net_force_n, final_net_force_xyz, in_contact_ticks, finger_contact_both, stopped_on_contact). '
                 'Full 3D tcp works anywhere within arm reach (~0.95 m from shoulder, z in [0.40, 2.25] m) — no need to move the mobile base for small sideways adjustments; '
                 'you may chain base followed by tcp in one waypoint sequence (the base waypoint automatically gates arrival before the arm moves). '
                 'A changed gripper command itself can advance up to 20 extra official steps. ')
@@ -320,15 +323,53 @@ def diagnose_robocasa_lateral(odom,target_p,tolerance_m:float=ROBOCASA_LATERAL_T
     )
 
 
-def request(v,tracks):
+def orient_from_vectors(approach, jaw_axis=None, *, group: str = 'robocasa', base_yaw: float = 0.0) -> np.ndarray:
+    """Build a right-handed 3x3 rotation matrix in odometry frame from semantic approach & jaw_axis vectors.
+
+    PandaOmron & LIBERO: local +Z = approach (finger pointing), local +Y = jaw_axis (finger opening/closing),
+    local +X = local +Y x local +Z (matches TOOL_DOWN when approach=[0,0,-1], jaw_axis=[1,0,0]).
+    RoboTwin: local +X = approach, local +Y = jaw_axis, local +Z = local +X x local +Y.
+    """
+    a = np.asarray(vector(approach, 3), dtype=np.float64)
+    an = float(np.linalg.norm(a))
+    if an < 1e-6:
+        raise ValueError('approach vector must be non-zero')
+    a = a / an
+    if jaw_axis is not None:
+        j_raw = np.asarray(vector(jaw_axis, 3), dtype=np.float64)
+    else:
+        cand = np.array([math.cos(base_yaw), math.sin(base_yaw), 0.0], dtype=np.float64)
+        if abs(float(np.dot(cand, a))) > 0.9:
+            cand = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            if abs(float(np.dot(cand, a))) > 0.9:
+                cand = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        j_raw = cand
+    j_orth = j_raw - float(np.dot(j_raw, a)) * a
+    jn = float(np.linalg.norm(j_orth))
+    if jn < 1e-4:
+        raise ValueError('jaw_axis must not be parallel to approach')
+    j = j_orth / jn
+    if group == 'robotwin':
+        z = np.cross(a, j)
+        return np.column_stack([a, j, z])
+    x = np.cross(j, a)
+    return np.column_stack([x, j, a])
+
+
+def request(v,tracks,*,group:str='robocasa',base_yaw:float=0.0):
     if isinstance(v,list) and len(v)==4 and isinstance(v[0],list):
         t=np.asarray([vector(x,4) for x in v])
         if not np.allclose(t[3],[0,0,0,1]) or not np.allclose(t[:3,:3].T@t[:3,:3],np.eye(3),atol=1e-4) or np.linalg.det(t[:3,:3])<.999:
             raise ValueError('expected rigid 4x4 transform')
         v=xyzq(t)
     if isinstance(v,list):v={'p':v}
-    if not isinstance(v,dict) or set(v)-{'key','offset_m','p','q','yaw_rad'} or ('q' in v and 'yaw_rad' in v):
-        raise ValueError('invalid TCP. Use xyz or {p, q} or {p,yaw_rad}.')
+    if not isinstance(v,dict) or set(v)-{'key','offset_m','p','q','yaw_rad','approach','jaw_axis'}:
+        raise ValueError('invalid TCP. Use xyz, {p, q}, {p, yaw_rad}, or {p, approach, jaw_axis}.')
+    has_q = 'q' in v
+    has_yaw = 'yaw_rad' in v
+    has_sem = ('approach' in v) or ('jaw_axis' in v)
+    if sum((has_q, has_yaw, has_sem)) > 1:
+        raise ValueError('choose at most one of q, yaw_rad, or approach/jaw_axis')
     if 'key' in v:
         if 'p' in v:raise ValueError('choose p or key')
         track=next((t for t in tracks if t['key']==v['key'] and t['state']=='measured'),None)
@@ -337,8 +378,11 @@ def request(v,tracks):
     else:
         if 'offset_m' in v:raise ValueError('offset_m requires key')
         p=np.array(vector(v.get('p')))
-    q=rotation(vector(v['q'],4)) if 'q' in v else None
-    return p,q,number(v['yaw_rad']) if 'yaw_rad' in v else None
+    if has_sem:
+        q = orient_from_vectors(v.get('approach', [0.0, 0.0, -1.0]), v.get('jaw_axis'), group=group, base_yaw=base_yaw)
+        return p, q, None
+    q=rotation(vector(v['q'],4)) if has_q else None
+    return p,q,number(v['yaw_rad']) if has_yaw else None
 
 
 def prepare(robot,waypoints,tracks):
@@ -364,6 +408,11 @@ def prepare(robot,waypoints,tracks):
         keep_arm=params.pop('keep_arm',False)
         if not isinstance(keep_arm,bool):
             raise ValueError('keep_arm must be a boolean')
+        stop_on_contact_n=params.pop('stop_on_contact_n',None)
+        if stop_on_contact_n is not None:
+            stop_on_contact_n=number(stop_on_contact_n)
+            if not 0.5<=stop_on_contact_n<=200.0:
+                raise ValueError('stop_on_contact_n must be between 0.5 and 200.0 N')
         has_explicit_ticks='ticks' in params
         explicit_ticks=params.pop('ticks',None)
         if twin:
@@ -383,12 +432,16 @@ def prepare(robot,waypoints,tracks):
             if 'q' in params:tcp_alias['q']=params.pop('q')
             if 'yaw_rad' in params:tcp_alias['yaw_rad']=params.pop('yaw_rad')
             elif 'yaw' in params:tcp_alias['yaw_rad']=params.pop('yaw')
+            if 'approach' in params:tcp_alias['approach']=params.pop('approach')
+            if 'jaw_axis' in params:tcp_alias['jaw_axis']=params.pop('jaw_axis')
             params['tcp']=tcp_alias
-        elif not twin and 'tcp' in params and isinstance(params['tcp'],(list,tuple)) and ('q' in params or 'yaw' in params or 'yaw_rad' in params):
+        elif not twin and 'tcp' in params and isinstance(params['tcp'],(list,tuple)) and any(k in params for k in ('q','yaw','yaw_rad','approach','jaw_axis')):
             tcp_alias={'p':params.pop('tcp')}
             if 'q' in params:tcp_alias['q']=params.pop('q')
             if 'yaw_rad' in params:tcp_alias['yaw_rad']=params.pop('yaw_rad')
             elif 'yaw' in params:tcp_alias['yaw_rad']=params.pop('yaw')
+            if 'approach' in params:tcp_alias['approach']=params.pop('approach')
+            if 'jaw_axis' in params:tcp_alias['jaw_axis']=params.pop('jaw_axis')
             params['tcp']=tcp_alias
         if twin:
             joints=params.pop('joints',{})
@@ -403,7 +456,7 @@ def prepare(robot,waypoints,tracks):
             for side,k in [('L','tcp_left'),('R','tcp_right')]:
                 if k not in params:continue
                 if set(rig.arm['chains'][side])&set(jointcmd):raise ValueError('choose TCP or joints for this arm')
-                p,r,yaw=request(params.pop(k),tracks)
+                p,r,yaw=request(params.pop(k),tracks,group='robotwin')
                 if yaw is not None:r=Rotation.from_euler('z',yaw).as_matrix()@Rotation.from_euler('y',math.pi/2).as_matrix()
                 values,errors[side]=rig.ik(side,q,p,r)
                 jointcmd.update(values)
@@ -411,15 +464,15 @@ def prepare(robot,waypoints,tracks):
                 q.update(jointcmd);cmd['joints']=jointcmd
         elif robot.group=='libero':
             if 'tcp' in params:
-                p,r,yaw=request(params.pop('tcp'),tracks)
+                p,r,yaw=request(params.pop('tcp'),tracks,group='libero')
                 if r is None:r=Rotation.from_euler('z',yaw or 0.).as_matrix()@np.array(rig.arm['tcp']['tool_down'])
                 cmd['tcp']=rigid(p,r).tolist()
         elif robot.group=='robocasa':
             if 'base' in params:
                 cmd['base']=vector(params.pop('base'));moved=True
             elif 'tcp' in params:
-                p,r,yaw=request(params.pop('tcp'),tracks)
                 odom=cur_ref_state['odometry']
+                p,r,yaw=request(params.pop('tcp'),tracks,group='robocasa',base_yaw=float(odom.get('yaw',0.0)))
                 if moved:
                     for prev_p in reversed(plans):
                         if 'base' in prev_p.get('command',{}):
@@ -501,6 +554,7 @@ def prepare(robot,waypoints,tracks):
             command=cmd,
             ticks=ticks,
             mode=mode,
+            stop_on_contact_n=stop_on_contact_n,
             ik=errors,
             budget_source=budget_source,
             estimated_seconds=estimated_seconds,

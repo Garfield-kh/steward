@@ -128,7 +128,7 @@ def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
                     rj = json.loads(str(f0["robot_json"]))
                     if isinstance(rj, dict):
                         robot_summary = {}
-                        for k in ("odometry", "tcp", "tcp_left", "tcp_right", "grippers"):
+                        for k in ("odometry", "tcp", "tcp_left", "tcp_right", "grippers", "ee_contact"):
                             if k in rj:
                                 robot_summary[k] = rj[k]
                         if robot_summary:
@@ -388,3 +388,44 @@ def reachability_precheck(target_odom, T_odom_base, limits: dict | None = None) 
         "constraints": constraints,
         "scope_note": "Workspace kinematics bounds only; does not guarantee collision-free clearance.",
     }
+
+
+def orient_tcp(approach, jaw_axis=None, *, group: str = "robocasa", base_yaw: float = 0.0) -> list:
+    """Return unit quaternion [w, x, y, z] in odometry frame from semantic approach & jaw_axis vectors.
+
+    PandaOmron/LIBERO: local +Z = approach (finger pointing), local +Y = jaw_axis (finger opening/closing).
+    Example: orient_tcp([0, 0, -1], [0, 1, 0]) straddles an X-aligned bar from above.
+    """
+    import math
+    from scipy.spatial.transform import Rotation
+
+    a = np.asarray(approach, dtype=np.float64).reshape(3)
+    an = float(np.linalg.norm(a))
+    if an < 1e-6 or not np.all(np.isfinite(a)):
+        raise ValueError("approach vector must be finite and non-zero")
+    a = a / an
+    if jaw_axis is not None:
+        j_raw = np.asarray(jaw_axis, dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(j_raw)):
+            raise ValueError("jaw_axis must be finite")
+    else:
+        cand = np.array([math.cos(base_yaw), math.sin(base_yaw), 0.0], dtype=np.float64)
+        if abs(float(np.dot(cand, a))) > 0.9:
+            cand = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            if abs(float(np.dot(cand, a))) > 0.9:
+                cand = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        j_raw = cand
+    j_orth = j_raw - float(np.dot(j_raw, a)) * a
+    jn = float(np.linalg.norm(j_orth))
+    if jn < 1e-4:
+        raise ValueError("jaw_axis must not be parallel to approach")
+    j = j_orth / jn
+    if group == "robotwin":
+        rmat = np.column_stack([a, j, np.cross(a, j)])
+    else:
+        rmat = np.column_stack([np.cross(j, a), j, a])
+    q_wxyz = np.roll(Rotation.from_matrix(rmat).as_quat(), 1)
+    q_wxyz = q_wxyz / float(np.linalg.norm(q_wxyz))
+    if q_wxyz[0] < 0:
+        q_wxyz = -q_wxyz
+    return [round(float(v), 6) for v in q_wxyz]

@@ -624,7 +624,6 @@ class TestBridgeMotionLoop(unittest.TestCase):
         self.assertAlmostEqual(diag["lateral_offset_mm"], 150.0, places=1)
         self.assertIn("suggested_base_shift_m", diag)
         self.assertIn("suggested_base_yaw_rad", diag)
-        self.assertEqual(diag["suggested_query"], "plan_base_pose(target_point, robot_pose=..., obstacles=...)")
 
     def test_base_arrival_tolerances_consistent_with_port_deadband_and_lateral_limit(self):
         self.assertEqual(bridge.BASE_POS_TOL_M, 0.008)

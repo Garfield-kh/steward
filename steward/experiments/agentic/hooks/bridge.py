@@ -673,7 +673,6 @@ class Bridge:
             ):
                 diag=dict(exc.diagnostics) if isinstance(getattr(exc,'diagnostics',None),dict) else {}
                 diag.setdefault('error_type','LateralAlignmentError')
-                diag.setdefault('suggested_query','plan_base_pose(target_point, robot_pose=..., obstacles=...)')
                 diagnostics=diag
         ok=not issues
         r=dict(id=rid,skill='move_arms',used=False,feasible=ok,risk=int(not ok),maxRisk=.35,
@@ -955,28 +954,6 @@ class Bridge:
                 changed = True
         return dict(request, source=code) if changed else request
 
-    def with_shared(self, request, component):
-        source = request.get('source')
-        revision = os.environ.get('RSI_REV')
-        if not isinstance(source, str) or not revision or self.out_dir.name == 'probe':
-            return request
-        module = Path(revision)/component
-        if not module.exists():
-            return request
-        library = module.read_text(encoding='utf8')
-        functions = {f.name for f in ast.parse(library).body if isinstance(f, ast.FunctionDef)}
-        try:
-            calls = {n.func.id for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)
-                     and isinstance(n.func, ast.Name) and n.func.id in functions}
-        except (SyntaxError, ValueError):
-            return request
-        if not calls:
-            return request
-        code = _prepend_python_library(library, source)
-        log(self.out_dir/'shared.jsonl', component=component, references=sorted(calls),
-            sha256=hashlib.sha256(code.encode()).hexdigest())
-        return dict(request, source=code)
-
     def api(self,path,b):
         u=urlsplit(path);route=u.path
         query={k:v[0] for k,v in parse_qs(u.query).items()}
@@ -1008,13 +985,13 @@ class Bridge:
                     for receipt in self.receipts.values():
                         if isinstance(receipt['params'],dict) and receipt['params'].get('program_id')==pid:
                             receipt['programRevoked']=True
-                r=self.python.run(self.with_sandbox_helpers(self.with_shared(b,'helpers.py')))
+                r=self.python.run(self.with_sandbox_helpers(b))
                 wps=r['result'].get('waypoints') if isinstance(r.get('result'),dict) else None
                 if r.get('ok') and isinstance(wps,list) and wps:
                     self.programs[r['program_id']]=(self.review_version(),wps)
                 log(self.out_dir/'cells.jsonl',ok=r.get('ok'),sam=bool(b.get('sam')),id=r.get('program_id'),frame=r.get('frame_id'))
                 return r
-            if route=='/ego/estimator/plugin':return self.hooks.manage(self.with_shared(b,'guards.py'))
+            if route=='/ego/estimator/plugin':return self.hooks.manage(b)
             if route=='/ego/predict':return self.predict(b)
             if route=='/skill/run':return self.run(b['receipt'])
         raise ValueError('Unsupported robot operation '+route)

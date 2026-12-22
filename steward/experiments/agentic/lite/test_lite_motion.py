@@ -128,6 +128,15 @@ class TestLite(unittest.TestCase):
         self.assertIn("waypoint 0 timeout", job2["log"])
         cmds2 = [c[0][0] for c in lm2.rt.link.command.call_args_list]
         self.assertTrue(any("gripper" in c for c in cmds2))
+        self.assertEqual(cmds2[-1], {"hold": "all"})
+
+        # Pause/interruption on RoboCasa must also release latched targets via hold:all.
+        lm3=setup("robocasa-panda-omron", move_on_command=False)
+        lm3.rt.hooks.event.side_effect=[{}, {}, dict(action="pause", reason="stop")]
+        rec3=lm3.predict(dict(waypoints=[dict(base=[0.5, 0.0, math.pi/2], ticks=16)]))
+        job3=lm3.wait(lm3.run(rec3["id"])["id"])
+        self.assertEqual(job3["state"], "stopped")
+        self.assertEqual(lm3.rt.link.command.call_args_list[-1][0][0], {"hold": "all"})
 
     def test_late_and_stale(self):
         lm=setup()
@@ -149,12 +158,16 @@ class TestLite(unittest.TestCase):
         # Full 3D lateral + diagonal move_tcp_delta is now supported on RoboCasa via move_tcp.
         j=lm.atomic("move_tcp_delta",dict(dx=.04,dy=.04,dz=-.02,dyaw=.13))
         self.assertEqual(j["state"],"succeeded")
-        tcp_cmd=lm.rt.link.command.call_args[0][0]["tcp"]
+        motion_cmds=[c[0][0] for c in lm.rt.link.command.call_args_list]
+        tcp_cmd=motion_cmds[0]["tcp"]
         self.assertEqual(tcp_cmd["action"],"move_tcp")
         self.assertEqual(tcp_cmd["frame"],"base")
+        self.assertEqual(motion_cmds[-1],{"hold":"all"})
+        lm.rt.link.command.reset_mock()
         j=lm.atomic("base_delta",dict(dy=.13,dyaw=.33))
         self.assertEqual(j["state"],"succeeded")
-        self.assertEqual(lm.rt.link.command.call_args[0][0],dict(base=[0.,.13,math.pi/2+.33]))
+        self.assertEqual(lm.rt.link.command.call_args_list[0][0][0],dict(base=[0.,.13,math.pi/2+.33]))
+        self.assertEqual(lm.rt.link.command.call_args_list[-1][0][0],{"hold":"all"})
 
     def test_robotwin(self):
         lm=setup("robotwin-aloha-agilex")

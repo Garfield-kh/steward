@@ -286,11 +286,6 @@ class LiteMotion:
                         if not _is_arrived(measured):
                             job["log"].append(f"waypoint {i} timeout")
                             if mode == "strict_arrival":
-                                if rt.robot.group == "robocasa":
-                                    try:
-                                        rt.link.command({"hold": "all"})
-                                    except Exception:
-                                        pass
                                 status = "failed"
                                 note = f"Waypoint {i} timeout before arrival. Check actual poses and fresh RGB-D."
                                 break
@@ -302,6 +297,12 @@ class LiteMotion:
             status, note = "failed", f"Robot port request ended ({getattr(exc,'status', 'HTTP')}). Check current state."
         except Exception as exc:
             status, note = "failed", str(exc)[:900]
+        finally:
+            if rt.robot.group == "robocasa" and sent > 0:
+                try:
+                    rt.link.command({"hold": "all"})
+                except Exception:
+                    pass
         try:
             actual = rt.robot.state()
         except Exception:

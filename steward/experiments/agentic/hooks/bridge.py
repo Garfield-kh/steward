@@ -876,7 +876,7 @@ class Bridge:
                     stop_reason='horizon_exhausted'
                     note=f'Waypoint {i} stopped: official step horizon exhausted.'
                     break
-                if w.get('require_arrived') and not wp_rec['arrived']:
+                if w.get('require_arrived') and not (wp_rec['arrived'] or (isinstance(wp_res, dict) and wp_res.get('at_target'))):
                     status='failed'
                     stop_reason=wp_reason
                     note=f'Waypoint {i} ({wp_reason}) did not reach required base pose before dependent TCP waypoint.'

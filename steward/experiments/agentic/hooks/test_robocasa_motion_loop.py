@@ -1163,6 +1163,12 @@ class TestBasePlannerSandboxExposure(unittest.TestCase):
             self.assertTrue(out_png.is_file())
             with Image.open(out_png) as im:
                 self.assertEqual(im.size, (256, 128))
+            # Single-camera filter works without writing a file by default
+            grid_r = render_multiview_grid(d, cameras=["cam_r"], cell_size=128)
+            self.assertEqual(grid_r.shape, (128, 128, 3))
+        from steward.ego.python_worker import sandbox_args
+        sargs = sandbox_args("test-container")
+        self.assertIn("DATA=/case/data", sargs)
         with tempfile.TemporaryDirectory() as empty_td:
             with self.assertRaises(ValueError):
                 render_multiview_grid(empty_td)

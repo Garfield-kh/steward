@@ -150,23 +150,25 @@ class TestLite(unittest.TestCase):
 
     def test_mobile(self):
         lm=setup("robocasa-panda-omron")
-        for verb,body in [("base_delta",dict(dyaw=.53)),("base_delta",dict(dx=.15,dy=.15)),
-                          ("move_tcp_delta",dict(dz=.14)),
+        for verb,body in [("base_delta",dict(dyaw=3.20)),("base_delta",dict(dx=.50,dy=.50)),
+                          ("move_tcp_delta",dict(dz=.14)),("move_tcp_delta",dict(dyaw=.53)),
                           ("move_tcp_delta",dict(dz=float("nan"))),("gripper",dict(action="release"))]:
             with self.assertRaises(ValueError):lm.atomic(verb,body)
         lm.rt.link.command.assert_not_called()
         # Full 3D lateral + diagonal move_tcp_delta is now supported on RoboCasa via move_tcp.
         j=lm.atomic("move_tcp_delta",dict(dx=.04,dy=.04,dz=-.02,dyaw=.13))
         self.assertEqual(j["state"],"succeeded")
+        self.assertEqual(j["postcondition"]["failure_reason"],"ok")
         motion_cmds=[c[0][0] for c in lm.rt.link.command.call_args_list]
         tcp_cmd=motion_cmds[0]["tcp"]
         self.assertEqual(tcp_cmd["action"],"move_tcp")
         self.assertEqual(tcp_cmd["frame"],"base")
         self.assertEqual(motion_cmds[-1],{"hold":"all"})
         lm.rt.link.command.reset_mock()
-        j=lm.atomic("base_delta",dict(dy=.13,dyaw=.33))
+        # Single-call 180-deg base turn + 0.45 m translation is supported
+        j=lm.atomic("base_delta",dict(dy=.45,dyaw=3.14))
         self.assertEqual(j["state"],"succeeded")
-        self.assertEqual(lm.rt.link.command.call_args_list[0][0][0],dict(base=[0.,.13,math.pi/2+.33]))
+        self.assertEqual(lm.rt.link.command.call_args_list[0][0][0],dict(base=[0.,.45,math.pi/2+3.14]))
         self.assertEqual(lm.rt.link.command.call_args_list[-1][0][0],{"hold":"all"})
 
     def test_robotwin(self):

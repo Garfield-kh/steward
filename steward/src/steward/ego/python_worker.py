@@ -36,6 +36,7 @@ def sandbox_args(name):
         "--ulimit", "nofile=128:128", "--ulimit", "core=0:0",
         "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=96m,mode=1777",
         "--env", "OPENBLAS_NUM_THREADS=1", "--env", "OMP_NUM_THREADS=1",
+        "--env", "DATA=/case/data",
     ]
 
 

@@ -69,10 +69,10 @@ function universalLiteTools(ego, profile, attachments) {
         return json({ ...view, ...telemetry(r), motion, plan: r.plan, ...(r.plugin ? {plugin: r.plugin} : {}) });
     }
     const arm = { type: "string", enum: ["L", "R"], description: "Required on dual-arm RoboTwin. Omit on a single arm." };
-    const ticks = { type: "number", description: "LIBERO and RoboCasa only, integer control ticks 1–100, default 8. Omit on RoboTwin." };
+    const ticks = { type: "number", description: "LIBERO and RoboCasa only, integer control ticks 1–400. Omit to auto-scale from motion distance (recommended). Omit on RoboTwin." };
     const dx = { type: "number", required: true, description: "Displacement along odometry +X in metres, zero allowed." };
     const dy = { type: "number", required: true, description: "Displacement along odometry +Y in metres, zero allowed." };
-    const dyaw = { type: "number", description: "Relative rotation about +Z in radians, magnitude at most 0.52." };
+    const dyaw = { type: "number", description: "Relative rotation about +Z in radians (<= 0.52 for TCP; <= 3.15 for base_delta)." };
     function atomic(name, route, description, parameters) {
         return defineTool({
             name, output, parameters,
@@ -161,7 +161,7 @@ function universalLiteTools(ego, profile, attachments) {
             "Open or close one gripper at its current position. Opening can release a load. Verify contact and object identity from sensors.",
             { action: { type: "string", required: true, enum: ["open", "close"], description: "Single gripper command." }, arm, ticks }),
         atomic("ego_base_delta", "/ego/base-delta",
-            "RoboCasa only. Translate the mobile base by at most 0.20 m total in odometry axes and apply a relative yaw. Check the entire swept volume of the arm and any carried object.",
+            "RoboCasa only. Translate the mobile base by at most 0.60 m total in odometry axes and apply a relative yaw up to 3.15 rad (supports a 180 deg turn in one call). Omit ticks to auto-scale. Check the entire swept volume of the arm and any carried object.",
             { dx, dy, dyaw: { ...dyaw, required: true }, ticks }),
     );
     return tools;

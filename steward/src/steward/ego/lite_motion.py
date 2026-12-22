@@ -38,9 +38,10 @@ def _atomic(robot, verb, args):
         dx, dy = (number(args.pop(k, 0)) for k in ("dx", "dy"))
         dz = 0. if base else number(args.pop("dz", 0))
         yaw = number(args.pop("dyaw", 0))
-        limit = .20 if base else .12
-        if math.hypot(dx, dy, dz) > limit + 1e-10 or abs(yaw) > .52:
-            raise ValueError(f"Delta exceeds {limit} m or 0.52 rad. Check odometry axes.")
+        limit = .60 if base else .12
+        yaw_limit = 3.15 if base else .52
+        if math.hypot(dx, dy, dz) > limit + 1e-10 or abs(yaw) > yaw_limit + 1e-10:
+            raise ValueError(f"Delta exceeds {limit} m or {yaw_limit} rad. Check odometry axes.")
         if not any((dx, dy, dz, yaw)):
             raise ValueError("Provide a nonzero delta.")
         s = robot.state()
@@ -211,6 +212,8 @@ class LiteMotion:
     def _execute(self, job, plan):
         rt = self.rt
         status, note = "succeeded", "Sequence ended. Check actual poses and fresh RGB-D."
+        failure_reason = "ok"
+        waypoint_residuals = []
         sent = ticks = 0
         intended = None
         start = time.monotonic()
@@ -290,19 +293,32 @@ class LiteMotion:
                     if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group != "robotwin" and any(k in cmd for k in ("base", "tcp", "joints")):
                         measured = rt.robot.state()
                         if not _is_arrived(measured):
+                            res_info = {"waypoint": i, "mode": mode, "reason": "timeout"}
+                            if "base" in cmd and isinstance(measured.get("odometry"), dict):
+                                od = measured["odometry"]
+                                bx, by, byaw = cmd["base"]
+                                res_info["base_pos_err_m"] = round(math.hypot(float(bx)-float(od.get("x", 0.0)), float(by)-float(od.get("y", 0.0))), 4)
+                                res_info["base_yaw_err_rad"] = round(abs((float(byaw)-float(od.get("yaw", 0.0))+math.pi)%(2*math.pi)-math.pi), 4)
+                            if "tcp" in cmd and isinstance(measured.get("tcp"), dict) and "p" in measured["tcp"]:
+                                t_mat = latched_tcp_odom if latched_tcp_odom is not None else (_tcp_cmd_to_odom_matrix(cmd["tcp"], measured.get("odometry")) if isinstance(cmd["tcp"], dict) else np.asarray(cmd["tcp"], dtype=float))
+                                if t_mat is not None:
+                                    c_p = measured["tcp"]["p"]
+                                    res_info["tcp_pos_err_m"] = round(math.sqrt(sum((float(a)-float(b))**2 for a, b in zip(t_mat[:3, 3], c_p))), 4)
+                            waypoint_residuals.append(res_info)
                             job["log"].append(f"waypoint {i} timeout")
                             if mode == "strict_arrival" or item.get("require_arrived"):
                                 status = "failed"
+                                failure_reason = "timeout"
                                 note = f"Waypoint {i} timeout before arrival. Check actual poses and fresh RGB-D."
                                 break
                             continue
                     job["log"].append(f"waypoint {i} elapsed")
         except InterruptedError as exc:
-            status, note = "stopped", str(exc)
+            status, failure_reason, note = "stopped", "stopped", str(exc)
         except HttpError as exc:
-            status, note = "failed", f"Robot port request ended ({getattr(exc,'status', 'HTTP')}). Check current state."
+            status, failure_reason, note = "failed", "port_error", f"Robot port request ended ({getattr(exc,'status', 'HTTP')}). Check current state."
         except Exception as exc:
-            status, note = "failed", str(exc)[:900]
+            status, failure_reason, note = "failed", "runtime_error", str(exc)[:900]
         finally:
             if rt.robot.group == "robocasa" and sent > 0:
                 try:
@@ -326,7 +342,8 @@ class LiteMotion:
         ]
         job = deepcopy(job)
         job.update(state=status, message=note, postcondition=dict(actual=actual, intended=intended,
-                   commands=sent, ticks=ticks, waypoint_budgets=waypoint_budgets,
+                   commands=sent, ticks=ticks, failure_reason=failure_reason,
+                   waypoint_residuals=waypoint_residuals, waypoint_budgets=waypoint_budgets,
                    verification="Re-observe all relevant objects after motion"))
         job["timing"].append(dict(phase=job["skill"], wallS=round(time.monotonic()-start, 4)))
         self.current = job

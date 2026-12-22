@@ -103,7 +103,9 @@ def mask_points_3d(points_odom, mask) -> np.ndarray:
 def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
     """Summarize all staged cameras and 3D SAM mask centroids/bboxes in odometry frame.
 
-    Pure geometry helper (uses ``depth_to_odom`` and ``mask_points_3d`` only).
+    Pure geometry helper (uses ``depth_to_odom``, ``mask_points_3d``, and ``reachability_precheck``).
+    When ``robot_json`` is present in ``f0.npz``, also returns compact ``_robot`` state and attaches
+    calibrated reachability bounds to each 3D mask.
     """
     import json
     from pathlib import Path
@@ -112,6 +114,7 @@ def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
     f0_path = root / "f0.npz"
     out = {}
     cam_files = {}
+    robot_odom = None
     if f0_path.is_file():
         with np.load(f0_path, allow_pickle=False) as f0:
             if "cameras_json" in f0:
@@ -120,6 +123,21 @@ def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
             if not cam_files:
                 cam_name = str(f0["camera"]) if "camera" in f0 else "f0"
                 cam_files = {cam_name: "f0.npz"}
+            if "robot_json" in f0:
+                try:
+                    rj = json.loads(str(f0["robot_json"]))
+                    if isinstance(rj, dict):
+                        robot_summary = {}
+                        for k in ("odometry", "tcp", "tcp_left", "tcp_right", "grippers"):
+                            if k in rj:
+                                robot_summary[k] = rj[k]
+                        if robot_summary:
+                            out["_robot"] = robot_summary
+                        od = rj.get("odometry")
+                        if isinstance(od, dict) and all(k in od for k in ("x", "y", "yaw")):
+                            robot_odom = od
+                except Exception:
+                    pass
     for cam_name, fname in cam_files.items():
         cpath = root / fname
         if not cpath.is_file():
@@ -161,25 +179,39 @@ def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
                     med = np.median(pts, axis=0)
                     bmin = pts.min(axis=0)
                     bmax = pts.max(axis=0)
-                    rows.append({
+                    row = {
                         "id": mid,
                         "label": label_map.get(str(mid), ""),
                         "px": px,
                         "median_odom": [round(float(v), 3) for v in med],
                         "bbox_min": [round(float(v), 3) for v in bmin],
                         "bbox_max": [round(float(v), 3) for v in bmax],
-                    })
+                    }
+                    if robot_odom is not None:
+                        try:
+                            pre = reachability_precheck(med, robot_odom)
+                            rinfo = {
+                                "ok": pre["reachable"],
+                                "horiz_m": pre["horizontal_reach_m"],
+                            }
+                            if not pre["reachable"]:
+                                rinfo["suggested_base"] = pre["suggested_base_pose"]
+                            row["reach"] = rinfo
+                        except Exception:
+                            pass
+                    rows.append(row)
                 rows.sort(key=lambda r: r["px"], reverse=True)
                 entry["masks"] = rows[:max_masks]
             out[cam_name] = entry
     return out
 
 
-def render_multiview_grid(data_dir, out_path="view.png", cell_size: int = 256, max_labels: int = 16) -> np.ndarray:
-    """Render all staged cameras side-by-side with SAM mask ID overlays into one RGB uint8 array.
+def render_multiview_grid(data_dir, out_path=None, cell_size: int = 256, max_labels: int = 16, cameras=None) -> np.ndarray:
+    """Render staged cameras side-by-side with SAM mask ID overlays into one RGB uint8 array.
 
-    Pure visualization helper (no task logic). Also saves to out_path if provided.
-    Assign the return value directly to `view` in ego_run_python so the model sees it.
+    Pure visualization helper (no task logic). Saves to out_path only when provided.
+    Optional ``cameras`` filters by exact name or substring (e.g. ``cameras=["eye_in_hand"]``).
+    Assign the return value directly to ``view`` in ego_run_python so the model sees it.
     """
     import json
     from pathlib import Path
@@ -196,28 +228,40 @@ def render_multiview_grid(data_dir, out_path="view.png", cell_size: int = 256, m
             if not cam_files:
                 cam_name = str(f0["camera"]) if "camera" in f0 else "f0"
                 cam_files = {cam_name: "f0.npz"}
+    if cameras is not None:
+        wanted = [cameras] if isinstance(cameras, str) else list(cameras)
+        filtered = {}
+        for cam_name, fname in cam_files.items():
+            if any(w == cam_name or w in cam_name for w in wanted):
+                filtered[cam_name] = fname
+        cam_files = filtered
+    valid_items = []
+    for cam_name, fname in cam_files.items():
+        cpath = root / fname
+        if cpath.is_file():
+            valid_items.append((cam_name, cpath))
+    if not valid_items:
+        raise ValueError(f"render_multiview_grid found no valid RGB cameras in {data_dir}")
+    eff_cell = min(int(cell_size), max(64, 960 // max(1, len(valid_items))))
     tiles = []
     palette = [
         (255, 80, 80), (80, 220, 120), (80, 160, 255), (255, 200, 60),
         (220, 100, 255), (60, 230, 230), (255, 140, 60), (180, 255, 80),
     ]
-    for cam_name, fname in cam_files.items():
-        cpath = root / fname
-        if not cpath.is_file():
-            continue
+    for cam_name, cpath in valid_items:
         with np.load(cpath, allow_pickle=False) as cf:
             if "rgb" not in cf:
                 continue
             rgb = np.asarray(cf["rgb"], dtype=np.uint8)
             h, w = rgb.shape[:2]
-            img = Image.fromarray(rgb).resize((cell_size, cell_size), Image.NEAREST)
+            img = Image.fromarray(rgb).resize((eff_cell, eff_cell), Image.NEAREST)
             draw = ImageDraw.Draw(img)
-            sx, sy = cell_size / float(w), cell_size / float(h)
+            sx, sy = eff_cell / float(w), eff_cell / float(h)
             # Draw subtle 4x4 pixel coordinate grid
             for frac in (0.25, 0.5, 0.75):
-                gx, gy = int(round(frac * cell_size)), int(round(frac * cell_size))
-                draw.line([(gx, 0), (gx, cell_size)], fill=(120, 120, 120), width=1)
-                draw.line([(0, gy), (cell_size, gy)], fill=(120, 120, 120), width=1)
+                gx, gy = int(round(frac * eff_cell)), int(round(frac * eff_cell))
+                draw.line([(gx, 0), (gx, eff_cell)], fill=(120, 120, 120), width=1)
+                draw.line([(0, gy), (eff_cell, gy)], fill=(120, 120, 120), width=1)
             if "sam_mask" in cf:
                 sm = np.asarray(cf["sam_mask"])
                 mids = [int(m) for m in np.unique(sm) if int(m) > 0]
@@ -234,14 +278,14 @@ def render_multiview_grid(data_dir, out_path="view.png", cell_size: int = 256, m
                     draw.rectangle([cx - 10, cy - 6, cx + 14, cy + 7], fill=(0, 0, 0))
                     draw.text((cx - 8, cy - 5), str(mid), fill=col)
             # Header bar with camera name
-            draw.rectangle([0, 0, cell_size, 16], fill=(0, 0, 0))
+            draw.rectangle([0, 0, eff_cell, 16], fill=(0, 0, 0))
             draw.text((4, 2), cam_name[:34], fill=(255, 255, 255))
             tiles.append(img)
     if not tiles:
         raise ValueError(f"render_multiview_grid found no valid RGB cameras in {data_dir}")
-    canvas = Image.new("RGB", (cell_size * len(tiles), cell_size), (0, 0, 0))
+    canvas = Image.new("RGB", (eff_cell * len(tiles), eff_cell), (0, 0, 0))
     for idx, tile in enumerate(tiles):
-        canvas.paste(tile, (idx * cell_size, 0))
+        canvas.paste(tile, (idx * eff_cell, 0))
     if out_path:
         canvas.save(out_path)
     return np.asarray(canvas, dtype=np.uint8)

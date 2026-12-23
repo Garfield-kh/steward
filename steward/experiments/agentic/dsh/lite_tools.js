@@ -79,7 +79,11 @@ function universalLiteTools(ego, profile, attachments) {
         if (!id || cur?.state !== "running") return cur;
         const deadline = Date.now() + maxWaitS * 1000;
         while (cur?.state === "running" && Date.now() < deadline) {
-            if (signal?.aborted) break;
+            if (signal?.aborted) {
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                throw err;
+            }
             const remS = Math.max(5, Math.min(60, Math.ceil((deadline - Date.now()) / 1000)));
             cur = await ego.call("POST", "/skill/wait", { job: id, timeoutS: remS }, signal, (remS + 30) * 1000);
         }
@@ -161,15 +165,18 @@ function universalLiteTools(ego, profile, attachments) {
                 "If still running after wait, call skill_status (do NOT call body_stop just because state is running). " + verify,
             async execute(args, exec) {
                 const res = await tool.execute(args, exec);
-                const text = res?.content?.[0]?.text;
-                if (typeof text === "string") {
-                    try {
-                        const parsed = JSON.parse(text);
-                        if (parsed?.state === "running" && (parsed?.id || parsed?.job)) {
-                            const done = await waitForJob(parsed, exec.signal, 180);
-                            return json({ ...done, job: done.id ?? done.job });
-                        }
-                    } catch {}
+                let parsed = null;
+                if (res && typeof res === "object" && typeof res.state === "string") {
+                    parsed = res;
+                } else {
+                    const text = res?.content?.[0]?.text;
+                    if (typeof text === "string") {
+                        try { parsed = JSON.parse(text); } catch {}
+                    }
+                }
+                if (parsed?.state === "running" && (parsed?.id || parsed?.job)) {
+                    const done = await waitForJob(parsed, exec.signal, 180);
+                    return json({ ...done, job: done.id ?? done.job });
                 }
                 return res;
             },

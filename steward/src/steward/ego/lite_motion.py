@@ -170,7 +170,7 @@ class LiteMotion:
 
     def wait(self, job_id, timeout=120.):
         if self.jobs[job_id]["state"] == "running":
-            self.idle.wait(max(0., min(float(timeout), 180.)))
+            self.idle.wait(max(0., min(float(timeout), 300.)))
         return self.job(job_id)
 
     def run(self, receipt_id, owner=None):
@@ -203,7 +203,7 @@ class LiteMotion:
             if not rec["feasible"]:
                 raise ValueError("; ".join(rec["issues"]))
             job = self.run(rec["id"], owner)
-        return self.wait(job["id"], 90.)
+        return self.wait(job["id"], 240.)
 
     def _steps(self):
         clock = self.rt.trial_clock

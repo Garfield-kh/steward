@@ -73,16 +73,29 @@ function universalLiteTools(ego, profile, attachments) {
     const dx = { type: "number", required: true, description: "Displacement along odometry +X in metres, zero allowed." };
     const dy = { type: "number", required: true, description: "Displacement along odometry +Y in metres, zero allowed." };
     const dyaw = { type: "number", description: "Relative rotation about +Z in radians (<= 0.52 for TCP; <= 3.15 for base_delta)." };
+    async function waitForJob(job, signal, maxWaitS = 180) {
+        let cur = job;
+        const id = cur?.id ?? cur?.job;
+        if (!id || cur?.state !== "running") return cur;
+        const deadline = Date.now() + maxWaitS * 1000;
+        while (cur?.state === "running" && Date.now() < deadline) {
+            if (signal?.aborted) break;
+            const remS = Math.max(5, Math.min(60, Math.ceil((deadline - Date.now()) / 1000)));
+            cur = await ego.call("POST", "/skill/wait", { job: id, timeoutS: remS }, signal, (remS + 30) * 1000);
+        }
+        return cur;
+    }
     function atomic(name, route, description, parameters) {
         return defineTool({
             name, output, parameters,
             description: gate + "Executes one motion immediately after internal planning and plugin checks. " +
-                description + " No automatic approach, retreat or compensation. Returns the job. " + verify,
+                description + " No automatic approach, retreat or compensation. Waits for completion and returns the job. " + verify,
             async execute(args, exec) {
                 const unexpected = Object.keys(args).filter(k => !Object.hasOwn(parameters, k));
                 if (unexpected.length) throw new Error("Unexpected action fields: " + unexpected.join(", "));
-                const job = await ego.call("POST", route, { ...args, owner: ego.config?.owner }, exec.signal);
-                return json({ ...job, job: job.id });
+                let job = await ego.call("POST", route, { ...args, owner: ego.config?.owner }, exec.signal, 240_000);
+                job = await waitForJob(job, exec.signal, 180);
+                return json({ ...job, job: job.id ?? job.job });
             },
         });
     }
@@ -142,9 +155,44 @@ function universalLiteTools(ego, profile, attachments) {
             });
         }
         if (tool.name === "skill_run") return {
-            ...tool, description: gate + "Execute a single-use receipt. move_arms sends exactly the planned commands. " +
+            ...tool,
+            description: gate + "Execute a single-use receipt and wait for completion. move_arms sends exactly the planned commands. " +
                 "Gripper goals can stay latched. " + (legacy ? "Native manipulation stops if it needs an implicit base drive. " : "") +
-                "If running, poll skill_status with the job ID. " + verify,
+                "If still running after wait, call skill_status (do NOT call body_stop just because state is running). " + verify,
+            async execute(args, exec) {
+                const res = await tool.execute(args, exec);
+                const text = res?.content?.[0]?.text;
+                if (typeof text === "string") {
+                    try {
+                        const parsed = JSON.parse(text);
+                        if (parsed?.state === "running" && (parsed?.id || parsed?.job)) {
+                            const done = await waitForJob(parsed, exec.signal, 180);
+                            return json({ ...done, job: done.id ?? done.job });
+                        }
+                    } catch {}
+                }
+                return res;
+            },
+        };
+        if (tool.name === "skill_status") return defineTool({
+            name: tool.name, output,
+            parameters: {
+                job: { type: "string", description: "Job ID to wait on / inspect. Omit to inspect current skill." },
+                timeoutS: { type: "number", description: "Optional max seconds to wait for completion (default 120)." },
+            },
+            description: "Wait for a running job to finish (or return immediately if already terminal). Do NOT call body_stop merely because state is running.",
+            async execute(args, exec) {
+                if (args?.job) {
+                    const maxS = Math.max(5, Math.min(180, Number(args.timeoutS ?? 120)));
+                    const done = await waitForJob({ id: args.job, state: "running" }, exec.signal, maxS);
+                    return json({ ...done, job: done.id ?? done.job });
+                }
+                return tool.execute(args, exec);
+            },
+        });
+        if (tool.name === "body_stop") return {
+            ...tool,
+            description: "Emergency stop ONLY for genuine collision, wrong target, or safety hazard. Never call body_stop just because a healthy motion is still running.",
         };
         if (tool.name === "ego_plugin_install") return {
             ...tool, description: "Install one Python bundle containing on_estimate, on_plan and on_motion. Inspect first. " +

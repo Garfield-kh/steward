@@ -1229,6 +1229,24 @@ class TestUniversalLiteBridge(unittest.TestCase):
             with self.assertRaises(ValueError):
                 actuator_joint_and_limits(m_emp, 0)
 
+            # 6. Slash-prefixed dual-arm actuators (`left/...`, `right/...` ALOHA Menagerie naming)
+            #    must auto-detect as `robotwin` (not `libero`).
+            from real2sim.control.universal_lite_bridge import introspect_scene
+
+            slash_xml = (
+                SYNTH_ROBOTWIN_DUAL_XML
+                .replace('name="fl_', 'name="left/')
+                .replace('name="fr_', 'name="right/')
+                .replace('joint="fl_', 'joint="left/')
+                .replace('joint="fr_', 'joint="right/')
+            )
+            m_sl = mj.MjModel.from_xml_string(slash_xml)
+            d_sl = mj.MjData(m_sl)
+            mj.mj_forward(m_sl, d_sl)
+            info_sl = introspect_scene(m_sl, d_sl, group="auto")
+            self.assertEqual(info_sl.group, "robotwin")
+            self.assertEqual(set(info_sl.arms.keys()), {"L", "R"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

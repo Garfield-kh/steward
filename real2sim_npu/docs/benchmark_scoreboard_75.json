@@ -551,13 +551,116 @@
     }
   },
   "universal_lite_student_eval": {
-    "total_episodes": 6,
-    "strict_pass_count": 3,
-    "strict_pass_pct": 50.0,
-    "mobile_robocasa_strict_pass": "3/3",
-    "mobile_robocasa_strict_pct": 100.0,
-    "goal_reached_count": 4,
-    "goal_reached_pct": 66.7
+    "steward_branch": "feat/robocasa-se3-bridge-lite",
+    "steward_commit": "2f3e835861ec44c03e9e598122ea316d70d784c7",
+    "zero_ground_truth": true,
+    "summary": {
+      "total_episodes": 34,
+      "valid_episodes": 34,
+      "strict_pass_count": 4,
+      "strict_pass_pct": 11.8,
+      "geom_or_strict_count": 7,
+      "geom_or_strict_pct": 20.6,
+      "moved_15mm_count": 16,
+      "moved_15mm_pct": 47.1,
+      "strict_pass_ids": [
+        "M06",
+        "M07",
+        "M08",
+        "A05"
+      ],
+      "geom_only_ids": [
+        "ep091",
+        "E03",
+        "A01"
+      ],
+      "by_group": {
+        "robocasa": {
+          "total": 3,
+          "strict_pass": 3,
+          "geom_or_strict": 3,
+          "moved_15mm": 3,
+          "strict_pass_pct": 100.0,
+          "geom_or_strict_pct": 100.0,
+          "moved_15mm_pct": 100.0
+        },
+        "libero": {
+          "total": 22,
+          "strict_pass": 0,
+          "geom_or_strict": 3,
+          "moved_15mm": 10,
+          "strict_pass_pct": 0.0,
+          "geom_or_strict_pct": 13.6,
+          "moved_15mm_pct": 45.5
+        },
+        "robotwin": {
+          "total": 9,
+          "strict_pass": 1,
+          "geom_or_strict": 1,
+          "moved_15mm": 3,
+          "strict_pass_pct": 11.1,
+          "geom_or_strict_pct": 11.1,
+          "moved_15mm_pct": 33.3
+        }
+      },
+      "by_robot": {
+        "mobile_single_arm": {
+          "total": 3,
+          "strict_pass": 3,
+          "geom_or_strict": 3,
+          "moved_15mm": 3,
+          "strict_pass_pct": 100.0,
+          "geom_or_strict_pct": 100.0,
+          "moved_15mm_pct": 100.0
+        },
+        "franka_panda": {
+          "total": 12,
+          "strict_pass": 0,
+          "geom_or_strict": 3,
+          "moved_15mm": 7,
+          "strict_pass_pct": 0.0,
+          "geom_or_strict_pct": 25.0,
+          "moved_15mm_pct": 58.3
+        },
+        "agilex_piper_single": {
+          "total": 5,
+          "strict_pass": 0,
+          "geom_or_strict": 0,
+          "moved_15mm": 1,
+          "strict_pass_pct": 0.0,
+          "geom_or_strict_pct": 0.0,
+          "moved_15mm_pct": 20.0
+        },
+        "so_arm101": {
+          "total": 5,
+          "strict_pass": 0,
+          "geom_or_strict": 0,
+          "moved_15mm": 2,
+          "strict_pass_pct": 0.0,
+          "geom_or_strict_pct": 0.0,
+          "moved_15mm_pct": 40.0
+        },
+        "aloha": {
+          "total": 6,
+          "strict_pass": 1,
+          "geom_or_strict": 1,
+          "moved_15mm": 3,
+          "strict_pass_pct": 16.7,
+          "geom_or_strict_pct": 16.7,
+          "moved_15mm_pct": 50.0
+        },
+        "agilex_piper_dual": {
+          "total": 3,
+          "strict_pass": 0,
+          "geom_or_strict": 0,
+          "moved_15mm": 0,
+          "strict_pass_pct": 0.0,
+          "geom_or_strict_pct": 0.0,
+          "moved_15mm_pct": 0.0
+        }
+      }
+    },
+    "report_file": "docs/universal_lite_student_eval.json"
   },
   "scenes": [
     {

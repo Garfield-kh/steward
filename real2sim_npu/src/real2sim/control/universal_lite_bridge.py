@@ -104,8 +104,8 @@ _CONVEYOR_TOKENS = ("belt", "conv", "roller")
 _GRIPPER_TOKENS = ("grip", "finger", "jaw", "claw", "actuator8")
 _MOBILE_TOKENS = ("mobile", "omni", "wheel", "chassis", "base_x", "base_y", "base_yaw", "planar")
 _WRIST_CAM_TOKENS = ("eye_in_hand", "wrist", "hand_cam", "gripper_cam", "left_camera", "right_camera")
-_LEFT_PREFIXES = ("arm_left/", "fl_", "left_", "l_")
-_RIGHT_PREFIXES = ("arm_right/", "fr_", "right_", "r_")
+_LEFT_PREFIXES = ("arm_left/", "left/", "fl_", "left_", "l_")
+_RIGHT_PREFIXES = ("arm_right/", "right/", "fr_", "right_", "r_")
 
 
 class UnsupportedCommand(ValueError):

@@ -1,10 +1,10 @@
 # Real2Sim v6：统一多机器人端到端框架（`real2sim_npu/`，75 场景 · 8 种机器人 · Universal Lite 零真值实测）
 
-本 PR 用全新整理的 `real2sim_npu/` 替换旧版 `real2sim_npu/`（仅支持 2 种桌面臂、6 个场景）。新版统一支持 **8 种机器人（新增轮式双臂 AgileX Cobot Magic 与轮式单臂 Mobile Panda）、7 大真实场景类别、共 75 个场景**，并原生打通 **Steward Universal Lite（`2d42f422`）零真值在线学生控制端口**：
+本 PR 用全新整理的 `real2sim_npu/` 替换旧版 `real2sim_npu/`（仅支持 2 种桌面臂、6 个场景）。新版统一支持 **8 种机器人（新增轮式双臂 AgileX Cobot Magic 与轮式单臂 Mobile Panda）、7 大真实场景类别、共 75 个场景**，并原生打通 **Steward Universal Lite（`2f3e8358`）零真值在线学生控制端口**（已完成全部 34/34 兼容场景零真值实测）：
 
 - **视频建 3D 场景**：保留昇腾 NPU 感知服务（SAM3 + Hunyuan3D + 深度估计 + 物体分类）与 22 工具视频建场器。
 - **自动修画面与物理升级**：自动修相机/光照/多余家具；支持一键换装官方 G1 二指平行夹爪、把静止传送带升级成可真实转动的物理滚筒、纯视觉提亮画面（零物理改动）；新增自带头/腕部 RGB-D 相机与纯接触指垫的轮式移动机器人程序化构建器（`mobile_robot_assets.py`）。
-- **按 8 种机器人拆分的专属控制 + Universal Lite 零真值桥接**：按机型拆分为 Franka 7 轴、Piper 6 轴单/双臂、SO-101 5 轴、ALOHA 固定双臂、Unitree G1 人形（二指/三指 + 移动步态）以及全新轮式可移动底座（`mobile_base.py`：原生平面底座驱动 + 升降 + 机械臂协同，零瞬移）；同时提供零真值泄漏的 `universal_lite_bridge.py`（`real2sim serve-lite`），直接对接未修改的 Steward Universal Lite 升级分支（`feat/robocasa-se3-bridge-lite` @ `2d42f422`）。
+- **按 8 种机器人拆分的专属控制 + Universal Lite 零真值桥接**：按机型拆分为 Franka 7 轴、Piper 6 轴单/双臂、SO-101 5 轴、ALOHA 固定双臂、Unitree G1 人形（二指/三指 + 移动步态）以及全新轮式可移动底座（`mobile_base.py`：原生平面底座驱动 + 升降 + 机械臂协同，零瞬移）；同时提供零真值泄漏的 `universal_lite_bridge.py`（`real2sim serve-lite`），直接对接未修改的 Steward Universal Lite 升级分支（`feat/robocasa-se3-bridge-lite` @ `2f3e8358`）。
 - **统一物理复验与三视角录屏**：所有教师模式与 Universal Lite 学生模式轨迹均在 Ascend ARM64（`aarch64` · MuJoCo 4.1.0）上通过同一套锁死的物理校验器 `isolated_verify.py` 独立复验（穿透 `<= 5 mm`、放手静置 3 秒漂移 `<= 3 mm`、末尾不粘手）。
 
 ![按 8 种机器人类型与 7 大场景分类评测对比](docs/media/fig1_benchmark_overview.jpg)
@@ -15,20 +15,23 @@
 
 ## 一、分构型实拍 vs 仿真视频效果直览
 
-> 下面自动循环动图直接取自 ARM64 复验通过的真实渲染视频（左：实拍原视频｜中：仿真主视角｜右：仿真第三视角或机器人随身视角），覆盖 **轮式可移动底座（含 Universal Lite 零真值在线控制）/ 单臂 / 双臂 / 双足人形**：
+> 下面自动循环动图直接取自 ARM64 复验通过的真实渲染视频（教师模式对比左：实拍原视频｜中：仿真主视角｜右：仿真第三视角或机器人随身视角；Universal Lite 学生模式 `M06`/`M07`/`A05` 三条动图左：教师参考视角｜中：学生主视角｜右：学生第三视角），覆盖 **轮式可移动底座（含 Universal Lite 零真值在线控制）/ 单臂 / 双臂 / 双足人形**：
 
-### 1. 轮式可移动底座 & Steward Universal Lite（`2d42f422`）零真值在线控制（新增）
+### 1. 轮式可移动底座 & Steward Universal Lite（`2f3e8358`）零真值在线控制（新增）
 - AgileX Cobot Magic 轮式双臂 · 灶台移黑煎锅（`M01` 轮式底座跨地面驶近灶台 + 随身头部视角，穿透 `1.75 mm`）：
 ![轮式双臂 Cobot Magic M01 演示](docs/media/demo_13_mobile_M01_cobot.gif)
 
 - AgileX Cobot Magic 轮式双臂 · 餐厅推椅入桌下（`M04` 轮式底座驶近餐椅并归位桌下，穿透 `0.51 mm`）：
 ![轮式双臂 Cobot Magic M04 演示](docs/media/demo_14_mobile_M04_chair.gif)
 
-- Mobile Panda 轮式单臂 · **Steward Universal Lite 零真值在线学生控制**（`M06` 冰箱旁绿盒装入托盘，纯 RGB-D + SAM3 + 腕部触觉，误差 `3.14 mm`、穿透 `2.34 mm`）：
+- Mobile Panda 轮式单臂 · **Steward Universal Lite 零真值在线学生控制**（`M06` 冰箱旁绿盒装入托盘，纯 RGB-D + SAM3 + 腕部触觉，误差 `2.75 mm`、穿透 `1.82 mm`）：
 ![Mobile Panda M06 Universal Lite 零真值学生演示](docs/media/demo_15_mobile_M06_ulite_student.gif)
 
-- Mobile Panda 轮式单臂 · **Steward Universal Lite 零真值在线学生控制**（`M07` 灶台红块从白盘移放木托盘，误差 `5.94 mm`、穿透 `3.18 mm`）：
+- Mobile Panda 轮式单臂 · **Steward Universal Lite 零真值在线学生控制**（`M07` 灶台红块从白盘移放木托盘，误差 `2.25 mm`、穿透 `2.19 mm`）：
 ![Mobile Panda M07 Universal Lite 零真值学生演示](docs/media/demo_16_mobile_M07_ulite_student.gif)
+
+- ALOHA 固定双臂 · **Steward Universal Lite 零真值在线学生控制**（`A05` 零真值跨臂夹取蓝色机械件放入灰色料盒并撤臂静置，位移 `172.1 mm`、穿透 `4.35 mm`、3s 漂移 `0.00 mm`）：
+![ALOHA 双臂 A05 Universal Lite 零真值学生演示](docs/media/demo_19_dual_A05_ulite_student.gif)
 
 ### 2. 单臂机械臂（Franka / Piper / SO-101）
 - Franka 7 轴 · 厨房灶台提水壶（`A01` 抓提青色水壶移至水槽台面，误差 `2.38 mm`、穿透 `0.90 mm`）：
@@ -115,20 +118,18 @@
 
 ---
 
-## 三、Steward Universal Lite（`2d42f422`）零真值在线学生模式实测
+## 三、Steward Universal Lite（`2f3e8358`）全 34 个兼容场景零真值在线学生模式实测
 
-通过零侵入、零真值泄漏的 `src/real2sim/control/universal_lite_bridge.py` 直接对接未修改的 Steward Universal Lite 通用升级分支（`feat/robocasa-se3-bridge-lite` @ `2d42f422`，`STEWARD_EGO_ENGINE=universal_lite`、`STEWARD_ASSEMBLY_PROFILE=off`、`STEWARD_RUNTIME_PLUGINS=1`），覆盖 `robocasa` / `libero` / `robotwin` 三大协议在 6 个真实重建场景上纯视觉+本体感知+纯物理 `ee_contact` 实跑，并经同一份锁死 `isolated_verify.py` 独立复验（明细见 `docs/universal_lite_student_eval.json`）：
+通过零侵入、零真值泄漏的 `src/real2sim/control/universal_lite_bridge.py` 直接对接未修改的 Steward Universal Lite 通用升级分支（`feat/robocasa-se3-bridge-lite` @ `2f3e8358`，`STEWARD_EGO_ENGINE=universal_lite`、`STEWARD_ASSEMBLY_PROFILE=off`、`STEWARD_RUNTIME_PLUGINS=1`），在 **全部 34/34 个协议兼容的真实重建场景**（覆盖 `robocasa` 3 / `robotwin` 9 / `libero` 22、共 6 种机器人；其余 41 场为 Unitree G1 双足人形 36 场与 Cobot Magic 轮式双臂 5 场，待上游新增原生协议）上纯视觉+本体感知+纯物理 `ee_contact` **零真值、无真值早停**实跑，并经同一份锁死 `isolated_verify.py` 独立复验（完整逐条记录见 `docs/universal_lite_student_eval.json`）：
 
-| 场景 | Steward 协议 / 机器人 | 零真值端口状态 | 锁死物理校验器严格通过 | 穿透 / 3s 漂移 / 末尾接触 | 目标误差 / 位移 |
-|---|---|---|---|---|---|
-| `M06` | `robocasa` · Mobile Panda 轮式单臂 | `success` | **通过** | `2.34 mm` / `0.00 mm` / `0` | `3.14 mm` / `302.9 mm` |
-| `M07` | `robocasa` · Mobile Panda 轮式单臂 | `success` | **通过** | `3.18 mm` / `0.00 mm` / `0` | `5.94 mm` / `305.5 mm` |
-| `M08` | `robocasa` · Mobile Panda 轮式单臂 | `agent_done` | **通过** | `3.45 mm` / `0.00 mm` / `0` | `48.88 mm` / `251.8 mm` |
-| `ep091` | `libero` · Franka 7 轴单臂 | `success`（`1.36 mm`） | 未通过（触发早停未松爪撤臂） | `8.54 mm` / `2.84 mm` / `32` | `1.36 mm` / `224.7 mm` |
-| `A01` | `libero` · Franka 7 轴单臂 | `agent_done` | 未通过（`98.9 mm` / 穿透 `6.41 mm`） | `6.41 mm` / `0.00 mm` / `0` | `98.92 mm` / `292.4 mm` |
-| `A04` | `robotwin` · Piper 6 轴双臂 | `timeout` | 未通过（未夹起） | `4.06 mm` / `0.00 mm` / `0` | `215.41 mm` / `0.0 mm` |
+- **总体结果（34 次实跑、0 基础设施崩溃；其中 32/34 执行物理动作并产出轨迹复验，2 场 `R6_08`/`R6_09` 在感知脚本试错阶段超时未输出动作、均计作失败）**：锁死物理校验器严格通过 **4/34（11.8%）**（`M06`, `M07`, `M08`, `A05`）；端口 XY 接近代理指标（`<= 40 mm` 历史锁存）或严格通过 **7/34（20.6%）**（另含 `A01`, `ep091`, `E03`，仅作接近度参考、非完整物理通过）；目标物体有效移动（`>= 15 mm`）**16/34（47.1%）**。
 
-- **轮式移动底座（`robocasa`）零真值严格通过**：**3/3（100.0%）**；全 6 场景零真值严格通过 **3/6（50.0%）**，任务几何到位 **4/6（66.7%）**。
+| Steward 协议 / 机器人分布 | 兼容场景数（产出动作） | 有效移动（`>= 15 mm`） | XY 接近代理（含严格） | 锁死物理校验器严格通过 | 实测结论 |
+|---|---:|---:|---:|---:|---|
+| `robocasa` · Mobile Panda 轮式单臂 | 3 (3) | 3/3 (100.0%) | 3/3 (100.0%) | **3/3 (100.0%)** | `M06` (`2.75 mm`/穿透 `1.82 mm`), `M07` (`2.25 mm`/穿透 `2.19 mm`), `M08` (`33.64 mm`/穿透 `1.12 mm`) 全通（`n=3`） |
+| `robotwin` · ALOHA (6) + Piper 双臂 (3) | 9 (7) | 3/9 (33.3%) | 1/9 (11.1%) | **1/9 (11.1%)** | `A05` ALOHA 严格通过（穿透 `4.35 mm`, `c=0`）；Dual Piper `+Z` TCP 与 `+X` 约定正交错位（0/3）；`R6_08`/`R6_09` 感知超时 |
+| `libero` · Franka (12) + Piper (5) + SO-101 (5) | 22 (22) | 10/22 (45.5%) | 3/22 (13.6%) | **0/22 (0.0%)** | Franka `A01`/`ep091`/`E03` 接近 `12–17 mm` 但夹爪硬闭穿透 `7.8–10.6 mm`（`ep091`/`E03` 亦未过容器内壁门禁）；SO-101 5-DoF 受 6-DoF IK 过约束 |
+| **合计** | **34 (32)** | **16/34 (47.1%)** | **7/34 (20.6%)** | **4/34 (11.8%)** | 已打通 Steward 直接跑 Real2Sim 端到端链路，明确定位下一阶段协议/具身修复项 |
 
 ---
 
@@ -147,5 +148,5 @@
 ## 五、测试验证、共享盘资产与下一阶段计划
 
 - **自动化检查**：在设置 `REAL2SIM_BENCH_FIXTURE_ROOT` + `REAL2SIM_REQUIRE_BENCH_FIXTURES=1` + `STEWARD_SRC` + `REAL2SIM_REQUIRE_STEWARD_INTEROP=1` + `REAL2SIM_EXPECTED_STEWARD_COMMIT=2d42f422`（强制零跳过，且 Git 提交检查失败即报错）下，全部 **31/31** 单元测试与集成测试在本地 x86 与 Ascend ARM64 均 100% 通过（覆盖 8 种机器人构型、轮式底座驱动+纯接触抓放、无头 CLI `serve-lite` OSMesa 渲染与 RGB-D 出图、自动恢复 `keyframe` 的 `serve-lite -> verify` 闭环、6-DoF 运动学可达网格、原子指令校验、Steward Universal Lite 三协议 `Rig` 初态与运动态 `< 1e-6 m` 相机对齐及端到端运行）；无外部夹具与 Steward 源码的独立 CI 环境下核心 27 项全通过并显式跳过 4 项外部联调/夹具用例。NPU 服务离线自检通过，物理校验器 `isolated_verify.py` 逐字节未改动，已通过多轮独立代码安全与合规审查（0 阻塞项）。
-- **共享盘大文件资产**：本 PR 仅包含代码、文档与轻量预览动图；完整 75 场景大文件（含中英文任务指令 `task_meta.json`、目标判定 `vision_spec.json`、本地化 `scene.xml` 与网格、65 条通过轨迹/报告/三视角视频）、6 场 Universal Lite 零真值学生录屏与复验报告、机器人模型（Unitree G1 Dex1 + 71 份 Stage-1 机械臂资产）及 8 构型测试夹具已按共享盘规范同步至 `/mnt/sfs_steward/real2sim_npu_v6/`（共 `6,906` 份清单校验文件 + 2 份清单索引共 `6,908` 份常规文件、`2.32 GiB`，75/75 ARM64 MuJoCo 4.1.0 编译通过，附 `manifest.json` + `manifest.sha256` 且双机 `sha256sum -c` 100% 校验通过）。
+- **共享盘大文件资产**：本 PR 仅包含代码、文档与轻量预览动图；完整 75 场景大文件（含中英文任务指令 `task_meta.json`、目标判定 `vision_spec.json`、本地化 `scene.xml` 与网格、65 条通过轨迹/报告/三视角视频）、全 34 场 Universal Lite 零真值学生轨迹/复验报告与关键展示录屏、机器人模型（Unitree G1 Dex1 + 71 份 Stage-1 机械臂资产）及 8 构型测试夹具已按共享盘规范同步至 `/mnt/sfs_steward/real2sim_npu_v6/`（共 `7,002` 份清单校验文件 + 2 份清单索引共 `7,004` 份常规文件、`2.37 GiB`，75/75 ARM64 MuJoCo 4.1.0 编译通过，附 `manifest.json` + `manifest.sha256` 且双机 `sha256sum -c` 100% 校验通过）。
 - **下一阶段计划**：布料折叠、软被子（`H02`）、软玩偶（`R6_04`）与柔性线缆（`E03`）等软体交互场景将在下一阶段通过 MuJoCo `flexcomp` 软体仿真统一接入。

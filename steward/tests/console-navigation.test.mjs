@@ -484,6 +484,75 @@ test('Benchmark selections reset dependent fields and dispatch the original filt
   assert.match($('benchError').textContent, /offline/);
 });
 
+test('the recording switches opt in to failures only for the selected benchmark agent', async () => {
+  const { $, context, choose } = benchmarkHarness();
+  const calls = [];
+  const selection = { splits: { train: [{ index: 0, params: { task: 'CloseDrawer' } }] }, missing: [] };
+  context.confirm = () => true;
+  context.api = async (method, path, body) => {
+    if (path === '/console/benchmarks') return { revision: 'v1', groups: {
+      robocasa: selection, libero: selection, calvin: selection,
+      aloha: { splits: { test: [{ index: 0, params: { task: 'transfer_cube' } }] }, missing: [], portOnly: true },
+      steward: { splits: { train: [{ name: 'puzzle-example', index: 0 }] }, missing: [] },
+    } };
+    if (method === 'GET') return { status: 'idle' };
+    calls.push(JSON.parse(JSON.stringify(body)));
+    const status = body.saveFailedTrajectory ? 'incomplete' : 'passed';
+    return { ...body, status, trajectory: body.saveTrajectory ? { status: 'saved', path: 'saved-episode' } : null };
+  };
+  await $('benchRefresh').onclick();
+  assert.equal($('benchSaveLabel').hidden, true);
+  choose('benchGroup', 'robocasa');
+  choose('benchSplit', 'train');
+  choose('benchScene', '0');
+  assert.equal($('benchSaveLabel').hidden, false);
+  assert.equal($('benchSave').checked, false);
+  assert.equal($('benchSaveFailedLabel').hidden, true);
+  await $('benchAgent').onclick();
+  assert.equal(calls[0].saveTrajectory, undefined);
+  $('benchSave').checked = true;
+  $('benchSave').onchange();
+  assert.equal($('benchSaveFailedLabel').hidden, false);
+  assert.equal($('benchSaveFailed').checked, false);
+  await $('benchLoad').onclick();
+  assert.equal(calls[1].saveTrajectory, undefined);
+  await $('benchAgent').onclick();
+  assert.equal(calls[2].saveTrajectory, true);
+  assert.equal(calls[2].saveFailedTrajectory, undefined);
+  assert.match($('benchResult').textContent, /saved-episode/);
+  $('benchSaveFailed').checked = true;
+  await $('benchAgent').onclick();
+  assert.equal(calls[3].saveTrajectory, true);
+  assert.equal(calls[3].saveFailedTrajectory, true);
+  assert.match($('benchResult').textContent, /任务未成功.*saved-episode/);
+  $('benchSave').checked = false;
+  $('benchSave').onchange();
+  assert.equal($('benchSaveFailed').checked, false);
+  assert.equal($('benchSaveFailedLabel').hidden, true);
+  $('benchSave').checked = true;
+  $('benchSave').onchange();
+  $('benchSaveFailed').checked = true;
+  choose('benchGroup', 'libero');
+  assert.equal($('benchSave').checked, false);
+  assert.equal($('benchSaveFailed').checked, false);
+  assert.equal($('benchSaveLabel').hidden, false);
+  for (const name of ['calvin', 'steward', 'aloha']) {
+    choose('benchGroup', name);
+    choose('benchSplit', name === 'aloha' ? 'test' : 'train');
+    choose('benchScene', '0');
+    assert.equal($('benchSaveLabel').hidden, false);
+    if (name === 'aloha') assert.match($('benchHint').textContent, /启动端口录制.*外部控制器/);
+    assert.equal($('benchSave').checked, false);
+    $('benchSave').checked = true;
+    $('benchSave').onchange();
+    assert.equal($('benchAgent').hidden, false);
+    await $('benchAgent').onclick();
+    assert.equal(calls.at(-1).benchmark, name);
+    assert.equal(calls.at(-1).mode, name === 'aloha' ? 'serve' : 'agent');
+    assert.equal(calls.at(-1).saveTrajectory, true);
+  }
+});
+
 test('Category counts group variants but launch the original split and scene index', async () => {
   const { $, choose, context, calls } = benchmarkHarness({
     revision: 'v1', environments: ['桌面', '工位'], tasks: ['移放', '拼图'], variants: ['基准', '光照'],

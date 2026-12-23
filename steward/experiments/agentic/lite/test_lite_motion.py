@@ -150,7 +150,7 @@ class TestLite(unittest.TestCase):
 
     def test_mobile(self):
         lm=setup("robocasa-panda-omron")
-        for verb,body in [("base_delta",dict(dyaw=3.20)),("base_delta",dict(dx=.50,dy=.50)),
+        for verb,body in [("base_delta",dict(dyaw=3.20)),("base_delta",dict(dx=1.20,dy=1.20)),
                           ("move_tcp_delta",dict(dz=.14)),("move_tcp_delta",dict(dyaw=.53)),
                           ("move_tcp_delta",dict(dz=float("nan"))),("gripper",dict(action="release"))]:
             with self.assertRaises(ValueError):lm.atomic(verb,body)
@@ -398,6 +398,86 @@ class TestLite(unittest.TestCase):
         self.assertTrue(cs["stopped_on_contact"])
         self.assertAlmostEqual(cs["peak_net_force_n"], 5.2, places=3)
         self.assertTrue(cs["finger_contact_both"])
+
+    def test_phase3_grasp_gate_plateau_and_spatial_helpers(self):
+        import copy as _copy
+        import json as _json
+        import sys as _sys
+        import tempfile as _tf
+        from pathlib import Path as _Path
+        import steward.ego.lite_motion as _lm_mod
+
+        # 1. require_hold grasp-gate aborts remaining waypoints when holding & contact are False
+        lm = setup("robocasa-panda-omron")
+        lm.rt.link.command.side_effect = None
+        lm.rt.link.command.return_value = {"ok": True}
+        st = lm.rt.robot.state()
+        st["grippers"] = {"gripper": {"state": "closed", "holding": False}}
+        st["ee_contact"] = {"net_force_n": 0.0, "in_contact": False, "finger_contact_both": False}
+        lm.rt.robot.state = lambda: _copy.deepcopy(st)
+        with patch.object(_lm_mod, "call"):
+            rec = lm.predict(dict(waypoints=[
+                dict(gripper="close", require_hold=True, ticks=8),
+                dict(tcp=dict(p=[-0.1, 0.55, 1.15], approach=[0, 0, -1]), ticks=20),
+            ]))
+            self.assertTrue(rec["feasible"], rec.get("issues"))
+            job = lm.wait(lm.run(rec["id"])["id"], 10.)
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["postcondition"]["failure_reason"], "grasp_missed")
+        self.assertEqual(job["postcondition"]["commands"], 1)
+        self.assertFalse(job["postcondition"]["grasp_summary"]["holding_any"])
+
+        # 2. Non-destructive plateau early-exit in default arrival mode finishes waypoint without failing
+        lm2 = setup("libero-mounted-panda")
+        lm2.rt.link.command.side_effect = None
+        lm2.rt.link.command.return_value = {"ok": True}
+        with patch.object(_lm_mod, "call"):
+            rec2 = lm2.predict(dict(waypoints=[
+                dict(tcp=[0.55, 0.0, 0.95], ticks=80),
+                dict(gripper="open", ticks=8),
+            ]))
+            self.assertTrue(rec2["feasible"], rec2.get("issues"))
+            job2 = lm2.wait(lm2.run(rec2["id"])["id"], 10.)
+        self.assertEqual(job2["state"], "succeeded")
+        self.assertEqual(job2["postcondition"]["commands"], 2)
+        self.assertLess(job2["postcondition"]["ticks"], 50)
+        self.assertTrue(any(r.get("reason") == "settled_plateau" for r in job2["postcondition"]["waypoint_residuals"]))
+
+        # 3. summarize_cameras exposes _native_objects + check_placement_3d verifies containment
+        hooks_dir = str(_Path(__file__).resolve().parents[1] / "hooks")
+        if hooks_dir not in _sys.path:
+            _sys.path.insert(0, hooks_dir)
+        from geometry_helpers import summarize_cameras, check_placement_3d
+        with _tf.TemporaryDirectory() as td:
+            p = _Path(td)
+            np.savez(
+                p / "f0.npz",
+                depth_mm=np.full((4, 4), 1000, dtype=np.uint16),
+                K=np.array([[100.0, 0.0, 2.0], [0.0, 100.0, 2.0], [0.0, 0.0, 1.0]]),
+                T_odom_camera=np.eye(4),
+                camera=np.array("front"),
+                robot_json=np.array(_json.dumps({"odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0}})),
+                native_objects_json=np.array(_json.dumps([
+                    {"id": "e:1", "category": "fridge", "position": [2.0, 0.5, 1.0], "sizeM": [0.8, 0.8, 1.6], "lastSeenAgoS": 1.0}
+                ])),
+                program_tracks_json=np.array(_json.dumps({"bowl_1": {"label": "black bowl", "position": [0.5, 0.1, 0.8]}})),
+            )
+            s = summarize_cameras(p)
+            self.assertIn("_native_objects", s)
+            self.assertEqual(s["_native_objects"][0]["category"], "fridge")
+            self.assertIn("suggested_base", s["_native_objects"][0]["reach"])
+            self.assertIn("_program_tracks", s)
+            self.assertIn("bowl_1", s["_program_tracks"])
+        ok_res = check_placement_3d(
+            {"bbox_min": [0.45, 0.05, 0.80], "bbox_max": [0.55, 0.15, 0.88]},
+            {"bbox_min": [0.35, -0.05, 0.78], "bbox_max": [0.65, 0.25, 0.81]},
+        )
+        self.assertTrue(ok_res["placed_ok"])
+        bad_res = check_placement_3d(
+            {"bbox_min": [0.90, 0.90, 0.80], "bbox_max": [0.95, 0.95, 0.88]},
+            {"bbox_min": [0.35, -0.05, 0.78], "bbox_max": [0.65, 0.25, 0.81]},
+        )
+        self.assertFalse(bad_res["placed_ok"])
 
 
 if __name__=='__main__':

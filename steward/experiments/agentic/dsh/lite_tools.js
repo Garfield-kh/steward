@@ -216,7 +216,7 @@ function universalLiteTools(ego, profile, attachments) {
             "Open or close one gripper at its current position. Opening can release a load. Verify contact and object identity from sensors.",
             { action: { type: "string", required: true, enum: ["open", "close"], description: "Single gripper command." }, arm, ticks }),
         atomic("ego_base_delta", "/ego/base-delta",
-            "RoboCasa only. Translate the mobile base by at most 0.60 m total in odometry axes and apply a relative yaw up to 3.15 rad (supports a 180 deg turn in one call). Omit ticks to auto-scale. Check the entire swept volume of the arm and any carried object.",
+            "RoboCasa only. Translate the mobile base by at most 1.50 m total in odometry axes and apply a relative yaw up to 3.15 rad (supports a 180 deg turn in one call). Omit ticks to auto-scale. Check the entire swept volume of the arm and any carried object.",
             { dx, dy, dyaw: { ...dyaw, required: true }, ticks }),
     );
     return tools;

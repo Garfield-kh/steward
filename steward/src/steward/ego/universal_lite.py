@@ -118,7 +118,7 @@ class UniversalLiteRuntime(UniversalPlusRuntime):
                 if tree is not None:
                     defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
                     refs = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
-                    if ({'depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid', 'reachability_precheck', 'orient_tcp'} & refs) - defined:
+                    if ({'depth_to_odom', 'mask_points_3d', 'summarize_cameras', 'render_multiview_grid', 'reachability_precheck', 'orient_tcp', 'check_placement_3d'} & refs) - defined:
                         helper = Path(__file__).resolve().parents[3] / 'experiments/agentic/hooks/geometry_helpers.py'
                         if helper.is_file():
                             lib = helper.read_text(encoding='utf8')

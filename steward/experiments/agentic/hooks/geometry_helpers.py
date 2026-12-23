@@ -100,14 +100,16 @@ def mask_points_3d(points_odom, mask) -> np.ndarray:
     return np.ascontiguousarray(out, dtype=np.float64)
 
 
-def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
-    """Summarize all staged cameras and 3D SAM mask centroids/bboxes in odometry frame.
+def summarize_cameras(data_dir, max_masks: int = 24, max_native: int = 24) -> dict:
+    """Summarize all staged cameras, 3D SAM masks, and public native objects in odometry frame.
 
     Pure geometry helper (uses ``depth_to_odom``, ``mask_points_3d``, and ``reachability_precheck``).
-    When ``robot_json`` is present in ``f0.npz``, also returns compact ``_robot`` state and attaches
-    calibrated reachability bounds to each 3D mask.
+    When ``robot_json`` / ``native_objects_json`` / ``program_tracks_json`` are present in
+    ``f0.npz``, also returns compact ``_robot``, ``_native_objects`` (with reachability &
+    suggested base), and ``_program_tracks`` summaries.
     """
     import json
+    import math as _math
     from pathlib import Path
 
     root = Path(data_dir)
@@ -136,6 +138,68 @@ def summarize_cameras(data_dir, max_masks: int = 24) -> dict:
                         od = rj.get("odometry")
                         if isinstance(od, dict) and all(k in od for k in ("x", "y", "yaw")):
                             robot_odom = od
+                except Exception:
+                    pass
+            if "native_objects_json" in f0:
+                try:
+                    raw_nat = json.loads(str(f0["native_objects_json"]))
+                    if isinstance(raw_nat, list) and raw_nat:
+                        nat_rows = []
+                        for item in raw_nat:
+                            if not isinstance(item, dict):
+                                continue
+                            pos = item.get("position")
+                            if not (isinstance(pos, (list, tuple)) and len(pos) == 3):
+                                continue
+                            try:
+                                p3 = [round(float(v), 3) for v in pos]
+                            except Exception:
+                                continue
+                            nrow = {
+                                "id": item.get("id", ""),
+                                "category": item.get("category", ""),
+                                "position": p3,
+                            }
+                            if item.get("color"):
+                                nrow["color"] = item["color"]
+                            sz = item.get("sizeM")
+                            if isinstance(sz, (list, tuple)) and len(sz) == 3:
+                                nrow["sizeM"] = [round(float(v), 3) for v in sz]
+                            if item.get("topM") is not None:
+                                nrow["topM"] = round(float(item["topM"]), 3)
+                            if item.get("bottomM") is not None:
+                                nrow["bottomM"] = round(float(item["bottomM"]), 3)
+                            if robot_odom is not None:
+                                try:
+                                    pre = reachability_precheck(p3, robot_odom)
+                                    bx, by, bz = pre["target_base_xyz"]
+                                    rinfo = {
+                                        "ok": pre["reachable"],
+                                        "horiz_m": pre["horizontal_reach_m"],
+                                        "bearing_deg": round(_math.degrees(_math.atan2(by, bx)), 1),
+                                    }
+                                    if not pre["reachable"]:
+                                        rinfo["suggested_base"] = pre["suggested_base_pose"]
+                                    nrow["reach"] = rinfo
+                                except Exception:
+                                    pass
+                            nat_rows.append((float(item.get("lastSeenAgoS", 9999.0)), nrow))
+                        nat_rows.sort(key=lambda pair: pair[0])
+                        out["_native_objects"] = [row for _, row in nat_rows[:max_native]]
+                except Exception:
+                    pass
+            if "program_tracks_json" in f0:
+                try:
+                    raw_tr = json.loads(str(f0["program_tracks_json"]))
+                    if isinstance(raw_tr, dict) and raw_tr:
+                        tr_out = {}
+                        for tid, tval in list(raw_tr.items())[:16]:
+                            if isinstance(tval, dict):
+                                tr_out[str(tid)] = {
+                                    k: tval[k] for k in ("label", "category", "position", "p", "status") if k in tval
+                                }
+                        if tr_out:
+                            out["_program_tracks"] = tr_out
                 except Exception:
                     pass
     for cam_name, fname in cam_files.items():
@@ -431,3 +495,68 @@ def orient_tcp(approach, jaw_axis=None, *, group: str = "robocasa", base_yaw: fl
     if q_wxyz[0] < 0:
         q_wxyz = -q_wxyz
     return [round(float(v), 6) for v in q_wxyz]
+
+
+def check_placement_3d(obj_pts, support_pts, xy_margin_m: float = 0.0, z_tol_m: float = 0.06) -> dict:
+    """Pure 3D geometry containment check between an object and a support/container.
+
+    Accepts (N, 3) arrays, [x, y, z] 3-vectors, or dicts with {'bbox_min', 'bbox_max'} /
+    {'position', 'sizeM'} (such as rows from ``summarize_cameras(DATA)``).
+    """
+    import math
+
+    def _to_bounds(val, label):
+        if isinstance(val, dict):
+            if "bbox_min" in val and "bbox_max" in val:
+                bmin = np.asarray(val["bbox_min"], dtype=np.float64).reshape(3)
+                bmax = np.asarray(val["bbox_max"], dtype=np.float64).reshape(3)
+                ctr = np.asarray(val.get("median_odom", (bmin + bmax) * 0.5), dtype=np.float64).reshape(3)
+                return ctr, bmin, bmax
+            if "position" in val:
+                ctr = np.asarray(val["position"], dtype=np.float64).reshape(3)
+                sz = np.asarray(val.get("sizeM", [0.05, 0.05, 0.05]), dtype=np.float64).reshape(3)
+                half = np.maximum(sz * 0.5, 0.0)
+                bmin = ctr - half
+                bmax = ctr + half
+                if val.get("bottomM") is not None:
+                    bmin[2] = float(val["bottomM"])
+                if val.get("topM") is not None:
+                    bmax[2] = float(val["topM"])
+                return ctr, bmin, bmax
+            raise ValueError(f"{label} dict must have bbox_min/bbox_max or position")
+        arr = np.asarray(val, dtype=np.float64)
+        if arr.ndim == 1 and arr.size == 3:
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"{label} contains non-finite coordinates")
+            return arr, arr, arr
+        if arr.ndim == 2 and arr.shape[1] == 3:
+            finite = arr[np.isfinite(arr).all(axis=1)]
+            if finite.size == 0:
+                raise ValueError(f"{label} has no finite 3D points")
+            return np.median(finite, axis=0), finite.min(axis=0), finite.max(axis=0)
+        raise ValueError(f"{label} must be (N, 3) array, [x, y, z], or summary dict")
+
+    o_ctr, o_min, o_max = _to_bounds(obj_pts, "obj_pts")
+    s_ctr, s_min, s_max = _to_bounds(support_pts, "support_pts")
+
+    dx_low = float(o_ctr[0] - s_min[0])
+    dx_high = float(s_max[0] - o_ctr[0])
+    dy_low = float(o_ctr[1] - s_min[1])
+    dy_high = float(s_max[1] - o_ctr[1])
+    min_xy_margin = min(dx_low, dx_high, dy_low, dy_high)
+    inside_xy = bool(min_xy_margin >= float(xy_margin_m))
+    xy_offset = float(math.hypot(float(o_ctr[0] - s_ctr[0]), float(o_ctr[1] - s_ctr[1])))
+    z_clearance = float(o_min[2] - s_max[2])
+    z_ok = bool(o_ctr[2] >= float(s_min[2]) - float(z_tol_m) and z_clearance <= float(z_tol_m))
+
+    return {
+        "obj_center_odom": [round(float(v), 4) for v in o_ctr],
+        "support_center_odom": [round(float(v), 4) for v in s_ctr],
+        "xy_center_offset_m": round(xy_offset, 4),
+        "inside_support_xy_bbox": inside_xy,
+        "xy_margin_m": round(min_xy_margin, 4),
+        "obj_bottom_z": round(float(o_min[2]), 4),
+        "support_top_z": round(float(s_max[2]), 4),
+        "z_clearance_m": round(z_clearance, 4),
+        "placed_ok": bool(inside_xy and z_ok),
+    }

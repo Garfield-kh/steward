@@ -434,6 +434,9 @@ def prepare(robot,waypoints,tracks):
         abort_on_stall=params.pop('abort_on_stall',False)
         if not isinstance(abort_on_stall,bool):
             raise ValueError('abort_on_stall must be a boolean')
+        require_hold=params.pop('require_hold',False)
+        if not isinstance(require_hold,bool):
+            raise ValueError('require_hold must be a boolean')
         has_explicit_ticks='ticks' in params
         explicit_ticks=params.pop('ticks',None)
         if twin:
@@ -579,6 +582,7 @@ def prepare(robot,waypoints,tracks):
             mode=mode,
             stop_on_contact_n=stop_on_contact_n,
             abort_on_stall=abort_on_stall,
+            require_hold=require_hold,
             ik=errors,
             budget_source=budget_source,
             estimated_seconds=estimated_seconds,

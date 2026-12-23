@@ -38,7 +38,7 @@ def _atomic(robot, verb, args):
         dx, dy = (number(args.pop(k, 0)) for k in ("dx", "dy"))
         dz = 0. if base else number(args.pop("dz", 0))
         yaw = number(args.pop("dyaw", 0))
-        limit = .60 if base else .12
+        limit = 1.50 if base else .12
         yaw_limit = 3.15 if base else .52
         if math.hypot(dx, dy, dz) > limit + 1e-10 or abs(yaw) > yaw_limit + 1e-10:
             raise ValueError(f"Delta exceeds {limit} m or {yaw_limit} rad. Check odometry axes.")
@@ -303,34 +303,49 @@ class LiteMotion:
                             res_info["joint_max_err_rad"] = round(max(jerrs), 4)
                     return res_info
 
-                def _progress_made(anchor_m, cur_m):
+                def _progress_made(anchor_m, cur_m, pos_tol=0.006, yaw_tol=0.02, rot_tol=0.025, joint_tol=0.015):
                     if not (isinstance(anchor_m, dict) and isinstance(cur_m, dict)):
                         return True
                     if "base" in cmd and isinstance(anchor_m.get("odometry"), dict) and isinstance(cur_m.get("odometry"), dict):
                         po, co = anchor_m["odometry"], cur_m["odometry"]
-                        if math.hypot(float(co.get("x", 0.0)) - float(po.get("x", 0.0)), float(co.get("y", 0.0)) - float(po.get("y", 0.0))) >= 0.006:
+                        if math.hypot(float(co.get("x", 0.0)) - float(po.get("x", 0.0)), float(co.get("y", 0.0)) - float(po.get("y", 0.0))) >= pos_tol:
                             return True
-                        if abs((float(co.get("yaw", 0.0)) - float(po.get("yaw", 0.0)) + math.pi) % (2 * math.pi) - math.pi) >= 0.02:
+                        if abs((float(co.get("yaw", 0.0)) - float(po.get("yaw", 0.0)) + math.pi) % (2 * math.pi) - math.pi) >= yaw_tol:
                             return True
                     if "tcp" in cmd and isinstance(anchor_m.get("tcp"), dict) and isinstance(cur_m.get("tcp"), dict):
                         pp, cp = anchor_m["tcp"].get("p"), cur_m["tcp"].get("p")
-                        if pp and cp and math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(pp, cp))) >= 0.006:
+                        if pp and cp and math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(pp, cp))) >= pos_tol:
                             return True
                         pq, cq = anchor_m["tcp"].get("q"), cur_m["tcp"].get("q")
                         if pq and cq:
                             pr, cr = rotation(pq), rotation(cq)
                             tr = float(np.clip((np.trace(pr.T @ cr) - 1.0) / 2.0, -1.0, 1.0))
-                            if math.acos(tr) >= 0.025:
+                            if math.acos(tr) >= rot_tol:
                                 return True
                     if "joints" in cmd and isinstance(cmd["joints"], dict) and isinstance(anchor_m.get("joints"), dict) and isinstance(cur_m.get("joints"), dict):
                         for jk in cmd["joints"]:
                             if jk in anchor_m["joints"] and jk in cur_m["joints"]:
-                                if abs(float(cur_m["joints"][jk]) - float(anchor_m["joints"][jk])) >= 0.015:
+                                if abs(float(cur_m["joints"][jk]) - float(anchor_m["joints"][jk])) >= joint_tol:
                                     return True
+                    return False
+
+                def _has_grasp_evidence(measured):
+                    if not isinstance(measured, dict):
+                        return False
+                    grippers = measured.get("grippers")
+                    if isinstance(grippers, dict):
+                        for gv in grippers.values():
+                            if isinstance(gv, dict) and gv.get("holding") is True:
+                                return True
+                    ec = measured.get("ee_contact")
+                    if isinstance(ec, dict) and ec.get("finger_contact_both") is True:
+                        return True
                     return False
 
                 window_anchor = None
                 window_chunks = 0
+                plateau_anchor = None
+                plateau_chunks = 0
                 gripper_settled_sync = False
                 stalled_exit = False
                 for offset in range(0, total, 4):
@@ -409,6 +424,21 @@ class LiteMotion:
                                             note = f"Waypoint {i} stalled without reaching target. Check obstacles/residuals and replan."
                                             stalled_exit = True
                                             break
+                            # Non-destructive plateau early-exit for default arrival (saves motionless ticks without false aborts)
+                            elif mode == "arrival" and not item.get("require_arrived") and offset >= 12:
+                                if plateau_anchor is None:
+                                    plateau_anchor = measured
+                                    plateau_chunks = 0
+                                else:
+                                    plateau_chunks += 1
+                                    if plateau_chunks >= 4:
+                                        if _progress_made(plateau_anchor, measured, pos_tol=0.003, yaw_tol=0.015, rot_tol=0.015, joint_tol=0.008):
+                                            plateau_anchor = measured
+                                            plateau_chunks = 0
+                                        else:
+                                            waypoint_residuals.append(_residual_info(measured, "settled_plateau"))
+                                            job["log"].append(f"waypoint {i} settled_plateau")
+                                            break
                 else:
                     if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group != "robotwin" and has_motion:
                         measured = rt.robot.state()
@@ -426,6 +456,18 @@ class LiteMotion:
                     job["log"].append(f"waypoint {i} elapsed")
                 if stalled_exit:
                     break
+                if item.get("require_hold") and "gripper" in cmd:
+                    gcmd = cmd["gripper"]
+                    is_close = (gcmd == "close") or (isinstance(gcmd, dict) and any(v == "close" for v in gcmd.values()))
+                    if is_close:
+                        measured_hold = rt.robot.state()
+                        if not _has_grasp_evidence(measured_hold):
+                            waypoint_residuals.append(_residual_info(measured_hold, "grasp_missed"))
+                            job["log"].append(f"waypoint {i} grasp_missed")
+                            status = "failed"
+                            failure_reason = "grasp_missed"
+                            note = f"Waypoint {i} closed gripper without holding/contact evidence; aborted remaining waypoints to avoid carrying empty air."
+                            break
         except InterruptedError as exc:
             status, failure_reason, note = "stopped", "stopped", str(exc)
         except HttpError as exc:
@@ -461,10 +503,16 @@ class LiteMotion:
             "finger_contact_both": bool(last_ee_contact.get("finger_contact_both", False)) if isinstance(last_ee_contact, dict) else False,
             "stopped_on_contact": stopped_on_contact,
         }
+        grippers_actual = actual.get("grippers") if isinstance(actual, dict) and isinstance(actual.get("grippers"), dict) else {}
+        grasp_summary = {
+            "holding_any": any(bool(g.get("holding")) for g in grippers_actual.values() if isinstance(g, dict)),
+            "finger_contact_both": bool(last_ee_contact.get("finger_contact_both", False)) if isinstance(last_ee_contact, dict) else False,
+            "grippers": grippers_actual,
+        }
         job = deepcopy(job)
         job.update(state=status, message=note, postcondition=dict(actual=actual, intended=intended,
                    commands=sent, ticks=ticks, failure_reason=failure_reason,
-                   contact_summary=contact_summary,
+                   contact_summary=contact_summary, grasp_summary=grasp_summary,
                    waypoint_residuals=waypoint_residuals, waypoint_budgets=waypoint_budgets,
                    verification="Re-observe all relevant objects after motion"))
         job["timing"].append(dict(phase=job["skill"], wallS=round(time.monotonic()-start, 4)))

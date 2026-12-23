@@ -278,7 +278,15 @@ class TestLite(unittest.TestCase):
         lm2 = setup("robocasa-panda-omron")
         lm2.rt.link.command.side_effect = None
         lm2.rt.link.command.return_value = {"ok": True}
-        rec2 = lm2.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], ticks=100)]))
+        # Default arrival mode preserves full tick budget (never false-aborts slow LIBERO OSC pushes)
+        rec2_def = lm2.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], ticks=24)]))
+        job2_def = lm2.wait(lm2.run(rec2_def["id"])["id"], 10.)
+        self.assertEqual(job2_def["state"], "succeeded")
+        self.assertEqual(job2_def["postcondition"]["ticks"], 24)
+        self.assertEqual(job2_def["postcondition"]["failure_reason"], "partial_progress")
+
+        # Explicit abort_on_stall=True (or mode='strict_arrival') aborts stalled motion at 20 ticks
+        rec2 = lm2.predict(dict(waypoints=[dict(base=[0.0, 0.5, math.pi / 2], ticks=100, abort_on_stall=True)]))
         job2 = lm2.wait(lm2.run(rec2["id"])["id"], 10.)
         self.assertEqual(job2["state"], "failed")
         self.assertEqual(job2["postcondition"]["failure_reason"], "stalled")
@@ -348,10 +356,19 @@ class TestLite(unittest.TestCase):
             orient_from_vectors([0, 0, -1], [0, 0, 1])
 
         # 3. Waypoint with semantic approach+jaw_axis & stop_on_contact_n stops cleanly on force threshold
+        # Capability-based gate: rejected when port lacks ee_contact telemetry, accepted on ANY port reporting ee_contact
+        lm_no_ft = setup("libero-mounted-panda")
+        rec_no_ft = lm_no_ft.predict(dict(waypoints=[dict(tcp=dict(p=[0.1, 0.0, 0.3]), mode="contact", stop_on_contact_n=3.0, ticks=20)]))
+        self.assertFalse(rec_no_ft["feasible"])
+
         lm = setup("robocasa-panda-omron")
         lm.rt.link.command.side_effect = None
         lm.rt.link.command.return_value = {"ok": True}
         st = lm.rt.robot.state()
+        st["ee_contact"] = {
+            "net_force_n": 0.0, "net_force_xyz": [0.0, 0.0, 0.0], "grip_force_n": 0.0,
+            "in_contact": False, "left_finger_contact": False, "right_finger_contact": False, "finger_contact_both": False,
+        }
         call_n = {"n": 0}
         def _step_contact(*_a, **_kw):
             call_n["n"] += 1

@@ -371,7 +371,7 @@ class LiteMotion:
                             in_contact_ticks += count
                         if stop_on_contact_n is not None and net_n >= float(stop_on_contact_n):
                             stopped_on_contact = True
-                            if rt.robot.group == "robocasa":
+                            if getattr(rt.robot.rig, "mobile", False):
                                 try:
                                     rt.link.command({"hold": "all"})
                                 except Exception:
@@ -380,17 +380,18 @@ class LiteMotion:
                             break
                     # Early exit ONLY on arrival/strict_arrival (contact and dwell preserve full tick budget)
                     if mode in ("arrival", "strict_arrival") and rt.robot.group != "robotwin":
-                        if not has_motion and "gripper" in cmd and rt.robot.group == "robocasa":
+                        if not has_motion and "gripper" in cmd and getattr(rt.robot.rig, "mobile", False):
                             if gripper_settled_sync or (offset + count >= 8):
                                 job["log"].append(f"waypoint {i} gripper_settled")
                                 break
                         if has_motion and isinstance(measured, dict):
-                            gripper_ok = ("gripper" not in cmd) or (rt.robot.group == "robocasa") or (offset + count >= 8)
+                            gripper_ok = ("gripper" not in cmd) or bool(getattr(rt.robot.rig, "mobile", False)) or (offset + count >= 8)
                             if _is_arrived(measured) and gripper_ok:
                                 job["log"].append(f"waypoint {i} arrived")
                                 break
-                            # Cumulative 12-tick window stall detection (never false-stalls steady slow motion)
-                            if offset >= 4:
+                            # Opt-in 12-tick window stall abort (strict_arrival or abort_on_stall=True ONLY;
+                            # default arrival preserves full tick budget so damped OSC slow pushes on LIBERO never false-abort)
+                            if (mode == "strict_arrival" or bool(item.get("abort_on_stall"))) and offset >= 4:
                                 if window_anchor is None:
                                     window_anchor = measured
                                     window_chunks = 0
@@ -432,7 +433,7 @@ class LiteMotion:
         except Exception as exc:
             status, failure_reason, note = "failed", "runtime_error", str(exc)[:900]
         finally:
-            if rt.robot.group == "robocasa" and sent > 0:
+            if getattr(rt.robot.rig, "mobile", False) and sent > 0:
                 try:
                     rt.link.command({"hold": "all"})
                 except Exception:

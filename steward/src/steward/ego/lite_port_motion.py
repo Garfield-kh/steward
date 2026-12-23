@@ -49,6 +49,7 @@ class Rig:
         if not re.fullmatch('[a-zA-Z0-9_-]+',body):raise ValueError('invalid body')
         source = Path(os.environ.get("STEWARD_SOURCE", Path(__file__).resolve().parents[3]))
         self.profile = p = json.loads((source / "embodiments/generated" / (body + ".yaml")).read_text(encoding="utf8"))
+        self.mobile = bool((p.get('base') or {}).get('mobile', False))
         self.arm=p['arms'][0]
         self.links={l['body']:l for l in p['links']}
         self.fixed={k:pose(v['origin']) for k,v in self.links.items()}
@@ -425,11 +426,14 @@ def prepare(robot,waypoints,tracks):
             raise ValueError('keep_arm must be a boolean')
         stop_on_contact_n=params.pop('stop_on_contact_n',None)
         if stop_on_contact_n is not None:
-            if robot.group!='robocasa':
-                raise ValueError('stop_on_contact_n is only supported on ports with ee_contact telemetry (robocasa)')
+            if not isinstance(st.get('ee_contact'),dict):
+                raise ValueError('stop_on_contact_n requires ee_contact telemetry from the robot port')
             stop_on_contact_n=number(stop_on_contact_n)
             if not 0.5<=stop_on_contact_n<=200.0:
                 raise ValueError('stop_on_contact_n must be between 0.5 and 200.0 N')
+        abort_on_stall=params.pop('abort_on_stall',False)
+        if not isinstance(abort_on_stall,bool):
+            raise ValueError('abort_on_stall must be a boolean')
         has_explicit_ticks='ticks' in params
         explicit_ticks=params.pop('ticks',None)
         if twin:
@@ -574,6 +578,7 @@ def prepare(robot,waypoints,tracks):
             ticks=ticks,
             mode=mode,
             stop_on_contact_n=stop_on_contact_n,
+            abort_on_stall=abort_on_stall,
             ik=errors,
             budget_source=budget_source,
             estimated_seconds=estimated_seconds,

@@ -174,6 +174,115 @@ class ResearchEvidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, ev.DENIED):
                     ev.collect_public(self.root, tag)
 
+    def test_tool_clocks_only_use_the_rendered_envelope(self):
+        def call(key, tool="ego_run_python"):
+            return dict(type="tool_call", callId=key, tool=tool, input="never-export-this", wall=1)
+
+        def result(key, value):
+            return dict(type="tool_result", callId=key, status="completed", result=json.dumps(value), wall=2)
+
+        clock = dict(physicsSteps=0, horizonSteps=600, remainingSeconds=1698, clockTicks=26)
+        fake = dict(physicsSteps=71)
+        self.log("actor",
+                 call("first", "ego_state"), call("second"),
+                 result("second", dict(frame_id=self.handle, result=dict(trialClock=fake))),
+                 result("first", dict(trialClock=dict(clock, private="never-export-this"))),
+                 call("invalid"), result("invalid", dict(trialClock=dict(physicsSteps=True))),
+                 call("failed"), dict(type="tool_result", callId="failed", status="error",
+                                      result="never-export-this"),
+                 call("pending"))
+        dest = self.unpack(self.collect([]))
+        raw = (dest / "tool_clocks.json").read_bytes()
+        self.assertNotIn(b"never-export-this", raw)
+        rows = json.loads(raw)
+        self.assertEqual([x["clock_status"] for x in rows],
+                         ["recorded", "absent", "invalid", "non_json", "no_reply"])
+        self.assertEqual([x["trialClock"] for x in rows], [clock, None, None, None, None])
+        self.assertEqual(rows[1]["cell"], 1)
+        self.assertEqual(rows[3]["status"], "error")
+        self.assertEqual(json.loads((dest / "index.json").read_bytes())["cells"][0]["tool_seq"], 2)
+        info = ev.archive_clocks(self.run, [self.row])
+        self.assertEqual((info["recorded"], info["calls"]), (1, 5))
+        save(self.run / "result.json", dict(self.case, tool_clocks=info))
+        (self.run / "actor.jsonl").unlink()
+        portable = self.collect([])
+        self.assertEqual(base64.b64decode(portable["tool_clocks.json"]), raw)
+        self.assertEqual(json.loads(base64.b64decode(portable["index.json"]))["cells"][0]["tool_seq"], 2)
+        # Even a correctly hashed local table must pass the public field filter.
+        rows[0]["private"] = "never-export-this"
+        path = self.run / "tool_clocks.json"
+        save(path, rows)
+        save(self.run / "result.json", dict(self.case, tool_clocks=dict(info, sha256=digest(path))))
+        self.assertEqual(json.loads(base64.b64decode(self.collect([])["tool_clocks.json"])), [])
+
+    def test_truncated_clock_requires_same_session_call_and_prefix(self):
+        import zstandard
+
+        clock = {"remainingSeconds": 1640, "physicsSteps": 48, "horizonSteps": 600}
+        sid = "session_A"
+        text = json.dumps(dict(objects="a" * 9000, trialClock=clock))
+        self.log("actor", dict(type="session", sessionId=sid),
+                 dict(type="tool_call", callId="key", tool="ego_state"),
+                 dict(type="tool_result", callId="key", status="completed", truncated=True, result=text[:8192]))
+        folder = self.run / "dsh-home" / "sessions" / "workspace" / sid
+        folder.mkdir(parents=True)
+        (folder.parent.parent / "index.json").write_text("{}")
+        path = folder / "session.v4.jsonl.zstd"
+
+        def session(id=sid, call="key", body=text, op="append"):
+            msg = dict(role="tool", toolCallId=call, content=[dict(type="text", text=body)])
+            events = [dict(type="session", version=4, id=id),
+                      dict(type="tool/result", surfaceOp=op, data=dict(message=msg))]
+            path.write_bytes(b"".join(zstandard.ZstdCompressor().compress(ev._dump(row) + b"\n")
+                                      for row in events))
+
+        def read():
+            return json.loads(base64.b64decode(self.collect([])["tool_clocks.json"]))[0]
+
+        self.assertEqual(read()["clock_status"], "truncated")
+        for kw in (dict(id="other"), dict(call="other"), dict(op="replace"), dict(body=" " + text)):
+            session(**kw)
+            self.assertIsNone(read()["trialClock"])
+        session()
+        self.assertEqual(read()["trialClock"], clock)
+        self.assertEqual(read()["source"], "session")
+
+    def test_verified_previous_packets_keep_positions_and_public_readings(self):
+        old = self.packet.with_name("f2.npz")
+        robot = dict(joints=dict(lift=0.13, private=1), tcp=dict(p=[1, 2, 3]), secret="never-export-this")
+        with np.load(self.packet, allow_pickle=False) as data:
+            parts = {k: data[k] for k in ("rgb", "depth_mm", "K", "T_odom_camera")}
+        np.savez_compressed(old, **parts, robot_json=np.array(json.dumps(robot)))
+        manifest = json.loads((self.cell / "manifest.json").read_bytes())
+        manifest["files"].update({"f2.npz": digest(old), "../f3.npz": digest(old)})
+        save(self.cell / "manifest.json", manifest)
+        dest = self.unpack(self.collect())
+        cell = json.loads((dest / "index.json").read_bytes())["cells"][0]
+        self.assertEqual(cell["packet_files"], ["f0.npz", "f1.npz", "f2.npz"])
+        self.assertEqual(cell["packets"]["f0.npz"]["robot_json"], "invalid")
+        self.assertEqual(cell["packets"]["f2.npz"]["robot_json"], "filtered")
+        self.assertIn("f1.npz missing", " ".join(cell["notes"]))
+        with np.load(dest / "frames/1/f2.npz", allow_pickle=False) as data:
+            self.assertEqual(json.loads(str(data["robot_json"])), {"joints": {"lift": 0.13}, "tcp": {"p": [1,2,3]}})
+        old.write_bytes(b"wrong")
+        self.assertNotIn("frames/1/f2.npz", self.collect())
+
+    def test_replay_preserves_label_text_and_limits_estimator_fields(self):
+        with np.load(self.packet, allow_pickle=False) as data:
+            parts = {k: data[k] for k in ("rgb", "depth_mm", "K", "T_odom_camera", "sam_mask", "labels_json")}
+        objects = [{"id": "e:1", "category": "box", "prompts": ["never-export-this"]}]
+        np.savez_compressed(self.packet, **parts, native_objects_json=json.dumps(objects))
+        self.pin()
+        path = self.unpack(self.collect()) / "frames/1/f0.npz"
+        with np.load(path, allow_pickle=False) as data:
+            self.assertNotIn("native_objects_json", data)
+        self.program.write_bytes(b"result = str(f['native_objects_json'])")
+        self.pin()
+        self.unpack(self.collect())
+        with np.load(path, allow_pickle=False) as data:
+            self.assertEqual(str(data["labels_json"]), str(parts["labels_json"]))
+            self.assertEqual(json.loads(str(data["native_objects_json"])), [{"id": "e:1", "category": "box"}])
+
     def test_only_finished_matching_public_cases(self):
         with patch.object(ev, "_records", side_effect=AssertionError):
             for kv in [
@@ -212,11 +321,11 @@ class ResearchEvidence(unittest.TestCase):
         (self.cell / "result.json").write_bytes(b'{"authoriz\\u0061tion":"private"}')
         np.savez(self.packet, rgb=np.array([None], dtype=object))
         self.pin()
-        self.assertEqual(set(self.collect()), {"frames/1/view.png", "index.json", "actions.json"})
+        self.assertEqual(set(self.collect()), {"frames/1/view.png", "index.json", "actions.json", "tool_clocks.json"})
 
     def test_ordinals_and_bounded_selection(self):
         self.log("cells", *([self.row] * 12))
-        self.assertEqual(set(self.collect([])), {"actions.json", "index.json"})
+        self.assertEqual(set(self.collect([])), {"actions.json", "index.json", "tool_clocks.json"})
         self.assertEqual(json.loads(base64.b64decode(self.collect()["index.json"]))["selected"], [1, 6, 12])
         self.assertIn("frames/7/program.py", self.collect([7]))
         for bad in ([0], [True], [13], [1, 1], list(range(1, 8)), "1"):

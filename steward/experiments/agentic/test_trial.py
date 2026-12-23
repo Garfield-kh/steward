@@ -132,7 +132,9 @@ class TestTrial(unittest.TestCase):
             trial.save(d / "port/eval.json", dict(steps=1, success=passed))
             for name, data in {
                 "actor": [
-                    {"type": "tool_call", "tool": "ego_predict"},
+                    {"type": "tool_call", "tool": "ego_predict", "callId": "a"},
+                    {"type": "tool_result", "callId": "a", "status": "completed",
+                     "result": json.dumps({"trialClock": {"physicsSteps": 0}})},
                     {"type": "final", "text": "TASK_COMPLETE"},
                 ],
                 "cells": [{"ok": True, "sam": True}],
@@ -166,6 +168,8 @@ class TestTrial(unittest.TestCase):
         ):
             report = trial.episode("libero", 1, 0, 18000, "fake")
         self.assertEqual(report["engine"], engine)
+        self.assertEqual(report["tool_clocks"]["recorded"], 1)
+        self.assertEqual(trial.read(root / "runs/fake/tool_clocks.json")[0]["trialClock"], {"physicsSteps": 0})
         self.assertEqual(report["success"], passed, report)
         self.assertEqual(report["false_completion"], not passed)
         self.assertEqual(bridge.called, engine == "bridge")

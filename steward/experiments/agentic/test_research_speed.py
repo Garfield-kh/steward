@@ -84,6 +84,7 @@ class Inheritance(TestCase):
         revised = self.resume()
         self.assertEqual(revised.inherited["public_archives"][0]["tag"], fixture.tag)
         self.assertIn(f"evidence/{fixture.tag}/frames/1/f0.npz", revised.ws.list("evidence"))
+        self.assertIn(f"evidence/{fixture.tag}/tool_clocks.json", revised.ws.list("evidence"))
         self.assertIn(MODULE, revised.inherited["inspected"])
         self.assertEqual(revised.inherited["previous_checks"][0]["output"], "control result")
         self.assertEqual(revised.log, [])

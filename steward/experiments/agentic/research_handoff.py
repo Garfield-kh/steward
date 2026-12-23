@@ -10,7 +10,7 @@ from pathlib import Path
 
 from baseline96 import policysha
 from link96 import load, save
-from research_evidence import ASSET, MAX_WIRE, _read, _tag, materialize
+from research_evidence import ASSET, MAX_PAYLOAD, MAX_WIRE, TABLES, _read, _tag, materialize
 from research_workspace import _META, patch_sha256
 
 
@@ -28,12 +28,12 @@ def _carry_bundle(old, work, tag):
         return None
     index = json.loads(raw)
     hashes = index["sha256"]
-    if not isinstance(hashes, dict) or len(hashes) > 25:
+    if not isinstance(hashes, dict) or len(hashes) > MAX_PAYLOAD:
         raise ValueError("Invalid previous public evidence manifest")
     data = {"index.json": base64.b64encode(raw).decode("ascii")}
     left = MAX_WIRE - len(raw)
     for name in hashes:
-        if name != "actions.json" and not ASSET.fullmatch(name):
+        if name not in TABLES and not ASSET.fullmatch(name):
             raise ValueError("Unexpected previous evidence path")
         item = _read(folder / name, left)
         if item is None:

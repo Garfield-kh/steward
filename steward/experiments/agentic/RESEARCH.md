@@ -25,9 +25,16 @@ Verifier 的 `revise` 会把具体意见交回 Evolver，继续用原始样本�
 - DSH、计分器、调度器及容器宿主代码不可改。需要改变 Explorer 工具入参时，用 [research_tool_schema.py](research_tool_schema.py) 允许的声明式 `config/ego_research_tools.json` 增加最多四个可选字段，并在候选的机器人端处理。允许有界字符串、数字和布尔值。既有参数不能覆盖。DSH 进程不加载模型编写的 JavaScript。
 - `fetch` 从已完局、通过版本和样本核验的公开记录提取单元索引、动作记录、程序与结果、经过筛选的相机数据、已有的分割结果和诊断图。每次可选最多六个单元，序号从 1 开始。失败信息只返回筛选后的异常尾行。缺失数据仍标注缺失。
 - `run` 在隔离 CPU 容器里运行模型写的 `scratch/*.py`，可导入当前投影里的机器人模块。可用 `old=parent` 或 `old=frozen` 切换源码。用 `print` 返回数值，写 `/tmp/diagnostic.png` 返回图像。每次重新建立只读源码与指定证据的投影，临时文件不跨容器共享。普通诊断不访问模型、机器人、网络、宿主凭据或评测标签。
-- `replay` 将一段历史单帧 Explorer Python 交给真实的隔离 Python worker，可把程序和输入包来自的单元分开指定。也可以提供自写的 `scratch/*.py` 作为反例。它重放公开感知输入，不恢复跨帧句柄、机器人内部状态或运动。检查返回中的 `cell_ok`，即使原程序复现了报错，回放工具本身也可正常退出。
+- `replay(tag, frames=[N])` 把第 N 次执行的原始源码和该次使用的全部公开帧交给独立的 Python worker。程序可再生成诊断图。可用 `frames=[A,B]` 让 A 的程序读取 B 的输入，或用 `path="scratch/probe.py"` 提交自写反例。这两种操作都不计为原程序复现。重放不执行机器人动作，不重新提交状态写入。
 - 正式候选与冻结对照都通过 [research_runtime.py](research_runtime.py) 以相同容器方式启动。机器人服务经私有套接字和固定路径代理访问公开的传感器、运动、SAM 和可选定位服务。在线 Python 和插件复用宿主代理的独立 CPU worker，容器不挂载 Docker 控制接口或机密环境。任务结果仍由外部端口读取。
 - [research_trace.py](research_trace.py) 记录修改语句的执行。源码候选的变化样本需要两次命中同一修改函数。对于纯删除，冻结对照必须执行过被删的具体语句，而且两次候选都进入了保留下来的对应函数。仅导入模块、仅加载配置、整段函数被删且没有可比执行证据的情形不会因此获得晋升。命中也不能单独说明动作改善由代码造成。
+
+### 如何核对一次 Explorer 调用
+
+1. 调用 `fetch(tag, frames=[N])`。从 `evidence/TAG/index.json` 的 `cells[N-1].tool_seq` 找到 `tool_clocks.json` 中同一 `seq` 的记录。每行对应一次调用，按照发起顺序排列。时钟来自实际回包的顶层 `trialClock`，仅保留剩余秒数、物理步数、步数上限与可选的 `clockTicks`。Python 自己打印的时钟和返回值内的同名键不算。
+2. 仅 `clock_status=recorded` 有读数。`absent` 表示返回了 JSON 但未附时钟，`non_json`、`truncated`、`invalid`、`unpaired` 和 `no_reply` 均不能推断预算。不要用 `stamp`、动作次数或最终步数填充。DSH 摘要截断时，归档器从同一 v4 会话中查找已经追加的工具回复，核验会话 ID、调用 ID、文本前缀，再提取字段。新试验在结束时保存精简版 `tool_clocks.json` 及其摘要，迁移时与 `result.json`、`cells.jsonl` 一起保留。老记录可以从原始日志重新导出。仅有旧版精简包时无法恢复缺失字段。
+3. 打开 `frames/N/program.py`。当前帧是 `f0.npz`，最多四个历史帧保留原顺序和文件名。原始文件逐个核验摘要，缺包时停止重放且不挪动其他帧。读取前检查 `npz.files`。可用 `json.loads(str(f['robot_json']))` 取得该帧的公开关节、夹爪、里程计和末端位姿。`packets` 中的 `present`、`filtered`、`invalid`、`missing` 分别表示保留、筛选、无效和缺失。原程序引用 `native_objects_json` 时只保留 Estimator 的公开物体估计，不提供仿真真值、原始提示词或隐含标签。
+4. 调用 `replay` 后读 `stdout`。先检查 `cell_ok`、`program_sha256`、`input_coverage` 和 `worker_image_match`。再看 `comparison.status`、数值最大绝对误差及可用时的 `view_pixels_match`。原始程序报错时可比对 `original_exception`。原任务还可能在执行 Python 后拒绝写入，故 `original_cell_ok` 与本次 `cell_ok` 可以不同。结果一致只说明该次计算可重现，不能证明执行成功或给候选晋升加分。
 
 ## 启动和恢复
 
@@ -72,7 +79,7 @@ export RSI_STATE_DIR=/absolute/path/to/new-state
 ```bash
 python -B offline_lab.py /path/to/public/r02-evidence.json /path/to/new-offline-lab
 python -B -m unittest discover -s . -p 'test*.py'
-RSI_LIVE_CPU=1 bash boot.sh -m unittest test_research_broker_live test_research_runtime
+RSI_LIVE_CPU=1 bash boot.sh -m unittest test_research_broker_live test_research_runtime test_original_replay test_research_evidence test_research_robot
 ```
 
 最后一条需要 Linux、可用的 Docker 和本地已准备好的 `steward-perception-python:1` 镜像。模拟端口只在本机提供传感器输入，真实运行修改后的 Lite、HTTP 代理、Python 单元和插件。它无法替代 NPU 仿真任务成功率实验。

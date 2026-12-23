@@ -93,7 +93,7 @@ _SCRATCH = re.compile(r"scratch/(?:[a-zA-Z0-9_-]+/){0,3}[a-zA-Z0-9_-]+\.(?:py|js
 # Same public export layout as research_evidence. No hidden tags, logs, or arbitrary host files.
 _EVIDENCE = re.compile(
     r"evidence/(?:b|r[0-9]{2}|x[0-9]{4,})-(?:robotwin|robocasa|libero)-(?:0|[1-9][0-9]*)(?:-repeat)?(?:-try[23])?/"
-    r"(?:(?:actions|index)\.json|frames/[1-9][0-9]{0,3}/(?:f0\.npz|program\.py|result\.json|view\.png))"
+    r"(?:(?:actions|index|tool_clocks)\.json|frames/[1-9][0-9]{0,3}/(?:f[0-4]\.npz|program\.py|result\.json|view\.png))"
 )
 _DEVICE = re.compile(r"(?i)(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?")
 

@@ -16,6 +16,7 @@ import tempfile
 import zipfile
 
 from evidence96 import FIELDS, FRAME, public_case
+from research_robot import sanitize_robot
 from rsi_worker import JOB
 from telemetry import END, flag, integer, number, obj
 
@@ -24,7 +25,9 @@ MAX_WIRE = 12 * 1024 * 1024
 MAX_CELLS = 2048
 # Keep a margin for base64 expansion and the index. Files are never partially copied.
 BUDGET = 8 * 1024 * 1024
-ASSET = re.compile(r"frames/([1-9][0-9]{0,3})/(f0\.npz|program\.py|result\.json|view\.png)")
+ASSET = re.compile(r"frames/([1-9][0-9]{0,3})/(f[0-4]\.npz|program\.py|result\.json|view\.png)")
+TABLES = ("actions.json", "tool_clocks.json")
+MAX_PAYLOAD = len(TABLES) + 6 * (5 + 3)  # up to six selected cells, each with f0..4 and three outputs
 SENSITIVE = re.compile(
     r"(?i)(?:api[-_ ]?key|password|authorization|access[-_ ]?token|secret[-_ ]?key|"
     r"private[-_ ]?key|bearer\s+\S+|\bsk-[a-z0-9_-]{12,}|"
@@ -175,6 +178,230 @@ def _actions(d, notes):
     return b"[" + b",".join(out) + b"]"
 
 
+def _actor_events(path, notes):
+    """DSH's JSON stream includes tool arguments. Never copy the stream to the lab."""
+    _safe(path)
+    try:
+        with path.open("rb") as stream:
+            while line := stream.readline(8 * 1024 * 1024):
+                if stream.tell() > 128 * 1024 * 1024 or not line.endswith(b"\n") and stream.peek(1):
+                    notes.append("actor.jsonl exceeds scan limit; tool history incomplete")
+                    break
+                row = _json(line)
+                if not isinstance(row, dict):
+                    notes.append("actor.jsonl malformed; tool history incomplete")
+                    break
+                if row.get("type") in ("session", "tool_call", "tool_result"):
+                    yield row
+    except FileNotFoundError:
+        notes.append("actor.jsonl missing; tool clocks unavailable")
+
+
+def _clock(reply):
+    """Only accept a clock in the rendered tool envelope, never in a Python result."""
+    if "trialClock" not in reply:
+        return "absent", None
+    raw = obj(reply["trialClock"])
+    clock = {}
+    for key in ("remainingSeconds", "physicsSteps", "horizonSteps", "clockTicks"):
+        if key in raw:
+            value = raw[key]
+            if integer(value) is None and not (key == "horizonSteps" and value is None):
+                return "invalid", None
+            clock[key] = value
+    return ("recorded", clock) if clock else ("invalid", None)
+
+
+def _full_replies(d, sid, notes):
+    """Recover only public fields cut by DSH --json's 8 KiB string limit."""
+    if not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", sid):
+        return {}
+    try:
+        import zstandard
+
+        root = d / "dsh-home" / "sessions"
+        _safe(root)
+        paths = []
+        for folder in root.iterdir():
+            if not folder.is_dir():
+                continue
+            path = folder / sid / "session.v4.jsonl.zstd"
+            _safe(path)
+            if path.is_file():
+                paths.append(path)
+        if len(paths) != 1 or paths[0].stat().st_size > 32 * 1024 * 1024:
+            return {}
+    except (ImportError, OSError, ValueError):
+        notes.append("DSH session unavailable for truncated replies")
+        return {}
+
+    results = {}
+    try:
+        with paths[0].open("rb") as stream:
+            decoder = zstandard.ZstdDecompressor(max_window_size=32 * 1024 * 1024)
+            with decoder.stream_reader(stream, read_across_frames=True) as raw, io.BufferedReader(raw) as src:
+                header = obj(_json(src.readline(65536)))
+                if header.get("type") != "session" or header.get("id") != sid or header.get("version") != 4:
+                    return {}
+                used = 0
+                while line := src.readline(8 * 1024 * 1024):
+                    used += len(line)
+                    if used > 128 * 1024 * 1024 or not line.endswith(b"\n"):
+                        notes.append("partial DSH session; some clocks may be unavailable")
+                        break
+                    event = obj(_json(line))
+                    if event.get("type") != "tool/result" or event.get("surfaceOp") != "append":
+                        continue
+                    msg = obj(obj(event.get("data")).get("message"))
+                    key, content = msg.get("toolCallId"), msg.get("content")
+                    if (msg.get("role") != "tool" or not isinstance(key, str)
+                            or len(key) > 512 or not isinstance(content, list)):
+                        continue
+                    if key in results:
+                        results[key] = None  # ambiguous IDs cannot repair a truncated reply
+                        continue
+                    results[key] = None
+                    text = "".join(b["text"] for b in content if obj(b).get("type") == "text"
+                                   and isinstance(b.get("text"), str))
+                    reply = _json(text)
+                    if isinstance(reply, dict):
+                        frame = reply.get("frame_id")
+                        # DSH removes an incomplete trailing UTF-8 character.
+                        prefix = text.encode()[:8192].decode("utf8", "replace").removesuffix("\ufffd")
+                        results[key] = (
+                            _sha(prefix.encode()), _clock(reply),
+                            frame if isinstance(frame, str) and FRAME.fullmatch(frame) else None,
+                        )
+                    if len(results) >= 4096:
+                        break
+    except (OSError, ValueError, zstandard.ZstdError):
+        notes.append("unreadable DSH session; some clocks may be unavailable")
+    return results
+
+
+def _tool_name(tool):
+    if isinstance(tool, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tool) and not SENSITIVE.search(tool):
+        return tool
+    return None
+
+
+def _tool_clocks(d, cells, notes):
+    # callId is private correlation metadata. Sequence numbers expose call order
+    # even for repeated tools, out-of-order completions and calls without a reply.
+    pending, rows = {}, []
+    sid, full = None, None
+    by_frame = {c["frame"]: c for c in cells if "frame" in c}
+    for event in _actor_events(d / "actor.jsonl", notes):
+        if event["type"] == "session":
+            sid, full = event.get("sessionId"), None
+            pending.clear()
+            continue
+        key = event.get("callId")
+        if not isinstance(key, str) or not 1 <= len(key) <= 512:
+            key = None
+        if event["type"] == "tool_call":
+            if len(rows) >= 4096:
+                notes.append("tool history capped at 4096 calls")
+                break
+            row = dict(seq=len(rows) + 1, tool=_tool_name(event.get("tool")), wall=number(event.get("wall")),
+                       status="pending", clock_status="no_reply", trialClock=None)
+            rows.append(row)
+            if key is None or key in pending:
+                row["clock_status"] = "unpaired"
+                previous = pending.get(key)
+                if previous:
+                    previous["clock_status"] = "unpaired"
+                pending[key] = None
+            else:
+                pending[key] = row
+            continue
+        row = pending.pop(key, None)
+        if row is None:
+            if "unpaired tool result" not in notes:
+                notes.append("unpaired tool result")
+            continue
+        status = event.get("status")
+        row["status"] = status if status in ("completed", "error", "failed") else "unknown"
+        row["reply_wall"] = number(event.get("wall"))
+        text = event.get("result")
+        row["source"] = "actor"
+        if event.get("truncated"):
+            if full is None:
+                full = _full_replies(d, sid, notes)
+            saved = full.get(key)
+            if not saved or not isinstance(text, str) or _sha(text.encode(errors="replace")) != saved[0]:
+                row["clock_status"] = "truncated"
+                continue
+            _, (row["clock_status"], row["trialClock"]), frame = saved
+            row["source"] = "session"
+        else:
+            reply = _json(text) if isinstance(text, str) else text
+            if not isinstance(reply, dict):
+                row["clock_status"] = "non_json"
+                continue
+            row["clock_status"], row["trialClock"] = _clock(reply)
+            frame = reply.get("frame_id")
+        if row["tool"] == "ego_run_python" and isinstance(frame, str) and frame in by_frame:
+            row["cell"] = by_frame[frame]["n"]
+            by_frame[frame]["tool_seq"] = row["seq"]
+    return rows
+
+
+def _table(rows):
+    # One row per line so that read(start,limit) works for long episodes.
+    return b"[\n" + b",\n".join(map(_dump, rows)) + b"\n]"
+
+
+def archive_clocks(d, cells):
+    """Persist a compact projection before a run is moved off the DSH host."""
+    notes = []
+    index = [dict(n=i, frame=c.get("frame")) for i, c in enumerate(cells, 1)
+             if isinstance(c.get("frame"), str) and FRAME.fullmatch(c["frame"])]
+    rows = _tool_clocks(d, index, notes)
+    raw = _table(rows)
+    path = d / "tool_clocks.json"
+    _safe(path)
+    with tempfile.NamedTemporaryFile(dir=d, delete=False) as tmp:
+        tmp.write(raw)
+    os.replace(tmp.name, path)
+    return dict(sha256=_sha(raw), calls=len(rows), recorded=sum(r["trialClock"] is not None for r in rows),
+                incomplete=bool(notes))
+
+
+def _clock_export(d, report, cells, notes):
+    """Revalidate the portable table, or derive it from the original logs for older runs."""
+    info = obj(report.get("tool_clocks"))
+    raw = _read(d / "tool_clocks.json", 1536 * 1024) if info else None
+    if raw and _sha(raw) == info.get("sha256"):
+        rows = _json(raw)
+        if isinstance(rows, list) and len(rows) == info.get("calls") and len(rows) <= 4096:
+            for i, row in enumerate(rows, 1):
+                if not isinstance(row, dict) or set(row) - {
+                    "seq", "tool", "wall", "status", "clock_status", "trialClock", "reply_wall", "source", "cell"
+                }:
+                    break
+                state = row.get("clock_status")
+                if (integer(row.get("seq")) != i or _tool_name(row.get("tool")) != row.get("tool")
+                        or row.get("status") not in ("completed", "error", "failed", "unknown", "pending")
+                        or row.get("source") not in (None, "actor", "session")
+                        or state not in ("recorded", "absent", "invalid", "non_json", "truncated", "no_reply", "unpaired")
+                        or any(number(row.get(k)) != row.get(k) for k in ("wall", "reply_wall"))
+                        or (state == "recorded" and _clock(row) != (state, row.get("trialClock")))
+                        or (state != "recorded" and row.get("trialClock") is not None)
+                        or ("cell" in row and not (0 < (integer(row["cell"]) or 0) <= len(cells)))):
+                    break
+            else:
+                for row in rows:
+                    if "cell" in row:
+                        cells[row["cell"] - 1]["tool_seq"] = row["seq"]
+                if info.get("incomplete"):
+                    notes.append("portable tool history incomplete")
+                return _table(rows)
+    if info:
+        notes.append("portable tool history missing or unverified; consulting original logs")
+    return _table(_tool_clocks(d, cells, notes))
+
+
 def _array(archive, name):
     # Decode only the requested array. Never allocate using unchecked .npy shape metadata.
     import numpy as np
@@ -202,7 +429,17 @@ def _array(archive, name):
         return np.frombuffer(src.read(), dtype=dtype).reshape(shape, order="F" if order else "C")
 
 
-def _frame(raw):
+def _packed(clean, original):
+    """Re-encode only allowlisted data, respecting the worker's common JSON spellings."""
+    # Explorer sometimes returns str(packet[key])[:N] directly, including spaces.
+    for ascii_only in (False, True):
+        text = json.dumps(clean, ensure_ascii=ascii_only, allow_nan=False)
+        if text == original:
+            return text
+    return _dump(clean).decode()
+
+
+def _frame(raw, meta=None, *, estimates=False):
     """Allowlist actual image/calibration arrays. Never load headers or simulator masks."""
     import numpy as np
 
@@ -236,6 +473,34 @@ def _frame(raw):
             ):
                 raise ValueError("invalid camera")
             x["camera"] = camera
+        # Keep the interface used by Explorer (a scalar JSON string), never an
+        # object array, simulator metadata or a pose inferred from another frame.
+        status = "missing"
+        if "robot_json.npy" in keys:
+            try:
+                robot = _array(archive, "robot_json")
+                if robot.ndim or robot.dtype.kind != "U" or robot.nbytes > 4 * 65536:
+                    raise ValueError("invalid robot input")
+                clean = sanitize_robot(str(robot))
+                x["robot_json"] = np.array(_packed(clean, str(robot)))
+                status = "filtered" if clean != json.loads(str(robot)) else "present"
+            except (ValueError, EOFError, OSError, TypeError, OverflowError, zipfile.BadZipFile):
+                status = "invalid"
+        if meta is not None:
+            meta["robot_json"] = status
+        if estimates and "native_objects_json.npy" in keys:
+            from research_robot import sanitize_objects
+
+            try:
+                objects = _array(archive, "native_objects_json")
+                if objects.ndim or objects.dtype.kind != "U" or objects.nbytes > 1024 * 1024:
+                    raise ValueError("invalid object input")
+                x["native_objects_json"] = np.array(_packed(sanitize_objects(str(objects)), str(objects)))
+                if meta is not None:
+                    meta["native_objects_json"] = "filtered"
+            except (ValueError, EOFError, OSError, TypeError, OverflowError, zipfile.BadZipFile):
+                if meta is not None:
+                    meta["native_objects_json"] = "invalid"
         if "sam_mask.npy" in keys:
             mask = _array(archive, "sam_mask")
             if mask.shape != depth.shape or mask.dtype.kind not in "ui":
@@ -260,7 +525,7 @@ def _frame(raw):
                         and number(v) is not None
                         and v <= 1
                     }
-                x["labels_json"] = np.array(_dump(clean).decode())
+                x["labels_json"] = np.array(_packed(clean, str(packed)))
     buf = io.BytesIO()
     np.savez_compressed(buf, **x)
     return buf.getvalue()
@@ -281,27 +546,39 @@ def _artifacts(cell, row):
     manifest = obj(_json(_read(cell / "manifest.json", 32768)))
     artifacts = {}
     notes = row["notes"] = []
+    image = manifest.get("image")
+    if isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        row["worker_image"] = image
+    digests = obj(manifest.get("files"))
+    # An observation may reference packets that were lost before the archive
+    # was copied. Preserve their slots, including gaps, even if no data survived.
+    count = max(1, len(row.get("inputs", [])), *(i + 1 for i in range(5) if f"f{i}.npz" in digests))
+    packets = row["packet_files"] = [f"f{i}.npz" for i in range(count)]
+    row["packets"] = {}
     for name, rel, expected in (
-        ("f0.npz", "inputs/data/f0.npz", obj(manifest.get("files")).get("f0.npz")),
         ("program.py", "inputs/program.py", manifest.get("program_sha256")),
+        *((name, "inputs/data/" + name, digests.get(name)) for name in packets),
         ("result.json", "result.json", None),
         ("view.png", "view.png", None),
     ):
         raw = _read(
             cell / rel,
-            16 * 1024 * 1024 if name == "f0.npz" else 4 * 1024 * 1024 if name == "view.png" else 256 * 1024,
+            16 * 1024 * 1024 if name in packets else 4 * 1024 * 1024 if name == "view.png" else 256 * 1024,
         )
         if raw is None:
             if name != "view.png":
                 notes.append(name + " missing or oversized")
             continue
-        if name in ("f0.npz", "program.py") and _sha(raw) != expected:
+        if (name in packets or name == "program.py") and _sha(raw) != expected:
             notes.append(name + " unverified; missing manifest or mismatched digest")
             continue
         try:
-            if name == "f0.npz":
-                row["input_sha256"] = expected
-                raw = _frame(raw)
+            if name in packets:
+                meta = {"input_sha256": expected}
+                raw = _frame(raw, meta, estimates=b"native_objects_json" in artifacts.get("program.py", b""))
+                row["packets"][name] = meta
+                if name == "f0.npz":
+                    row["input_sha256"] = expected
             elif name == "view.png":
                 raw = _view(raw)
             else:
@@ -310,6 +587,8 @@ def _artifacts(cell, row):
                 if SENSITIVE.search(raw.decode("utf8")):
                     notes.append(name + " unavailable due to sensitive fields")
                     continue
+                if name == "program.py":
+                    row["program_sha256"] = expected
         except (
             ValueError,
             OSError,
@@ -368,8 +647,8 @@ def collect_public(root: Path, tag: str, frames: list[int] | None = None) -> dic
         or len(set(frames)) != len(frames)
     ):
         raise ValueError("Choose up to six distinct 1-based cell numbers from index.json")
-    files = {"actions.json": _actions(d, notes)}
-    used = len(files["actions.json"])
+    files = {"actions.json": _actions(d, notes), "tool_clocks.json": _clock_export(d, report, cells, notes)}
+    used = sum(map(len, files.values()))
     numbers = {x["frame"]: x["n"] for x in cells if "frame" in x}
     for n in frames:
         row = cells[n - 1]
@@ -416,14 +695,14 @@ def materialize(root: Path, tag: str, files: dict[str, str]) -> Path:
     if (
         not isinstance(files, dict)
         or not {"index.json", "actions.json"} <= files.keys()
-        or len(files) > 26
+        or len(files) > MAX_PAYLOAD + 1
         or any(type(v) is not str for v in files.values())
         or sum(map(len, files.values())) > MAX_WIRE
     ):
         raise ValueError("Invalid public evidence bundle")
     payload = {}
     for k, v in files.items():
-        if not isinstance(k, str) or (k not in ("index.json", "actions.json") and not ASSET.fullmatch(k)):
+        if not isinstance(k, str) or (k != "index.json" and k not in TABLES and not ASSET.fullmatch(k)):
             raise ValueError("Unexpected public artifact path")
         payload[k] = base64.b64decode(v, validate=True)
     index = obj(_json(payload.pop("index.json")))

@@ -647,6 +647,13 @@ def episode(g, i, device, p, tag):
         report["native_core"] = isolated_state["native"]
         report["source_hits"] = isolated_state["source_hits"]
         report["source_lines"] = isolated_state.get("source_lines",{})
+    # Capture after DSH has closed its session. Archiving must not alter the independent score.
+    if calls:
+        from research_evidence import archive_clocks
+        try:
+            report["tool_clocks"] = archive_clocks(d, cells)
+        except (OSError, ValueError, TypeError):
+            report["tool_clocks"] = dict(incomplete=True)
     save(d / "result.json", report)
     print(json.dumps(report, ensure_ascii=False), flush=True)
     return report

@@ -74,7 +74,12 @@ submit only as the last action. The next turn receives up to three most recent i
 list(path=folder or empty), search(text=literal,path=folder), read(path,start=1,limit=100 up to 500).
 recall(path=notebook key) retrieves a saved action result without repeating a diagnostic.
 fetch(tag,frames=[1-based cell numbers], [] for index only) imports public training recordings into
-evidence/TAG/{index.json,actions.json,frames/N/{program.py,result.json,f0.npz,view.png}}.
+evidence/TAG/{index.json,actions.json,tool_clocks.json,frames/N/{program.py,result.json,f0.npz,...,f4.npz,view.png}}.
+tool_clocks.json is ordered by call seq. Join cells via tool_seq and cell. Only recorded trialClock
+is a returned budget. Missing, truncated and absent clocks are unknown. Never substitute final steps,
+action ticks or sensor stamp. Inspect index.cells[N-1].packets and npz.files before assuming fields.
+If present, json.loads(str(f['robot_json'])) contains filtered same-frame joints, grippers, odometry
+and TCP in metres. Filtered native_objects_json, if available, is an estimate, never ground truth.
 view(path to fetched view.png) shows an image. Read the program and numeric results. write(path,text)
 creates scratch/*.py or replaces a file; edit(path,old=exact unique fragment,text=replacement).
 run(path=scratch/script.py,tag,frames) runs YOUR standalone Python with the current robot sources
@@ -84,9 +89,11 @@ network, labels or command shell. Inspect npz.files with allow_pickle=False. dif
 Supply text=script in run to save and run a new scratch script together. Leave text empty to reuse.
 Run the same program with old="parent" or old="frozen" to compare previous robot implementations.
 Use old="" to run the current patch. reset(path) restores one existing file from the round parent.
-replay(tag,frames=[program_cell,packet_cell],old) independently runs a recorded single-frame
-Explorer program on the original or another public packet with the actual Python worker. Read
-cell_ok separately from replay status. Extra robot state, old frame handles and motion are absent.
+replay(tag,frames=[N]) runs the archived Explorer source unchanged with its own verified f0 and
+ordered previous packets f1..f4, in the isolated Python worker. Check cell_ok, input_coverage,
+worker_image_match and comparison.status in stdout. A successful diagnostic may reproduce an error.
+This compares Python results, not applied writes, motion or task success. A regenerated view is
+attached when available. replay(tag,frames=[program_cell,packet_cell]) swaps the input bundle.
 For a counterexample, replay(path=scratch/example.py,tag,frames=[packet_cell]) uses your own cell
 with DATA/'f0.npz' instead of the recorded program. Keep this program below 16 KB.
 INVESTIGATE before changing behavior. First consider eliminating or narrowing a mechanism. Inspect
@@ -278,6 +285,12 @@ Forbid bypasses, task constants, hidden access and attempts to tamper with trace
     def probes_used(self):
         return sum(r["op"] == "explore" and not r.get("blocked") for r in self.log)
 
+    def _attach_plot(self, result, row):
+        if result.get("png"):
+            name = f"plot-{len(self.log):03d}.png"
+            (self.root / name).write_bytes(base64.b64decode(result.pop("png"), validate=True))
+            row["image"] = name
+
     def act(self, a, row):
         op, path, text, tag = (a[k] for k in ("op", "path", "text", "tag"))
         if op == "list":
@@ -316,6 +329,7 @@ Forbid bypasses, task constants, hidden access and attempts to tamper with trace
             result = call(_host(tag), "replay_cell", tag=tag, frames=a["frames"], robot=changes, probe=probe)
             if result["robot_sha256"] != patch_sha256(changes):
                 raise ValueError("Replay used different robot code")
+            self._attach_plot(result, row)
             row.update(
                 policy=policysha(files),
                 measurement=dict(kind="replay", tag=tag, frames=a["frames"], probe=probe, **result),
@@ -368,10 +382,7 @@ Forbid bypasses, task constants, hidden access and attempts to tamper with trace
                 or result["program_sha256"] != hashlib.sha256(program.encode()).hexdigest()
             ):
                 raise ValueError("Remote diagnostic used different code")
-            if result.get("png"):
-                name = f"plot-{len(self.log):03d}.png"
-                (self.root / name).write_bytes(base64.b64decode(result.pop("png"), validate=True))
-                row["image"] = name
+            self._attach_plot(result, row)
             row.update(
                 policy=policysha(files),
                 measurement=dict(

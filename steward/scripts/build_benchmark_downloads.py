@@ -165,12 +165,20 @@ def build(output):
             paths = {Path(PORTS, f) for f in ("run_smoke.sh", "planar_bridge.py", "libero_port.py",
                      "renderer_factory.py", "render_sidecar.py", "sapien3_renderer.py", "calvin_renderer.py",
                      name.replace("-", "_") + "_port.py")}
+        if name == "libero-pro":
+            # The published corrections replace scene descriptions and initial states in pairs.
+            package = Path("sources/LIBERO-PRO/liberopro/liberopro")
+            paths.update(package.glob("bddl_files/*/*.bddl"))
+            paths.update(package.glob("init_files/*/*.pruned_init"))
         if name == "calvin":
             paths.add(Path("assets/calvin/jobs.json"))
         if name in ("maniskill3", "robotwin"):
             paths.update(p for p in Path("config", name).rglob("*") if p.is_file())
         if "STEWARD_PROFILE_PATH" in spec["env"] and name != "maniskill3":
-            for body in {spec["body"], *spec.get("suite_bodies", {}).values()}:
+            bodies = {spec["body"], *spec.get("suite_bodies", {}).values()}
+            if name in ("libero", "libero-plus", "libero-pro"):
+                bodies.update(("libero-mounted-panda-living-room", "libero-mounted-panda-study"))
+            for body in bodies:
                 paths.add(Path("adapters/embodiments/generated", body + ".yaml"))
         for path in paths:
             groups[name][str(path)] = [str(path), sha(path)]

@@ -214,6 +214,8 @@ V2.1 keeps the v2 training and validation tasks and changes only the LIBERO test
 
 The 350 LIBERO tests measure robustness to changes in familiar tasks. Base tasks can overlap with training. Indices 0–149 cover all 150 LIBERO-PRO variants. Indices 150–349 cover 200 fixed LIBERO-Plus variants, 50 each from Spatial, Object, Goal and Long. Select `libero-pro` or `libero-plus` in the console or CLI to use zero-based indices within that subset. For example, LIBERO index 150 is Plus index 0. The two subsets count once in the total.
 
+The shared 910B catalog provides `bin/steward-libero` for listing and testing scenes. The adapters use `envs/libero/bin/python` when their own entry is missing. PRO reads its object models and initial states from LIBERO-PRO. The CLI and console select the camera mount for each arena, including the living room and study. To check both cameras and an arm command without calling a model, use `--bench-mode smoke`.
+
 ```sh
 steward benchmark list --split-version v2.1 --split test --benchmark libero
 steward up --scenario bench:libero --split-version v2.1 --split test --index 150 --bench-mode agent

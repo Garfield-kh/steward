@@ -2,6 +2,7 @@
 
 from collections import Counter
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -98,3 +99,73 @@ def test_damaged_v21_never_silently_reverts_to_v2(tmp_path, published_scenes):
     (tmp_path / cdn.SPLIT_PATHS["v2"]).write_bytes(b"{}")
     with pytest.raises(cdn.DownloadError, match="SHA-256 mismatch"):
         benchmark._select(tmp_path, published_scenes, "test", "libero")
+
+
+def test_v21_camera_mounts_follow_the_arena_without_overriding_custom_bodies(tmp_path, published_scenes):
+    rows = benchmark._select(tmp_path, published_scenes, "test", "libero")
+    panda = "libero-mounted-panda"
+    suites = {r["params"]["suite"] for r in rows}
+    spec = dict(body=panda, suite_bodies={s: panda + "-floor" for s in suites if s.startswith("libero_object")})
+    bodies = [benchmark.episode_body(tmp_path, spec, row) for row in rows]
+    assert Counter(bodies) == {panda: 198, panda + "-floor": 90, panda + "-living-room": 52, panda + "-study": 10}
+    assert bodies[0] == bodies[300] == panda + "-living-room"
+    assert bodies[5] == bodies[317] == panda + "-study"
+    assert benchmark.episode_body(tmp_path, {"body": "custom"}, rows[0]) == "custom"
+    assert benchmark.episode_body(tmp_path, spec, {"params": rows[0]["params"]}) == panda
+
+
+@pytest.mark.parametrize("room", ["living-room", "study"])
+def test_room_profile_is_available_on_an_older_mount(tmp_path, room):
+    body = "libero-mounted-panda-" + room
+    spec = {"python": "python", "port": ["{python}"], "env": {"STEWARD_PROFILE_PATH": "{root}/{body}.yaml"}}
+    _, env = benchmark._command(tmp_path, spec, {}, body, 1234, tmp_path, "native")
+    profile = json.loads(Path(env["STEWARD_PROFILE_PATH"]).read_bytes())
+    assert profile["id"] == body
+    assert any(c["model"] == "agentview" for c in profile["cameras"])
+    mounted = tmp_path / (body + ".yaml")
+    mounted.write_text(json.dumps(profile), encoding="utf-8")
+    _, env = benchmark._command(tmp_path, spec, {}, body, 1234, tmp_path, "native")
+    assert Path(env["STEWARD_PROFILE_PATH"]) == mounted
+
+
+@pytest.mark.parametrize("name", ["libero-pro", "libero-plus"])
+def test_libero_uses_shared_python_only_if_standard_entry_is_missing(tmp_path, name):
+    scenes = tmp_path / "scenarios"
+    scenes.mkdir()
+    entry = f"envs/{name}/bin/python"
+    common = "envs/libero/bin/python"
+    args = SimpleNamespace(bench_root=tmp_path, split=None)
+
+    def choose(path):
+        (scenes / "libero.toml").write_text(f"""version = 1
+[scene.{name}]
+body = "libero-mounted-panda"
+python = "{path}"
+port = ["port"]
+smoke = ["smoke"]
+""", encoding="utf-8")
+        return benchmark._catalog(args)[1][name]["python"]
+
+    assert choose(entry) == entry
+    (tmp_path / common).parent.mkdir(parents=True)
+    (tmp_path / common).touch()
+    assert choose(entry) == common
+    assert choose("custom/bin/python") == "custom/bin/python"
+    (tmp_path / entry).parent.mkdir(parents=True)
+    (tmp_path / entry).touch()
+    assert choose(entry) == entry
+
+
+def test_base_suite_uses_installed_task_order_for_cli_and_console(tmp_path):
+    spec = {"body": "libero-mounted-panda"}
+    params = {"suite": "libero_90", "task-id": "1"}
+    path = tmp_path / "sources/LIBERO-master/libero/libero/benchmark/libero_suite_task_map.py"
+    path.parent.mkdir(parents=True)
+    path.write_text('libero_task_map = {"libero_90": ["KITCHEN_SCENE1", "STUDY_SCENE2"]}', encoding="utf-8")
+    for selector in ({"name": "libero"}, {"scenario": "bench:libero"}):
+        entry = dict(selector, params=params)
+        assert benchmark.episode_body(tmp_path, spec, entry) == "libero-mounted-panda-study"
+    assert benchmark.episode_body(tmp_path, spec, dict(name="libero-plus", params=params)) == spec["body"]
+    path.write_text("libero_task_map = build_tasks()", encoding="utf-8")
+    with pytest.raises(benchmark.BenchmarkError, match="camera mount"):
+        benchmark.episode_body(tmp_path, spec, entry)

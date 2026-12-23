@@ -188,7 +188,7 @@ class BenchmarkConsole:
         if missing := benchmark._missing(root, spec):
             raise HttpError(409, "资源不完整：" + ", ".join(missing))
         params = entry["params"]
-        body = spec.get("suite_bodies", {}).get(params.get("suite"), spec["body"])
+        body = benchmark.episode_body(root, spec, entry)
         port = benchmark._free_port()
         runs = self.root / "batches" / "benchmarks"
         runs.mkdir(parents=True, exist_ok=True)

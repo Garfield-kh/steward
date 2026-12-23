@@ -214,6 +214,8 @@ v2.1 保留 v2 的训练集和验证集，仅调整 LIBERO 测试集。RoboCasa 
 
 LIBERO 的 350 项测试衡量熟悉任务在不同干扰下的鲁棒性，基础任务可能与训练集重合。编号 0–149 包含 LIBERO-PRO 全部 150 项，编号 150–349 包含 LIBERO-Plus 固定的 200 项，分别从空间关系、物体、目标和长程任务中各选 50 项。在控制台或命令行单独选择 `libero-pro` 或 `libero-plus` 时，子集内编号从 0 开始。例如，LIBERO 第 150 号对应 Plus 第 0 号。汇总时每项只计一次。
 
+910B 共享目录提供 `bin/steward-libero`，可直接列出和检查场景。适配器缺少独立的 Python 入口时使用 `envs/libero/bin/python`。PRO 从 LIBERO-PRO 读取物体模型和初态。命令行和控制台按场地选择相机安装位置，覆盖客厅和书房。使用 `--bench-mode smoke` 可检查双相机和机械臂动作，无需调用模型。
+
 ```sh
 steward benchmark list --split-version v2.1 --split test --benchmark libero
 steward up --scenario bench:libero --split-version v2.1 --split test --index 150 --bench-mode agent

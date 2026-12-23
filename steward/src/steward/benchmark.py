@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -110,6 +111,10 @@ def _catalog(args):
                 raise BenchmarkError(f"{file} scene {name} overrides a managed environment variable")
             if cache:
                 cache.portable(name, spec)
+            if name in ("libero-pro", "libero-plus") and spec["python"] == f"envs/{name}/bin/python":
+                common = "envs/libero/bin/python"
+                if not (root / spec["python"]).exists() and (root / common).is_file():
+                    spec["python"] = common
             scenes[name] = spec
     if not scenes:
         raise BenchmarkError(f"install a scenario manifest under {root / 'scenarios'}")
@@ -448,6 +453,45 @@ def _drive_agent(proc, out, api, config, stop=None, on_chat=None):
     return {"status": "passed" if score["success"] else "incomplete", "sessionId": session, "eval": score}
 
 
+_LIBERO_ROOMS = {"LIVING_ROOM_SCENE": "libero-mounted-panda-living-room",
+                 "STUDY_SCENE": "libero-mounted-panda-study"}
+
+
+def _libero_task_name(root, entry):
+    """Read the base suite's ordered task names without importing simulator code into Steward."""
+    if "liberoIndex" in entry:
+        return entry["taskName"]
+    params = entry["params"]
+    name = entry.get("name") or entry.get("scenario", "").removeprefix("bench:")
+    if name != "libero" or params.get("suite") not in ("libero_10", "libero_90"):
+        return ""
+    path = root / "sources/LIBERO-master/libero/libero/benchmark/libero_suite_task_map.py"
+    if not path.is_file():
+        return ""
+    try:
+        module = ast.parse(path.read_bytes(), filename=str(path))
+        for node in module.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "libero_task_map"
+                                                    for t in node.targets):
+                task = ast.literal_eval(node.value)[params["suite"]][int(params["task-id"])]
+                if isinstance(task, str):
+                    return task
+        raise ValueError("missing literal task name")
+    except (SyntaxError, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise BenchmarkError(f"cannot resolve LIBERO camera mount from {path} for {params}") from exc
+
+
+def episode_body(root, spec, entry):
+    """Select the camera mount for the arena while respecting explicit suite profiles."""
+    body = spec.get("suite_bodies", {}).get(entry["params"].get("suite"), spec["body"])
+    if body == "libero-mounted-panda":
+        task = _libero_task_name(root, entry)
+        for prefix, profile in _LIBERO_ROOMS.items():
+            if task.startswith(prefix):
+                return profile
+    return body
+
+
 def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     """Resolve a port or a POSIX smoke script using the same isolated environment on both entry points."""
     interpreter = str(root / spec["python"])
@@ -462,6 +506,10 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
         command = [arg.format_map(values) for arg in spec["smoke" if smoke else "port"]]
     except (KeyError, IndexError, AttributeError) as exc:
         raise BenchmarkError(f"invalid manifest placeholder {exc}") from exc
+    if body in _LIBERO_ROOMS.values() and not Path(env.get("STEWARD_PROFILE_PATH", "")).is_file():
+        from steward.assets.generated import GENERATED_DIR
+
+        env["STEWARD_PROFILE_PATH"] = str(GENERATED_DIR / f"{body}.yaml")
     if spec.get("native"):
         from steward.windows_benchmark import command as native_command
         command = native_command(spec["native"], command)
@@ -484,7 +532,7 @@ def check_libero_test(entry, score):
 
 def _episode(args, root, spec, out, result):
     mode, params = result["mode"], result["params"]
-    body = spec.get("suite_bodies", {}).get(params.get("suite"), spec["body"])
+    body = episode_body(root, spec, result)
     result["body"] = body
     if mode in ("agent", "ego"):
         from steward.embodiments import EMBODIMENTS

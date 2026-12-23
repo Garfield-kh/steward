@@ -345,7 +345,6 @@ class HybridNpuRenderer:
             }
         )
         hybrid_rgb = np.ndarray((h, w, 3), np.uint8, block.buf, 0).copy()
-        hybrid_depth = np.ndarray((h, w), np.float32, block.buf, pixels * 3).copy()
         self.last_timing = {
             "mesh": mesh_timing,
             "gs_load": load_timing,
@@ -354,7 +353,7 @@ class HybridNpuRenderer:
             "gs_cover": reply.get("gs_cover"),
             "total_s": time.perf_counter() - started,
         }
-        return hybrid_rgb, hybrid_depth, seg
+        return hybrid_rgb, depth, seg
 
     def close(self) -> None:
         self._closed = True

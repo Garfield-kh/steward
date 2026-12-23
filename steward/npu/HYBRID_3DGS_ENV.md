@@ -104,7 +104,7 @@ export STEWARD_HYBRID_MANIFEST=/path/to/hybrid_manifest.json
 python -m steward_npu.renderer_hybrid <steward args>
 ```
 
-混合渲染的 RGB 会隐藏已绑定 3DGS 的道具 mesh，再合成 3DGS 外观。相机深度保留这些道具的 mesh；hybrid RGB 取自 3DGS 的像素写入 3DGS 深度，其余像素保持 mesh 深度。
+混合渲染的 RGB 会隐藏已绑定 3DGS 的道具 mesh，再合成 3DGS 外观。相机深度使用完整场景的 mesh 深度，包含这些绑定道具。
 
 离线混合渲染验证入口（位于 `steward/` 目录）：
 

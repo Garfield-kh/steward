@@ -155,22 +155,6 @@ class CompositeTests(unittest.TestCase):
         self.assertAlmostEqual(report["scale"], 1.1, places=4)
         self.assertAlmostEqual(report["bias"], 0.05, places=4)
 
-    def test_fuse_hybrid_depth_replaces_composited_pixels_and_keeps_mesh_fallback(self):
-        mesh_depth = np.full((4, 4), 2.0, dtype=np.float32)
-        mesh_depth[1, 1] = 0.8  # bound prop mesh still present as fallback
-        gs_depth = np.full((4, 4), 0.0, dtype=np.float32)
-        gs_depth[0, 0] = 0.75
-        gs_depth[1, 1] = 0.0  # hole: keep mesh prop depth
-        mask = np.zeros((4, 4), dtype=np.float32)
-        mask[0, 0] = 1.0
-        mask[1, 1] = 1.0
-        fused = composite.fuse_hybrid_depth(mesh_depth, gs_depth, mask)
-        self.assertAlmostEqual(float(fused[0, 0]), 0.75)
-        self.assertAlmostEqual(float(fused[1, 1]), 0.8)
-        self.assertAlmostEqual(float(fused[3, 3]), 2.0)
-        kept = composite.fuse_hybrid_depth(mesh_depth, None, mask)
-        np.testing.assert_array_equal(kept, mesh_depth)
-
 
 class BindingsTests(unittest.TestCase):
     def test_manifest_binding_and_geom_hiding_restores_groups(self):
@@ -228,7 +212,6 @@ class HybridAdapterTests(unittest.TestCase):
             mesh_rgb = np.full((h, w, 3), 40, dtype=np.uint8)
             hidden_depth = np.full((h, w), 2.4, dtype=np.float32)
             mesh_depth = np.full((h, w), 1.25, dtype=np.float32)
-            fused_depth = np.full((h, w), 0.9, dtype=np.float32)
             mesh_seg = np.full((h, w, 2), 3, dtype=np.int32)
             seen_groups: list[int] = []
 
@@ -252,7 +235,6 @@ class HybridAdapterTests(unittest.TestCase):
                             buf_depth = np.ndarray((h, w), np.float32, shm.buf, h * w * 3)
                             np.testing.assert_array_equal(buf_depth, mesh_depth)
                             buf_rgb[:] = 200  # simulated 3DGS composited appearance
-                            buf_depth[:] = fused_depth
                         finally:
                             shm.close()
                         return {"ok": True, "timing": {"total_s": 0.01}, "calibration": {}, "gs_cover": 0.5}
@@ -274,7 +256,7 @@ class HybridAdapterTests(unittest.TestCase):
             self.assertEqual(int(model.geom_group[1]), 0)  # restored after render
             self.assertEqual([c["op"] for c in calls], ["load", "composite"])
             self.assertEqual(int(out_rgb[0, 0, 0]), 200)
-            np.testing.assert_array_equal(out_depth, fused_depth)
+            np.testing.assert_array_equal(out_depth, mesh_depth)
             np.testing.assert_array_equal(out_seg, mesh_seg)
 
     def test_mujoco_mesh_backend_keeps_bound_prop_depth(self):

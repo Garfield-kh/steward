@@ -26,6 +26,20 @@ bash sam/serve.sh stop 0
 
 The [launcher](trial.py) takes a benchmark, split index, physical device, first port and unique tag. Each episode has its own directory, a 1,800-second model budget and a physical step limit.
 
+## Run a three-role RSI campaign
+
+Explorer runs tasks and writes online Python. Evolver studies failures and proposes changes. Verifier checks whether each change addresses the cause and transfers to other tasks. The [controller](campaign96.py) compares candidates against a fixed baseline and checks the evidence before promotion.
+
+Use a separate controller state directory and two isolated Linux copies of the same source for the [workers](lane.py), one for `robotwin` and one for `kitchen`. Keep these settings local to the campaign. They leave Steward's default engine unchanged.
+
+| Mode | Settings on the controller and both workers | What Evolver can change |
+| --- | --- | --- |
+| Bridge | `STEWARD_EGO_ENGINE=bridge` | Guidance, shared Python functions and plugin components |
+| Bidirectional Lite | `STEWARD_EGO_ENGINE=universal_lite` and `RSI_LITE_BIDIRECTIONAL=1`, with legacy skills off | Evolver first checks whether removing or narrowing a behavior would help. Set `RSI_NATIVE_CORE=1` to include native estimation, planning and execution rules. |
+| Lite research | Add `RSI_NATIVE_CORE=1` and `RSI_RESEARCH=1` to the bidirectional Lite settings | Evolver can replay public RGB-D recordings, run diagnostics, edit permitted Steward source files and revise a returned draft in the same round. |
+
+Follow the [RSI setup and promotion guide](RSI.md) for worker and SSH configuration. For Lite, apply the settings above before staging the workers. See the [research guide in Chinese](RESEARCH.md) for isolation, checkpoints and recovery. Once both workers are ready, run `python -B campaign96.py` from this directory on the controller. To rehearse on recorded public evidence without scheduling episodes or promoting a candidate, use [the offline lab](offline_lab.py).
+
 ## Review results
 
 * In `runs/<tag>/result.json`, `official_success` comes from the independent port. The `success` field also requires valid run evidence, a successful SAM Python cell and recorded calls to `on_estimate`, `on_plan` and `on_motion`. A clean process exit alone cannot establish success. Custom NPU rendering results do not qualify for official leaderboards.

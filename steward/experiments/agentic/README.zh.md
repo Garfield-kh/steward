@@ -26,6 +26,20 @@ bash sam/serve.sh stop 0
 
 [统一入口](trial.py) 的五个参数依次是基准名称、分集内索引、物理卡号、起始端口和本局唯一标签。单局模型时间上限为 1,800 秒，并受端口物理步数限制。每局创建独立目录。
 
+## 运行三角色 RSI 迭代
+
+Explorer 执行任务并在线编写 Python。Evolver 分析失败原因，提出修改。Verifier 检查修改能否解决原问题、能否迁移到其他任务。[控制器](campaign96.py) 将候选版本与固定基线配对比较，核验证据后决定是否晋升。
+
+为控制器单独建立状态目录。两个 [工作进程](lane.py) 分别使用同一版源码的独立 Linux 副本，一个负责 `robotwin`，另一个负责 `kitchen`。以下设置只用于本批实验，不影响 Steward 的默认引擎。
+
+| 模式 | 控制器和两个工作进程的配置 | Evolver 可修改的内容 |
+| --- | --- | --- |
+| Bridge | `STEWARD_EGO_ENGINE=bridge` | 任务指导、共享 Python 函数和插件组件 |
+| 双向演化 Lite | 设置 `STEWARD_EGO_ENGINE=universal_lite` 和 `RSI_LITE_BIDIRECTIONAL=1`，关闭旧版技能 | Evolver 先检查能否删去某种行为或缩小其适用范围。设置 `RSI_NATIVE_CORE=1` 可纳入原生估计、规划和执行规则。 |
+| Lite 研究 | 在双向演化 Lite 的基础上开启 `RSI_NATIVE_CORE=1` 和 `RSI_RESEARCH=1` | Evolver 可重放公开 RGB-D 记录、运行诊断、修改允许编辑的 Steward 源码，并在同一轮继续修改退回的草稿。 |
+
+按 [RSI 部署与晋升说明](RSI.md) 配置工作进程和 SSH。使用 Lite 时先应用上表设置，再初始化工作进程。隔离、断点和恢复方法见 [研究模式说明](RESEARCH.md)。两个工作进程就绪后，在控制器的本目录运行 `python -B campaign96.py`。要使用公开历史记录演练，可运行 [离线研究入口](offline_lab.py)，不会派发新任务或晋升候选。
+
 ## 验收与复核
 
 * 每局结果见 `runs/<tag>/result.json`。`official_success` 来自独立仿真端口。`success` 还要求存在有效运行证据、一次成功的带 SAM 的 Python 调用，以及 `on_estimate`、`on_plan` 和 `on_motion` 的调用记录。进程正常退出并不代表任务成功。使用自定义 NPU 渲染的实验不作为官方榜单结果。

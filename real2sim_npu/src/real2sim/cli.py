@@ -3,13 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-import mujoco as mj
-import numpy as np
+
+def _prepare_headless_gl() -> None:
+    """Configure headless OSMesa rendering before the first MuJoCo import on Linux."""
+    if sys.platform == "linux" and not os.environ.get("MUJOCO_GL"):
+        for candidate in (
+            "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+            "/usr/lib/aarch64-linux-gnu/libstdc++.so.6",
+        ):
+            if os.path.isfile(candidate):
+                try:
+                    ctypes.CDLL(candidate, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+                break
+        os.environ["MUJOCO_GL"] = "osmesa"
+
+
+_prepare_headless_gl()
+
+import mujoco as mj  # noqa: E402
+import numpy as np  # noqa: E402
 
 from real2sim.control.embodiment_ik import detect_embodiment, load_embodiment_controller
 from real2sim.pipeline.run_e2e import (
@@ -98,6 +119,18 @@ def main() -> int:
     p_pre = sub.add_parser("preflight", help="Check NPU perception services (SAM3 + Foundation 7450)")
     p_pre.add_argument("mode", nargs="?", default="existing", choices=("existing", "assets", "foundation", "sam3"))
 
+    p_lite = sub.add_parser("serve-lite", help="Serve a Real2Sim MuJoCo scene over the Steward Universal Lite HTTP RobotPort")
+    p_lite.add_argument("--scene-xml", type=Path, required=True)
+    p_lite.add_argument("--out", type=Path, required=True)
+    p_lite.add_argument("--host", default="127.0.0.1")
+    p_lite.add_argument("--port", type=int, default=0)
+    p_lite.add_argument("--group", default="auto", choices=("auto", "robocasa", "libero", "robotwin"))
+    p_lite.add_argument("--vision-json", type=Path, default=None)
+    p_lite.add_argument("--instruction", default="")
+    p_lite.add_argument("--horizon-steps", type=int, default=8000)
+    p_lite.add_argument("--write-profile-dir", type=Path, default=None)
+    p_lite.add_argument("--slug", default=None)
+
     args = ap.parse_args()
     if args.cmd == "inspect":
         return cmd_inspect(args.scene_xml, args.keyframe)
@@ -164,6 +197,25 @@ def main() -> int:
     if args.cmd == "preflight":
         pre = resolve_support_dir("services") / "preflight.py"
         return subprocess.run([sys.executable, "-B", str(pre), args.mode], check=False).returncode
+    if args.cmd == "serve-lite":
+        from real2sim.control.universal_lite_bridge import main as bridge_main
+        argv = [
+            "--scene-xml", str(args.scene_xml),
+            "--out", str(args.out),
+            "--host", str(args.host),
+            "--port", str(args.port),
+            "--group", str(args.group),
+            "--horizon-steps", str(args.horizon_steps),
+        ]
+        if args.vision_json is not None:
+            argv.extend(["--vision-json", str(args.vision_json)])
+        if args.instruction:
+            argv.extend(["--instruction", str(args.instruction)])
+        if args.write_profile_dir is not None:
+            argv.extend(["--write-profile-dir", str(args.write_profile_dir)])
+        if args.slug:
+            argv.extend(["--slug", str(args.slug)])
+        return int(bridge_main(argv) or 0)
     return 1
 
 

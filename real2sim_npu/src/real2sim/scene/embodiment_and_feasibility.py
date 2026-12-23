@@ -32,10 +32,10 @@ TASK_SUPPORT_PROTECT_TOKENS = ("support", "shelf", "rack", "tray", "plate", "bin
 
 @dataclass
 class RobotSpec:
-    embodiment: str  # unitree_g1 | franka_panda | agilex_piper | aloha | tabletop_arm | none
+    embodiment: str  # unitree_g1 | mobile_dual_arm | mobile_single_arm | franka_panda | agilex_piper | aloha | tabletop_arm | none
     hand_type: str  # dex1 | dex3 | tabletop_parallel | dual_parallel | none | unknown
     arm_count: int
-    base_mode: str  # free_base_biped | fixed_tabletop | none
+    base_mode: str  # free_base_biped | wheeled_mobile_base | fixed_tabletop | none
     prefix: str
     root_body_id: int
     root_body_name: str
@@ -50,6 +50,8 @@ class RobotSpec:
     fingertip_geom_ids: dict[str, list[int]] = field(default_factory=dict)
     robot_body_ids: list[int] = field(default_factory=list)
     free_object_bodies: list[dict[str, Any]] = field(default_factory=list)
+    base_actuator_ids: list[int] = field(default_factory=list)
+    torso_actuator_ids: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -352,8 +354,33 @@ def discover_robot_spec(m: mj.MjModel, d: mj.MjData, *, keyframe: str | None = N
             free_object_bodies=_list_free_objects(m, d, robot_bodies),
         )
 
-    # 2. Fixed tabletop arm(s) — strictly actuated kinematic chains (>=4 actuated non-mechanism joints)
-    actuated_jids = {jid for a in range(m.nu) if (jid := _actuator_joint_id(m, a)) is not None}
+    # 2. Detect wheeled planar mobile base (x, y, yaw + optional torso lift) before tabletop arms
+    from real2sim.control.embodiment_ik.base import detect_planar_mobile_base
+
+    conveyor_aids = [
+        a for a in range(m.nu)
+        if any(k in (mj.mj_id2name(m, mj.mjtObj.mjOBJ_ACTUATOR, a) or "").lower() for k in ("belt", "conv", "roller"))
+    ]
+    mobile_info = detect_planar_mobile_base(m, conveyor_aids)
+    base_aids: list[int] = []
+    torso_aids: list[int] = []
+    non_arm_non_hand_jids: set[int] = set()
+    mobile_base_bid: int | None = None
+    if mobile_info is not None:
+        base_aids = [int(mobile_info["base_x_aid"]), int(mobile_info["base_y_aid"]), int(mobile_info["base_yaw_aid"])]
+        if mobile_info["lift_aid"] is not None:
+            torso_aids = [int(mobile_info["lift_aid"])]
+        for aid in base_aids + torso_aids:
+            jid = _actuator_joint_id(m, aid)
+            if jid is not None:
+                non_arm_non_hand_jids.add(jid)
+        mobile_base_bid = int(mobile_info["base_root_bid"])
+
+    # 3. Actuated arm chains (>=4 actuated non-mechanism, non-base, non-torso joints)
+    actuated_jids = {
+        jid for a in range(m.nu)
+        if (jid := _actuator_joint_id(m, a)) is not None and jid not in non_arm_non_hand_jids
+    }
     arm_roots = _discover_actuated_arm_subtrees(m, body_names, actuated_jids)
 
     if not arm_roots:
@@ -376,6 +403,8 @@ def discover_robot_spec(m: mj.MjModel, d: mj.MjData, *, keyframe: str | None = N
         )
 
     robot_bodies: set[int] = set()
+    if mobile_base_bid is not None and mobile_base_bid > 0:
+        robot_bodies |= _body_subtree(m, mobile_base_bid)
     arm_j_map: dict[str, list[int]] = {}
     hand_a_map: dict[str, list[int]] = {}
     tip_g_map: dict[str, list[int]] = {}
@@ -387,10 +416,12 @@ def discover_robot_spec(m: mj.MjModel, d: mj.MjData, *, keyframe: str | None = N
         while anc > 0:
             robot_bodies.add(anc)
             anc = int(m.body_parentid[anc])
-        # Include any non-free gripper slide joints inside `sub` (even if coupled via equality)
+        # Include any non-free gripper slide joints inside `sub` (excluding base/torso joints!)
         sub_jlist = sorted({
             j for j in range(m.njnt)
-            if int(m.jnt_bodyid[j]) in sub and int(m.jnt_type[j]) != int(mj.mjtJoint.mjJNT_FREE)
+            if int(m.jnt_bodyid[j]) in sub
+            and int(m.jnt_type[j]) != int(mj.mjtJoint.mjJNT_FREE)
+            and j not in non_arm_non_hand_jids
         })
         sub_low = " ".join(body_names[b].lower() for b in sub)
         if len(arm_roots) == 1:
@@ -407,10 +438,13 @@ def discover_robot_spec(m: mj.MjModel, d: mj.MjData, *, keyframe: str | None = N
             or "finger" in jnt_names[j].lower()
             or "gripper" in jnt_names[j].lower()
         ]
-        arm_only = [j for j in act_jlist if j not in slide_j]
+        arm_only = [j for j in act_jlist if j not in slide_j and j not in non_arm_non_hand_jids]
         arm_j_map[key] = arm_only
         slide_set = set(slide_j)
-        hand_a_map[key] = [a for a in range(m.nu) if (jid := _actuator_joint_id(m, a)) in slide_set]
+        hand_a_map[key] = [
+            a for a in range(m.nu)
+            if a not in base_aids and a not in torso_aids and (jid := _actuator_joint_id(m, a)) in slide_set
+        ]
         slide_bodies = {int(m.jnt_bodyid[j]) for j in slide_j}
         tip_g_map[key] = [
             g for g in range(m.ngeom)
@@ -423,24 +457,31 @@ def discover_robot_spec(m: mj.MjModel, d: mj.MjData, *, keyframe: str | None = N
         + " ".join(jnt_names[j].lower() for j in range(m.njnt) if int(m.jnt_bodyid[j]) in robot_bodies)
     )
     arm_count = len(arm_roots)
-    if "aloha" in all_low or "vx300s" in all_low:
-        emb = "aloha"
-    elif "piper" in all_low:
-        emb = "agilex_piper"
-    elif "panda" in all_low or "franka" in all_low or "finger_joint" in all_low or any(len(v) == 7 for v in arm_j_map.values()):
-        emb = "franka_panda"
+    if mobile_info is not None:
+        base_mode = "wheeled_mobile_base"
+        emb = "mobile_dual_arm" if arm_count >= 2 else "mobile_single_arm"
+        root_bid = mobile_base_bid if (mobile_base_bid is not None and mobile_base_bid > 0) else arm_roots[0][0]
     else:
-        emb = "tabletop_arm"
+        base_mode = "fixed_tabletop"
+        root_bid = arm_roots[0][0]
+        if "aloha" in all_low or "vx300s" in all_low:
+            emb = "aloha"
+        elif "piper" in all_low:
+            emb = "agilex_piper"
+        elif "panda" in all_low or "franka" in all_low or "finger_joint" in all_low or any(len(v) == 7 for v in arm_j_map.values()):
+            emb = "franka_panda"
+        else:
+            emb = "tabletop_arm"
     hand_type = "dual_parallel" if arm_count >= 2 else "tabletop_parallel"
 
     return RobotSpec(
         embodiment=emb,
         hand_type=hand_type,
         arm_count=arm_count,
-        base_mode="fixed_tabletop",
+        base_mode=base_mode,
         prefix="",
-        root_body_id=arm_roots[0][0],
-        root_body_name=body_names.get(arm_roots[0][0], "world"),
+        root_body_id=root_bid,
+        root_body_name=body_names.get(root_bid, "world"),
         pelvis_id=None,
         pelvis_name=None,
         nu=int(m.nu),
@@ -452,6 +493,8 @@ def discover_robot_spec(m: mj.MjModel, d: mj.MjData, *, keyframe: str | None = N
         fingertip_geom_ids=tip_g_map,
         robot_body_ids=sorted(robot_bodies),
         free_object_bodies=_list_free_objects(m, d, robot_bodies),
+        base_actuator_ids=base_aids,
+        torso_actuator_ids=torso_aids,
     )
 
 

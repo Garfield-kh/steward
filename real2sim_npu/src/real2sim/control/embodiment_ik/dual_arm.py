@@ -39,7 +39,9 @@ class DualArmTabletopController(BaseEmbodimentController):
                 if not an.startswith(prefixes):
                     continue
                 is_joint = int(self.m.actuator_trntype[a]) == int(mj.mjtTrn.mjTRN_JOINT)
-                if (not is_joint) or any(k in an for k in ("grip", "finger", "jaw")):
+                jid_cand = int(self.m.actuator_trnid[a, 0]) if is_joint else -1
+                is_slide = is_joint and 0 <= jid_cand < self.m.njnt and int(self.m.jnt_type[jid_cand]) == int(mj.mjtJoint.mjJNT_SLIDE)
+                if (not is_joint) or is_slide or any(k in an for k in ("grip", "finger", "jaw")):
                     grip_aids.append(a)
                 else:
                     arm_aids.append(a)
@@ -79,8 +81,31 @@ class DualArmTabletopController(BaseEmbodimentController):
             if ee_bid < 0 and jids:
                 ee_bid = int(self.m.jnt_bodyid[jids[-1]])
 
-            ee_offset = np.zeros(3, dtype=np.float64) if tcp_site_id is not None else np.array([0.13, 0.0, -0.003], dtype=np.float64)
-            self.local_approach_axes[side] = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            if tcp_site_id is not None:
+                ee_offset = np.zeros(3, dtype=np.float64)
+                self.local_approach_axes[side] = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            else:
+                # Infer actual fingertip offset & approach axis from gripper finger bodies when available (e.g. dual Piper +Z vs ALOHA +X)
+                finger_bids = [
+                    int(self.m.jnt_bodyid[int(self.m.actuator_trnid[ga, 0])])
+                    for ga in grip_aids
+                    if int(self.m.actuator_trntype[ga]) == int(mj.mjtTrn.mjTRN_JOINT)
+                    and 0 <= int(self.m.actuator_trnid[ga, 0]) < self.m.njnt
+                ]
+                if finger_bids and ee_bid > 0:
+                    R_ee = self.d.xmat[ee_bid].reshape(3, 3)
+                    p_f = np.mean([self.d.xpos[fb] for fb in finger_bids], axis=0)
+                    v_loc = R_ee.T @ (p_f - self.d.xpos[ee_bid])
+                    vn = float(np.linalg.norm(v_loc))
+                    if vn > 0.02:
+                        ee_offset = v_loc
+                        self.local_approach_axes[side] = v_loc / vn
+                    else:
+                        ee_offset = np.array([0.13, 0.0, -0.003], dtype=np.float64)
+                        self.local_approach_axes[side] = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                else:
+                    ee_offset = np.array([0.13, 0.0, -0.003], dtype=np.float64)
+                    self.local_approach_axes[side] = np.array([1.0, 0.0, 0.0], dtype=np.float64)
 
             g_open, g_close = [], []
             for aid in grip_aids:

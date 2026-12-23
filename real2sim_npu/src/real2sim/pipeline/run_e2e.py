@@ -241,6 +241,34 @@ def run_stage3_upgrades(
     return report
 
 
+def _resolve_verify_keyframe(scene_xml: Path, ctrl_npz: Path, keyframe: str | None) -> str | None:
+    """Resolve the initial keyframe matching recording so replay never silently falls back to qpos0."""
+    if keyframe:
+        return keyframe
+    if ctrl_npz.is_file():
+        try:
+            with np.load(str(ctrl_npz), allow_pickle=False) as z:
+                if "keyframe" in z.files:
+                    kf_raw = str(z["keyframe"].item() if getattr(z["keyframe"], "ndim", 1) == 0 else z["keyframe"]).strip()
+                    if kf_raw:
+                        return kf_raw
+        except Exception:
+            pass
+    try:
+        import mujoco as mj
+        from real2sim.control.embodiment_ik import detect_embodiment
+
+        m = mj.MjModel.from_xml_path(str(scene_xml.resolve()))
+        spec = detect_embodiment(m)
+        if spec.default_keyframe:
+            return spec.default_keyframe
+        if m.nkey > 0:
+            return mj.mj_id2name(m, mj.mjtObj.mjOBJ_KEY, 0) or None
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def run_stage6_verify(
     scene_xml: Path,
     ctrl_npz: Path,
@@ -258,6 +286,7 @@ def run_stage6_verify(
     out_dir.mkdir(parents=True, exist_ok=True)
     py = str(python_bin or sys.executable)
     ver_py = PKG_ROOT / "eval" / "isolated_verify.py"
+    resolved_kf = _resolve_verify_keyframe(scene_xml, ctrl_npz, keyframe)
 
     cmd = [
         py, "-IB", str(ver_py),
@@ -266,8 +295,8 @@ def run_stage6_verify(
         str(out_dir),
         "--settle-seconds", str(settle_seconds),
     ]
-    if keyframe:
-        cmd.extend(["--keyframe", keyframe])
+    if resolved_kf:
+        cmd.extend(["--keyframe", resolved_kf])
     if vision_json is not None and vision_json.is_file():
         cmd.extend(["--vision-json", str(vision_json.resolve())])
     if not render:
@@ -277,8 +306,9 @@ def run_stage6_verify(
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("OPENBLAS_NUM_THREADS", "1")
     env.setdefault("MKL_NUM_THREADS", "1")
-    env.setdefault("MUJOCO_GL", "osmesa")
-    env.setdefault("PYOPENGL_PLATFORM", "osmesa")
+    if sys.platform == "linux":
+        env.setdefault("MUJOCO_GL", "osmesa")
+        env.setdefault("PYOPENGL_PLATFORM", "osmesa")
     env["PYTHONPATH"] = f"{SRC_ROOT}:{PKG_ROOT}:{env.get('PYTHONPATH', '')}"
 
     proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
@@ -303,7 +333,7 @@ def run_stage6_verify(
     }
 
     if render and render_robot_eye:
-        eye_res = _render_robot_eye_clip(scene_xml, ctrl_npz, out_dir, keyframe=keyframe, settle_seconds=settle_seconds)
+        eye_res = _render_robot_eye_clip(scene_xml, ctrl_npz, out_dir, keyframe=resolved_kf, settle_seconds=settle_seconds)
         result["robot_eye"] = eye_res
         sheet_p = _build_3view_sheet(out_dir, scene_xml.parent.name)
         if sheet_p is not None:

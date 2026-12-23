@@ -8,8 +8,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import mujoco as mj
-import numpy as np
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+import _gl_bootstrap  # noqa: E402, F401
+
+import mujoco as mj  # noqa: E402
+import numpy as np  # noqa: E402
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
@@ -192,12 +197,19 @@ class TestEmbodimentIK(unittest.TestCase):
 
     def test_occlusion_target_extraction_supports_source_destination_schema(self) -> None:
         import json
+        req = os.environ.get("REAL2SIM_REQUIRE_BENCH_FIXTURES", "").strip().lower() in ("1", "true", "yes")
         if FIXTURE_ROOT is None:
-            self.skipTest("Set REAL2SIM_BENCH_FIXTURE_ROOT to run real-scene fixture checks")
+            msg = "Set REAL2SIM_BENCH_FIXTURE_ROOT to run real-scene fixture checks"
+            if req:
+                self.fail(msg)
+            self.skipTest(msg)
         p_vis = FIXTURE_ROOT / "U08_unseen/inputs/vision_spec.json"
         p_xml = FIXTURE_ROOT / "U08_unseen/frozen_scene/scene.xml"
         if not (p_vis.is_file() and p_xml.is_file()):
-            self.skipTest(f"Optional fixture missing under {FIXTURE_ROOT}")
+            msg = f"Optional fixture missing under {FIXTURE_ROOT}"
+            if req:
+                self.fail(msg)
+            self.skipTest(msg)
         m = mj.MjModel.from_xml_path(str(p_xml))
         d = mj.MjData(m)
         mj.mj_forward(m, d)
@@ -206,8 +218,12 @@ class TestEmbodimentIK(unittest.TestCase):
         self.assertGreaterEqual(len(pts), 2)
 
     def test_all_six_archetypes_fk_verified(self) -> None:
+        req = os.environ.get("REAL2SIM_REQUIRE_BENCH_FIXTURES", "").strip().lower() in ("1", "true", "yes")
         if FIXTURE_ROOT is None:
-            self.skipTest("Set REAL2SIM_BENCH_FIXTURE_ROOT to run 6-archetype benchmark integration tests")
+            msg = "Set REAL2SIM_BENCH_FIXTURE_ROOT to run 6-archetype benchmark integration tests"
+            if req:
+                self.fail(msg)
+            self.skipTest(msg)
         for label, (rel_xml, exp_fam, exp_cls) in SCENES.items():
             p = FIXTURE_ROOT / rel_xml
             self.assertTrue(p.is_file(), f"Missing fixture {p}")

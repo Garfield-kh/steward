@@ -5,6 +5,7 @@ Provides dedicated, ergonomically constrained IK and motor control classes for e
   - Franka Panda 7-DOF
   - Piper 6-DOF & SO-101 5-DOF tabletop arms
   - Fixed Dual-Arm Tabletop (ALOHA / VX300s / bimanual)
+  - Wheeled Mobile Manipulators (Cobot Magic dual-arm & Mobile Panda single-arm)
 """
 from .base import (
     EmbodimentFamily,
@@ -12,6 +13,7 @@ from .base import (
     IKResult,
     BaseEmbodimentController,
     detect_embodiment,
+    detect_planar_mobile_base,
     smoothstep5,
     rot_error_vec,
     approach_axis_error,
@@ -21,6 +23,7 @@ from .g1_humanoid import G1HumanoidController
 from .franka_panda import FrankaPandaController
 from .six_dof_arm import SixDofArmController
 from .dual_arm import DualArmTabletopController
+from .mobile_base import MobileBaseController
 from .registry import load_embodiment_controller
 
 __all__ = [
@@ -29,6 +32,7 @@ __all__ = [
     "IKResult",
     "BaseEmbodimentController",
     "detect_embodiment",
+    "detect_planar_mobile_base",
     "smoothstep5",
     "rot_error_vec",
     "approach_axis_error",
@@ -37,5 +41,6 @@ __all__ = [
     "FrankaPandaController",
     "SixDofArmController",
     "DualArmTabletopController",
+    "MobileBaseController",
     "load_embodiment_controller",
 ]

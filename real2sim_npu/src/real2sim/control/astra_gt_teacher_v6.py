@@ -118,6 +118,22 @@ def _embodiment_guide(family: str) -> str:
             "当前机型：双臂桌面机器人（ALOHA / VX300s）。\n"
             "- 导入 `load_embodiment_controller`，使用 `ctrl.select_arm_for_point(...)` 与 `ctrl.solve_arm_ik(side, target_pos)` 协调左右臂（使用精确官方 gripper site）。"
         )
+    if family == "mobile_dual_arm":
+        return (
+            "当前机型：轮式移动双臂机器人（AgileX Cobot Magic / 平面底盘 + 升降柱 + 双 6-DOF Piper 臂）。\n"
+            "- 导入 `load_embodiment_controller`（返回 `MobileBaseController`），严禁调用单臂桌面接口 `solve_ik`/`move_to`。\n"
+            "- 使用 `ctrl.move_base_to(x, y, yaw, lift=...)` 经真实底盘执行器驶近工作面，再用 `ctrl.select_arm_for_point(pos)`、"
+            "`ctrl.solve_arm_ik(side, target_pos, approach_axis=...)`、`ctrl.make_ctrl(left_q=..., right_q=..., left_grip=..., right_grip=...)` "
+            "与 `ctrl.move_to_ctrl(...)` / `ctrl.drive_and_pick_place(...)` 完成纯接触搬运与抓放。"
+        )
+    if family == "mobile_single_arm":
+        return (
+            "当前机型：轮式移动单臂机器人（Mobile Panda / 平面底盘 + 躯干升降 + 7-DOF Panda 臂）。\n"
+            "- 导入 `load_embodiment_controller`（返回 `MobileBaseController`），严禁调用单臂桌面接口 `solve_ik`/`move_to`。\n"
+            "- 使用 `ctrl.move_base_to(x, y, yaw, lift=...)` 驱动真实轮式底盘与升降柱，再用 "
+            "`ctrl.solve_arm_ik('arm', target_pos, approach_axis=...)`、`ctrl.make_ctrl(arm_q=..., grip=...)` "
+            "与 `ctrl.move_to_ctrl(...)` / `ctrl.drive_and_pick_place(...)` 完成纯接触搬运与抓放。"
+        )
     return (
         f"当前机型：{family}（通用单臂桌面机器人）。\n"
         "- 导入 `load_embodiment_controller`，使用 `ctrl.solve_ik(target_pos, approach_axis=...)` 与 `ctrl.move_to(...)` 完成平稳抓放。"

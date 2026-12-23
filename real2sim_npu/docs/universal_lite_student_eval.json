@@ -1,0 +1,138 @@
+{
+  "controller": "Steward Universal Lite (zero-ground-truth online Student mode)",
+  "steward_branch": "feat/robocasa-se3-bridge-lite",
+  "steward_commit": "2d42f4227ca5773ef3e316c1f8ae5d133a910ca1",
+  "engine": "universal_lite",
+  "env_flags": {
+    "STEWARD_EGO_ENGINE": "universal_lite",
+    "STEWARD_ASSEMBLY_PROFILE": "off",
+    "STEWARD_RUNTIME_PLUGINS": "1"
+  },
+  "zero_ground_truth": true,
+  "verifier": "frozen isolated_verify.py (settle=3.0s, pen<=5mm, drift<=3mm, final_robot_contact==0)",
+  "summary": {
+    "total_episodes": 6,
+    "strict_pass_count": 3,
+    "strict_pass_pct": 50.0,
+    "mobile_robocasa_strict_pass": "3/3",
+    "mobile_robocasa_strict_pct": 100.0,
+    "goal_reached_count": 4,
+    "goal_reached_pct": 66.7
+  },
+  "episodes": [
+    {
+      "scene_id": "M06",
+      "steward_group": "robocasa",
+      "instruction": "drive mobile base to kitchen counter near fridge and place the green container into the countertop tray",
+      "status": "success",
+      "wall_s": 144.1,
+      "tool_calls": 10,
+      "port_eval_success": true,
+      "port_eval_steps": 101,
+      "isolated_verify_strict_pass": true,
+      "isolated_verify_max_pen_mm": 2.335,
+      "isolated_verify_drift_3s_mm": 0.0,
+      "isolated_verify_final_contact": 0,
+      "isolated_verify_goal_xy_err_mm": 3.14,
+      "isolated_verify_actual_disp_mm": 302.93,
+      "isolated_verify_fail_reasons": []
+    },
+    {
+      "scene_id": "M07",
+      "steward_group": "robocasa",
+      "instruction": "drive mobile base to kitchen stove counter and pick up the red block from the white plate onto the wooden serving board",
+      "status": "success",
+      "wall_s": 333.6,
+      "tool_calls": 17,
+      "port_eval_success": true,
+      "port_eval_steps": 81,
+      "isolated_verify_strict_pass": true,
+      "isolated_verify_max_pen_mm": 3.177,
+      "isolated_verify_drift_3s_mm": 0.0,
+      "isolated_verify_final_contact": 0,
+      "isolated_verify_goal_xy_err_mm": 5.94,
+      "isolated_verify_actual_disp_mm": 305.5,
+      "isolated_verify_fail_reasons": []
+    },
+    {
+      "scene_id": "M08",
+      "steward_group": "robocasa",
+      "instruction": "drive mobile base to the coffee counter and place the white mug onto the coffee machine drip tray",
+      "status": "agent_done",
+      "wall_s": 358.1,
+      "tool_calls": 28,
+      "port_eval_success": false,
+      "port_eval_steps": 101,
+      "isolated_verify_strict_pass": true,
+      "isolated_verify_max_pen_mm": 3.448,
+      "isolated_verify_drift_3s_mm": 0.0,
+      "isolated_verify_final_contact": 0,
+      "isolated_verify_goal_xy_err_mm": 48.88,
+      "isolated_verify_actual_disp_mm": 251.78,
+      "isolated_verify_fail_reasons": []
+    },
+    {
+      "scene_id": "A01",
+      "steward_group": "libero",
+      "instruction": "pick up the teal kettle from the stove and place it onto the sink counter",
+      "status": "agent_done",
+      "wall_s": 243.7,
+      "tool_calls": 16,
+      "port_eval_success": false,
+      "port_eval_steps": 80,
+      "isolated_verify_strict_pass": false,
+      "isolated_verify_max_pen_mm": 6.414,
+      "isolated_verify_drift_3s_mm": 0.0,
+      "isolated_verify_final_contact": 0,
+      "isolated_verify_goal_xy_err_mm": 98.92,
+      "isolated_verify_actual_disp_mm": 292.37,
+      "isolated_verify_fail_reasons": [
+        "overall_physics_or_task_failed",
+        "e2rua_probe_failed"
+      ]
+    },
+    {
+      "scene_id": "ep091",
+      "steward_group": "libero",
+      "instruction": "pick up a yellow cube and place it into a blue cup",
+      "status": "success",
+      "wall_s": 384.7,
+      "tool_calls": 16,
+      "port_eval_success": true,
+      "port_eval_steps": 104,
+      "isolated_verify_strict_pass": false,
+      "isolated_verify_max_pen_mm": 8.538,
+      "isolated_verify_drift_3s_mm": 2.84,
+      "isolated_verify_final_contact": 32,
+      "isolated_verify_goal_xy_err_mm": 1.36,
+      "isolated_verify_actual_disp_mm": 224.67,
+      "isolated_verify_fail_reasons": [
+        "overall_physics_or_task_failed",
+        "e2rua_probe_failed",
+        "final_robot_contact_not_detached",
+        "container_containment:object_perched_on_or_above_rim"
+      ]
+    },
+    {
+      "scene_id": "A04",
+      "steward_group": "robotwin",
+      "instruction": "pick up the yellow assembly block and place it onto the center of the blue assembly fixture",
+      "status": "timeout",
+      "wall_s": 752.6,
+      "tool_calls": 43,
+      "port_eval_success": false,
+      "port_eval_steps": 27,
+      "isolated_verify_strict_pass": false,
+      "isolated_verify_max_pen_mm": 4.059,
+      "isolated_verify_drift_3s_mm": 0.0,
+      "isolated_verify_final_contact": 0,
+      "isolated_verify_goal_xy_err_mm": 215.41,
+      "isolated_verify_actual_disp_mm": 0.0,
+      "isolated_verify_fail_reasons": [
+        "overall_physics_or_task_failed",
+        "all_objects_task_failed",
+        "e2rua_probe_failed"
+      ]
+    }
+  ]
+}

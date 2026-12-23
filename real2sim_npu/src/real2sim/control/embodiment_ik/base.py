@@ -16,6 +16,8 @@ class EmbodimentFamily(str, Enum):
     PIPER_6DOF = "piper_6dof"
     SO101_5DOF = "so101_5dof"
     DUAL_ARM_ALOHA = "dual_arm_aloha"
+    MOBILE_DUAL_ARM = "mobile_dual_arm"
+    MOBILE_SINGLE_ARM = "mobile_single_arm"
     GENERIC_ARM = "generic_arm"
 
 
@@ -240,27 +242,47 @@ def actuator_ctrl_limits(m: mj.MjModel, act_id: int) -> tuple[float, float]:
     """Return actuator command limits (properly handling tendon/site/joint actuators without mixing units)."""
     if bool(m.actuator_ctrllimited[act_id]):
         lo, hi = float(m.actuator_ctrlrange[act_id, 0]), float(m.actuator_ctrlrange[act_id, 1])
-        if hi > lo + 1e-6:
+        if hi >= lo:
             return lo, hi
+        raise ValueError(f"Actuator {act_id} has inverted ctrlrange [{lo}, {hi}]")
     if int(m.actuator_trntype[act_id]) == int(mj.mjtTrn.mjTRN_JOINT):
         jid = int(m.actuator_trnid[act_id, 0])
         if jid >= 0 and bool(m.jnt_limited[jid]):
-            return float(m.jnt_range[jid, 0]), float(m.jnt_range[jid, 1])
+            jlo, jhi = float(m.jnt_range[jid, 0]), float(m.jnt_range[jid, 1])
+            if jhi >= jlo:
+                return jlo, jhi
+            raise ValueError(f"Joint {jid} has inverted range [{jlo}, {jhi}]")
     return -3.14159, 3.14159
 
 
 def actuator_joint_and_limits(m: mj.MjModel, act_id: int) -> tuple[int, float, float]:
-    """Return (joint_id, q_min, q_max) for a joint-transmission actuator."""
+    """Return (joint_id, q_min, q_max) for a joint-transmission actuator.
+
+    Preserves valid narrow bounds (never widens to [-pi, pi]) and rejects empty intersections.
+    """
     if int(m.actuator_trntype[act_id]) != int(mj.mjtTrn.mjTRN_JOINT):
         raise ValueError(f"Actuator {act_id} is not a joint actuator (trntype={int(m.actuator_trntype[act_id])})")
     jid = int(m.actuator_trnid[act_id, 0])
-    lo, hi = actuator_ctrl_limits(m, act_id)
-    if jid >= 0 and bool(m.jnt_limited[jid]):
+    has_ctrl = bool(m.actuator_ctrllimited[act_id])
+    has_jnt = jid >= 0 and bool(m.jnt_limited[jid])
+    if not has_ctrl and not has_jnt:
+        return jid, -3.14159, 3.14159
+
+    lo, hi = -math.inf, math.inf
+    if has_ctrl:
+        clo, chi = float(m.actuator_ctrlrange[act_id, 0]), float(m.actuator_ctrlrange[act_id, 1])
+        if chi < clo:
+            raise ValueError(f"Actuator {act_id} has inverted ctrlrange [{clo}, {chi}]")
+        lo, hi = max(lo, clo), min(hi, chi)
+    if has_jnt:
         jlo, jhi = float(m.jnt_range[jid, 0]), float(m.jnt_range[jid, 1])
-        lo = max(lo, jlo)
-        hi = min(hi, jhi)
-    if hi <= lo + 1e-6:
-        lo, hi = -3.14159, 3.14159
+        if jhi < jlo:
+            raise ValueError(f"Joint {jid} has inverted range [{jlo}, {jhi}]")
+        lo, hi = max(lo, jlo), min(hi, jhi)
+    if lo > hi:
+        raise ValueError(
+            f"Actuator {act_id} / joint {jid} have empty limit intersection ([{lo}, {hi}])"
+        )
     return jid, lo, hi
 
 
@@ -313,6 +335,164 @@ def _collect_robot_bodies(m: mj.MjModel) -> set[int]:
     return out
 
 
+def _body_descendants(m: mj.MjModel, root_bid: int) -> set[int]:
+    children: dict[int, list[int]] = {}
+    for b in range(1, m.nbody):
+        children.setdefault(int(m.body_parentid[b]), []).append(b)
+    out: set[int] = set()
+    stack = [int(root_bid)]
+    while stack:
+        cur = stack.pop()
+        if cur not in out:
+            out.add(cur)
+            stack.extend(children.get(cur, ()))
+    return out
+
+
+def detect_planar_mobile_base(
+    m: mj.MjModel,
+    conveyor_acts: Sequence[int] = (),
+) -> dict[str, Any] | None:
+    """Detect a planar wheeled mobile base (2 orthogonal horizontal slides + 1 vertical yaw hinge).
+
+    Returns actuator/joint metadata when a planar base carrying at least one articulated arm
+    (>= 4 hinge actuators) is present, otherwise returns ``None``. Never matches fixed tabletop
+    arms, finger slides, conveyors, or free-joint humanoids.
+    """
+    conv_set = set(int(a) for a in conveyor_acts)
+    finger_tokens = ("grip", "finger", "jaw", "belt", "conv", "roller")
+    base_tokens = ("base", "mobile", "chassis", "root", "odom", "tracer", "omron")
+
+    by_body_slides: dict[int, list[tuple[int, int, np.ndarray, str]]] = {}
+    by_body_yaws: dict[int, list[tuple[int, int, np.ndarray, str]]] = {}
+    all_vert_slides: list[tuple[int, int, int, str]] = []
+    all_hinge_acts: list[tuple[int, int, int, str]] = []
+
+    for a in range(m.nu):
+        if a in conv_set:
+            continue
+        if int(m.actuator_trntype[a]) != int(mj.mjtTrn.mjTRN_JOINT):
+            continue
+        jid = int(m.actuator_trnid[a, 0])
+        if jid < 0 or jid >= m.njnt:
+            continue
+        an = (mj.mj_id2name(m, mj.mjtObj.mjOBJ_ACTUATOR, a) or "").lower()
+        jn = (mj.mj_id2name(m, mj.mjtObj.mjOBJ_JOINT, jid) or "").lower()
+        if any(tok in an or tok in jn for tok in finger_tokens):
+            continue
+        jtype = int(m.jnt_type[jid])
+        bid = int(m.jnt_bodyid[jid])
+        if bid <= 0:
+            continue
+        axis = np.asarray(m.jnt_axis[jid], dtype=np.float64)
+        n_ax = float(np.linalg.norm(axis))
+        if n_ax < 1e-9:
+            continue
+        axis = axis / n_ax
+        if jtype == int(mj.mjtJoint.mjJNT_SLIDE):
+            if abs(float(axis[2])) < 0.30:
+                by_body_slides.setdefault(bid, []).append((a, jid, axis, f"{an} {jn}"))
+            elif abs(float(axis[2])) > 0.70:
+                all_vert_slides.append((a, jid, bid, f"{an} {jn}"))
+        elif jtype == int(mj.mjtJoint.mjJNT_HINGE):
+            all_hinge_acts.append((a, jid, bid, f"{an} {jn}"))
+            if abs(float(axis[2])) > 0.70:
+                by_body_yaws.setdefault(bid, []).append((a, jid, axis, f"{an} {jn}"))
+
+    def _pick_xy_slides(slides: list[tuple[int, int, np.ndarray, str]]) -> tuple[int, int] | None:
+        for i in range(len(slides)):
+            for j in range(i + 1, len(slides)):
+                a1, _, ax1, s1 = slides[i]
+                a2, _, ax2, s2 = slides[j]
+                if abs(float(np.dot(ax1, ax2))) < 0.50:
+                    # Assign X to axis closer to +X (or explicitly named x/forward)
+                    score1 = abs(float(ax1[0])) + (0.5 if any(k in s1 for k in ("_x", "forward")) else 0.0)
+                    score2 = abs(float(ax2[0])) + (0.5 if any(k in s2 for k in ("_x", "forward")) else 0.0)
+                    return (a1, a2) if score1 >= score2 else (a2, a1)
+        return None
+
+    matched: tuple[int, int, int, int, set[int]] | None = None
+    # Pattern A: all 3 planar joints on the same base body (canonical Cobot Magic / Mobile Panda)
+    for bid, slides in by_body_slides.items():
+        if len(slides) < 2 or bid not in by_body_yaws:
+            continue
+        xy = _pick_xy_slides(slides)
+        if xy is None:
+            continue
+        yaw_aid = by_body_yaws[bid][0][0]
+        matched = (xy[0], xy[1], yaw_aid, bid, {bid})
+        break
+
+    # Pattern B: chained 3-body planar base (base_x -> base_y -> base_yaw along one ancestor chain)
+    if matched is None:
+        def _is_ancestor(anc: int, desc: int) -> bool:
+            cur = int(desc)
+            while cur > 0:
+                if cur == anc:
+                    return True
+                cur = int(m.body_parentid[cur])
+            return False
+
+        base_slides = [
+            (bid, item)
+            for bid, items in by_body_slides.items()
+            for item in items
+            if any(tok in (mj.mj_id2name(m, mj.mjtObj.mjOBJ_BODY, bid) or "").lower() or tok in item[3] for tok in base_tokens)
+        ]
+        base_yaws = [
+            (bid, item)
+            for bid, items in by_body_yaws.items()
+            for item in items
+            if any(tok in (mj.mj_id2name(m, mj.mjtObj.mjOBJ_BODY, bid) or "").lower() or tok in item[3] for tok in base_tokens)
+        ]
+        if len(base_slides) >= 2 and base_yaws:
+            xy = _pick_xy_slides([it for _, it in base_slides])
+            if xy is not None:
+                slide_bids = [
+                    b for b, it in base_slides if it[0] in (xy[0], xy[1])
+                ]
+                yaw_bid, yaw_item = base_yaws[0]
+                bids = set(slide_bids) | {yaw_bid}
+                deepest = max(bids, key=lambda b: len(_body_descendants(m, 0)) - len(_body_descendants(m, b)))
+                if all(_is_ancestor(b, deepest) for b in bids):
+                    root_bid = min(bids, key=lambda b: -len(_body_descendants(m, b)))
+                    matched = (xy[0], xy[1], yaw_item[0], root_bid, bids)
+
+    if matched is None:
+        return None
+
+    bx_aid, by_aid, byaw_aid, base_root_bid, base_bids = matched
+    subtree = _body_descendants(m, base_root_bid)
+    arm_hinges_in_sub = [
+        a for a, _, bid, _ in all_hinge_acts
+        if bid in subtree and a != byaw_aid
+    ]
+    if len(arm_hinges_in_sub) < 4:
+        return None
+
+    # Optional vertical torso/mast lift joint inside the mobile base subtree
+    lift_aid: int | None = None
+    lift_tokens = ("lift", "torso", "elev", "mast", "height", "z")
+    for a, _, bid, label in all_vert_slides:
+        if bid not in subtree:
+            continue
+        bn = (mj.mj_id2name(m, mj.mjtObj.mjOBJ_BODY, bid) or "").lower()
+        sub_b = _body_descendants(m, bid)
+        carries_arm = sum(1 for _, _, hb, _ in all_hinge_acts if hb in sub_b) >= 4
+        if carries_arm or any(tok in label or tok in bn for tok in lift_tokens):
+            lift_aid = a
+            break
+
+    return {
+        "base_x_aid": bx_aid,
+        "base_y_aid": by_aid,
+        "base_yaw_aid": byaw_aid,
+        "lift_aid": lift_aid,
+        "base_root_bid": base_root_bid,
+        "base_body_ids": base_bids,
+    }
+
+
 def detect_embodiment(m: mj.MjModel) -> EmbodimentSpec:
     """Classify robot embodiment strictly from MJCF actuators, transmissions, and bodies."""
     act_names = [(i, mj.mj_id2name(m, mj.mjtObj.mjOBJ_ACTUATOR, i) or "") for i in range(m.nu)]
@@ -322,7 +502,11 @@ def detect_embodiment(m: mj.MjModel) -> EmbodimentSpec:
     body_lower = {(mj.mj_id2name(m, mj.mjtObj.mjOBJ_BODY, b) or "").lower() for b in range(1, m.nbody)}
 
     kfs = [mj.mj_id2name(m, mj.mjtObj.mjOBJ_KEY, i) or "" for i in range(m.nkey)]
-    default_kf = "stand" if "stand" in kfs else ("arm_home" if "arm_home" in kfs else (kfs[0] if kfs else None))
+    default_kf = (
+        "stand" if "stand" in kfs
+        else ("arm_home" if "arm_home" in kfs
+              else ("home" if "home" in kfs else (kfs[0] if kfs else None)))
+    )
 
     # 1. Unitree G1 Humanoid
     has_g1 = (
@@ -341,8 +525,42 @@ def detect_embodiment(m: mj.MjModel) -> EmbodimentSpec:
             notes="Unitree G1 humanoid detected from torso_link and bilateral shoulder actuators",
         )
 
-    # 2. Fixed Dual-Arm Tabletop (ALOHA / VX300s / bimanual)
     non_conv = [(i, nl) for i, nl in act_lower if i not in conveyor_acts]
+
+    # 2. Wheeled Planar Mobile Base (Dual-Arm Cobot Magic / Single-Arm Mobile Panda)
+    mobile_base = detect_planar_mobile_base(m, conveyor_acts)
+    if mobile_base is not None:
+        base_set = {mobile_base["base_x_aid"], mobile_base["base_y_aid"], mobile_base["base_yaw_aid"]}
+        if mobile_base["lift_aid"] is not None:
+            base_set.add(mobile_base["lift_aid"])
+        arm_non_base = [
+            (i, nl) for i, nl in non_conv
+            if i not in base_set
+            and int(m.actuator_trntype[i]) == int(mj.mjtTrn.mjTRN_JOINT)
+            and int(m.jnt_type[int(m.actuator_trnid[i, 0])]) == int(mj.mjtJoint.mjJNT_HINGE)
+            and not any(k in nl for k in ("grip", "finger", "jaw"))
+        ]
+        m_left = [i for i, nl in arm_non_base if nl.startswith(("arm_left/", "left_", "l_"))]
+        m_right = [i for i, nl in arm_non_base if nl.startswith(("arm_right/", "right_", "r_"))]
+        if len(m_left) >= 4 and len(m_right) >= 4:
+            return EmbodimentSpec(
+                family=EmbodimentFamily.MOBILE_DUAL_ARM,
+                default_keyframe=default_kf,
+                chains={},
+                robot_body_ids=robot_bodies,
+                conveyor_act_ids=conveyor_acts,
+                notes="Wheeled mobile dual-arm manipulator detected (planar base + paired left/right arms)",
+            )
+        return EmbodimentSpec(
+            family=EmbodimentFamily.MOBILE_SINGLE_ARM,
+            default_keyframe=default_kf,
+            chains={},
+            robot_body_ids=robot_bodies,
+            conveyor_act_ids=conveyor_acts,
+            notes="Wheeled mobile single-arm manipulator detected (planar base + arm)",
+        )
+
+    # 3. Fixed Dual-Arm Tabletop (ALOHA / VX300s / bimanual)
     left_acts = [i for i, nl in non_conv if nl.startswith(("arm_left/", "left_", "l_"))]
     right_acts = [i for i, nl in non_conv if nl.startswith(("arm_right/", "right_", "r_"))]
     if len(left_acts) >= 5 and len(right_acts) >= 5:

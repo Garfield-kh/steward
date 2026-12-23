@@ -10,8 +10,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import mujoco as mj
-import numpy as np
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+import _gl_bootstrap  # noqa: E402, F401
+
+import mujoco as mj  # noqa: E402
+import numpy as np  # noqa: E402
 
 PKG_HOME = Path(__file__).resolve().parents[1]
 SRC_DIR = PKG_HOME / "src"

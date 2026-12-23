@@ -41,6 +41,7 @@ from steward.phases import DEFAULT_PHASE, phase_catalog, phase_modules
 from steward.scene.extent import entity_body_ids
 from steward.scene.mjcf import build_mjcf
 from steward.scene.schema import SceneState
+from steward.world import DEFAULT_WORLD_APPEARANCE
 from steward.world.benchmark_console import BenchmarkConsole
 from steward.world.chat import ChatConfig, HarnessChat
 from steward.viewloop import ViewLoop, ViewSettings, frame_response
@@ -89,7 +90,7 @@ class StewardHost:
                  run_dir: Path | None = None, wca_port: int = 0, robot_ports: dict[str, int] | None = None,
                  chat: ChatConfig | None = None, phase: str | None = None, fallback_phase: str = DEFAULT_PHASE,
                  bind_wait_s: float = 0.0, pause_on_perception_fault: bool = False, freeze_idle: bool = False,
-                 appearance: str = "flat", misnames: dict[str, str] | None = None, body: str | None = None,
+                 appearance: str = DEFAULT_WORLD_APPEARANCE, misnames: dict[str, str] | None = None, body: str | None = None,
                  dispatch_task: bool = False, odom_drift: bool = False):
         # ``phase`` pins the level for every episode; None: each scenario's declared level, or
         # ``fallback_phase`` for a scenario that declares none.

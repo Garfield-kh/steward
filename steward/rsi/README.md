@@ -203,14 +203,36 @@ Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior
   python -m steward_rsi export-sft steward/rsi/runs/r1 --out steward/rsi/runs/sft_r1.jsonl
   ```
   Exports verified passing episodes (preserving multi-turn `reasoning_content` and `tool_calls`, excluding holdout seeds, deduplicated by digest) to OpenAI SFT JSONL.
-- **Optional World-ICL memory**. Set `enabled = true` under `[world_icl]` in the RSI configuration to use the built-in rules and workflow cards. Omitting the section or setting `enabled = false` leaves prompts, predictions and scoring unchanged and creates no episode memory.
-  RSI matches rules and up to two workflow cards to the task and robot. Optional `playbook_path` and `library_path` select read-only JSON files relative to the configuration. Missing or invalid files stop an enabled run. Each episode saves its selection in `wicl_guidance.json`.
-  The `openai_compat` bridge adds the selection to the system prompt and traces the supplied and cited IDs when recording is enabled. Without the bridge, Universal Ego supplies the selection through `ego_state`. In both cases, `ego_state` reports recent actions and can suggest changing an unsuccessful retry. Advice never blocks a skill or updates the library. Use `export-sft --strip-world-icl` to remove injected system blocks and their citation tags from exported samples.
-- **Learning from scored rounds**. In `[world_icl]`, set both `enabled = true` and `learn = true` to rehearse after `round` finishes its review. With only `enabled`, inference uses the original read-only inputs and ignores learned versions. Use `round --no-rehearse` to skip learning for one round. Dry runs and `round --no-review` also skip learning.
-  Run `python -m steward_rsi rehearse <round_dir>` to retry a scored round. RSI excludes `[gate].holdout_seeds` and invalid episodes before diagnosis. The advisor proposes and reviews rules from grouped failure counts. Local heuristics provide fallback rules and adjust workflow cards. With `--offline`, proposal generation skips the advisor. Replays still run the configured controller and can incur model and simulator costs.
-  Each attempt reruns up to six failed Dev episodes and six passing controls with the candidate memory. The defaults for `max_rehearsal_tries`, `max_rehearsal_episodes` and `max_rehearsal_anchors` are 2, 6 and 6. Each limit must be positive. Publishing requires comparable results for every selected episode, all controls still passing and at least one new pass with revised guidance. Global rules require two new passes when at least two failures were selected. Missing controls prevent publication.
-  Each run writes a report under `<round_dir>/wicl_rehearsal/`. Learned rules and cards share one revision in `<output_dir>/wicl/versions/`. Use a separate output directory per experiment. Learning reads the newest complete pair. To restore an earlier pair, run `python -m steward_rsi restore-world-icl N`. Revision 0 selects the configured inputs. Restoration creates a new revision and preserves prior versions.
+- **World-ICL memory**. RSI loads the bundled V0 cards by default. Set `enabled = false` under `[world_icl]` to disable retrieval, controller guidance and the advisory Ego ledger together. The default `inject_only` mode does not start rehearsal. Use `mode = "full"` for automatic rehearsal after review. The older `learn = true` setting still selects this mode when `mode` is omitted. Dry runs, `round --no-review` and `round --no-rehearse` skip automatic rehearsal.
 - **8-card Ascend NPU templates**: see [`SERVING_NPU.md`](SERVING_NPU.md) and `profiles/npu_8card_{4b,180b_quant,api}.toml`. `check` also probes `npu-smi info` on NPU hosts and flags any configured card reporting `Alarm`.
+
+## Steward performance baseline V0
+
+The [15 workflow cards](src/steward_rsi/data/world_icl_v2_unified.json) contain reusable action sequences, checks and recovery advice. For example, when placing an object in a drawer, check the opening, confirm the grasp and verify the release. Universal Ego records attempts in `shadow` mode and can warn about repeated failures without blocking an action. The benchmark adapter scores the episode.
+
+Revision `f574966895ca24dd1ff0c43309281e5f427a4639` passed **11/18 (61.1%)** on the [18 validation cases from #96](https://github.com/hengliao1972/steward/pull/96), one trial per task. RoboTwin and LIBERO each passed 4/6 and RoboCasa passed 3/6. See the [per-episode results](baseline-v0.csv). This is a measured reference point for that revision. It does not measure the isolated benefit of World-ICL.
+
+From the repository root on Linux, use Python 3.11+, Steward, a built DSH with an Ego profile, a working SAM service and the installed v2 benchmarks. Set `STEWARD_BENCH_ROOT` to the benchmark root, `DEEPSEEK_API_KEY` in the environment and `DSH_HOME` if the template is outside `steward/var/dsh/robot-1`. Use a fresh output directory per run. Live commands incur model and simulator costs.
+
+```sh
+export PYTHONPATH="$PWD/steward/src:$PWD/steward/rsi/src${PYTHONPATH:+:$PYTHONPATH}"
+python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --out runs/v0 --dry-run
+python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --out runs/v0
+```
+
+The validation command checks the split and card library hashes, retrieves guidance from each port's instruction and writes `summary.json` after 18 scored episodes. It uses the native renderer, Universal Ego and DeepSeek Flash with medium controller effort, low vision effort, a 1,048,576-token controller context and a 32,768-token output cap. Startup waits allow 240 seconds each and the agent gets 1,800 seconds. Infrastructure errors stop the run. For a control run, prefix the validation command with `STEWARD_WORLD_ICL=0` and choose another output directory.
+
+### Continue training on the train split
+
+[The example](v0-train.toml) runs two LIBERO train tasks with two initial states each. Adjust the device and backend for the host. Run, score and rehearse in order. Rehearsal compares candidate guidance against the original episodes and passing controls. It can publish accepted revisions under `steward/rsi/runs/v0-train/wicl/`. The bundled cards and model weights stay fixed. These commands continue from V0. The complete training history that produced the 15 cards is unavailable.
+
+```sh
+cfg=steward/rsi/v0-train.toml
+run=steward/rsi/runs/v0-train/train
+python -m steward_rsi --config "$cfg" run --name train
+python -m steward_rsi --config "$cfg" score "$run"
+python -m steward_rsi --config "$cfg" rehearse "$run"
+```
 
 ## Run one benchmark episode
 

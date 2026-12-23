@@ -1877,6 +1877,7 @@ def test_wrist_camera_vlm_fallback_and_observe_budget_deadline(monkeypatch, tmp_
 
     monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
     monkeypatch.setenv("STEWARD_VLM_BASE_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.delenv("STEWARD_LIVE_OBSERVE_BUDGET_S", raising=False)
     monkeypatch.setenv("STEWARD_VLM_TIMEOUT_S", "12.0")
     port = _MockRobotPort("maniskill3-fetch", [("fetch_head", 256, 256, 60.0), ("fetch_hand", 256, 256, 60.0)], [])
     sam = _MockSam3Server(port.current_masks_for_rgb)
@@ -2127,3 +2128,65 @@ def test_round9_vlm_max_boxes_8_crop_cap_4_and_fast_timeout_fallback(monkeypatch
     assert res.attempts == 2
     assert res.annotations["e:1"].label == "mug"
     assert res.annotations["e:2"].label == "bowl"
+
+
+def test_vlm_sse_streaming_budget_and_503_retry(monkeypatch):
+    monkeypatch.setenv("STEWARD_VLM_BASE_URL", "http://127.0.0.1:9999/v1")
+    monkeypatch.setenv("STEWARD_VLM_TIMEOUT_S", "25")
+    monkeypatch.setenv("STEWARD_VLM_BUDGET_S", "45")
+    monkeypatch.setenv("STEWARD_VLM_STREAM", "1")
+    cfg = VlmConfig.from_env()
+    assert cfg.timeout_s == 25.0
+    assert cfg.budget_s == 45.0
+    assert cfg.stream is True
+
+    requests_seen: list[dict] = []
+
+    class _SseHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            requests_seen.append(body)
+            if len(requests_seen) == 1:
+                self.send_response(503)
+                self.send_header("Retry-After", "0.2")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            chunks = [
+                'data: {"choices":[{"delta":{"content":"{\\"boxes\\":{\\"1\\":{\\"label\\":\\"ceramic mug\\","}}]}\n\n',
+                'data: {"choices":[{"delta":{"content":"\\"color\\":\\"white\\",\\"note\\":\\"handle right\\"}},\\"_missing_prompts\\":[]}"}}],"usage":{"prompt_tokens":900}}\n\n',
+                "data: [DONE]\n\n",
+            ]
+            raw = "".join(chunks).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    httpd = HTTPServer(("127.0.0.1", 0), _SseHandler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        live_cfg = VlmConfig(
+            base_url=f"http://127.0.0.1:{httpd.server_address[1]}/v1",
+            timeout_s=12.0,
+            budget_s=20.0,
+            stream=True,
+        )
+        rgb = np.full((128, 128, 3), 180, dtype=np.uint8)
+        boxes = [SomBox(1, "e:1", (20, 20, 60, 60), "mug", "white", (0.08, 0.08, 0.10))]
+        res = VlmGrounder().ground(rgb, boxes, ["mug"], cfg=live_cfg)
+        assert res.error is None
+        assert len(requests_seen) == 2
+        assert requests_seen[0]["stream"] is True
+        assert res.annotations["e:1"].label == "ceramic mug"
+        assert res.annotations["e:1"].color == "white"
+        assert res.prompt_tokens == 900
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

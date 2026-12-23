@@ -155,6 +155,22 @@ class CompositeTests(unittest.TestCase):
         self.assertAlmostEqual(report["scale"], 1.1, places=4)
         self.assertAlmostEqual(report["bias"], 0.05, places=4)
 
+    def test_fuse_hybrid_depth_replaces_composited_pixels_and_keeps_mesh_fallback(self):
+        mesh_depth = np.full((4, 4), 2.0, dtype=np.float32)
+        mesh_depth[1, 1] = 0.8  # bound prop mesh still present as fallback
+        gs_depth = np.full((4, 4), 0.0, dtype=np.float32)
+        gs_depth[0, 0] = 0.75
+        gs_depth[1, 1] = 0.0  # hole: keep mesh prop depth
+        mask = np.zeros((4, 4), dtype=np.float32)
+        mask[0, 0] = 1.0
+        mask[1, 1] = 1.0
+        fused = composite.fuse_hybrid_depth(mesh_depth, gs_depth, mask)
+        self.assertAlmostEqual(float(fused[0, 0]), 0.75)
+        self.assertAlmostEqual(float(fused[1, 1]), 0.8)
+        self.assertAlmostEqual(float(fused[3, 3]), 2.0)
+        kept = composite.fuse_hybrid_depth(mesh_depth, None, mask)
+        np.testing.assert_array_equal(kept, mesh_depth)
+
 
 class BindingsTests(unittest.TestCase):
     def test_manifest_binding_and_geom_hiding_restores_groups(self):
@@ -210,13 +226,17 @@ class HybridAdapterTests(unittest.TestCase):
             )
             h, w = 24, 32
             mesh_rgb = np.full((h, w, 3), 40, dtype=np.uint8)
+            hidden_depth = np.full((h, w), 2.4, dtype=np.float32)
             mesh_depth = np.full((h, w), 1.25, dtype=np.float32)
+            fused_depth = np.full((h, w), 0.9, dtype=np.float32)
             mesh_seg = np.full((h, w, 2), 3, dtype=np.int32)
-            seen_hidden_groups: list[int] = []
+            seen_groups: list[int] = []
 
             def fake_mesh_render(_self):
-                seen_hidden_groups.append(int(model.geom_group[1]))
-                return mesh_rgb.copy(), mesh_depth.copy(), mesh_seg.copy()
+                group = int(model.geom_group[1])
+                seen_groups.append(group)
+                depth = hidden_depth if group == bindings.HIDDEN_GEOM_GROUP else mesh_depth
+                return mesh_rgb.copy(), depth.copy(), mesh_seg.copy()
 
             calls: list[dict] = []
 
@@ -229,7 +249,10 @@ class HybridAdapterTests(unittest.TestCase):
                         shm = shared_memory.SharedMemory(name=message["shm"])
                         try:
                             buf_rgb = np.ndarray((h, w, 3), np.uint8, shm.buf, 0)
+                            buf_depth = np.ndarray((h, w), np.float32, shm.buf, h * w * 3)
+                            np.testing.assert_array_equal(buf_depth, mesh_depth)
                             buf_rgb[:] = 200  # simulated 3DGS composited appearance
+                            buf_depth[:] = fused_depth
                         finally:
                             shm.close()
                         return {"ok": True, "timing": {"total_s": 0.01}, "calibration": {}, "gs_cover": 0.5}
@@ -247,12 +270,66 @@ class HybridAdapterTests(unittest.TestCase):
                     out_seg = r.render()
                     r.close()
 
-            self.assertEqual(seen_hidden_groups, [bindings.HIDDEN_GEOM_GROUP])
+            self.assertEqual(seen_groups, [bindings.HIDDEN_GEOM_GROUP, 0])
             self.assertEqual(int(model.geom_group[1]), 0)  # restored after render
             self.assertEqual([c["op"] for c in calls], ["load", "composite"])
             self.assertEqual(int(out_rgb[0, 0, 0]), 200)
-            np.testing.assert_array_equal(out_depth, mesh_depth)
+            np.testing.assert_array_equal(out_depth, fused_depth)
             np.testing.assert_array_equal(out_seg, mesh_seg)
+
+    def test_mujoco_mesh_backend_keeps_bound_prop_depth(self):
+        model, data = _model()
+        saved_backend = os.environ.get("STEWARD_HYBRID_MESH_BACKEND")
+        os.environ["STEWARD_HYBRID_MESH_BACKEND"] = "mujoco"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ply = Path(tmp) / "cup.ply"
+                _write_test_ply(ply)
+                binding = bindings.BodyBinding(
+                    body_id=mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "cup::base"),
+                    body_name="cup::base",
+                    ply=ply,
+                )
+                h, w = 48, 64
+
+                class FakeGsWorker:
+                    def request(self, message: dict) -> dict:
+                        if message["op"] == "load":
+                            return {"ok": True, "timing": {"load_s": 0.01}}
+                        if message["op"] == "composite":
+                            return {"ok": True, "timing": {"total_s": 0.01}, "calibration": {}, "gs_cover": 0.0}
+                        raise AssertionError(message)
+
+                hybrid_renderer._loaded_gs.clear()
+                with mock.patch.object(hybrid_renderer, "_get_gs_worker", return_value=FakeGsWorker()):
+                    hidden = hybrid_renderer.HybridNpuRenderer(model, height=h, width=w, bindings=[binding])
+                    hidden.update_scene(data, camera=0)
+                    hidden.enable_depth_rendering()
+                    hybrid_depth = hidden.render().copy()
+                    hidden.close()
+
+                with bindings.hide_bound_geoms(model, [binding]):
+                    ref = mujoco.Renderer(model, height=h, width=w)
+                    ref.update_scene(data, camera=0)
+                    ref.enable_depth_rendering()
+                    hidden_only = ref.render().copy()
+                    ref.close()
+
+                visible = mujoco.Renderer(model, height=h, width=w)
+                visible.update_scene(data, camera=0)
+                visible.enable_depth_rendering()
+                mesh_depth = visible.render().copy()
+                visible.close()
+
+            closer = mesh_depth + 1e-4 < hidden_only
+            self.assertTrue(bool(closer.any()))
+            np.testing.assert_allclose(hybrid_depth[closer], mesh_depth[closer], atol=1e-4)
+            self.assertGreater(float(np.median(hidden_only[closer] - hybrid_depth[closer])), 0.01)
+        finally:
+            if saved_backend is None:
+                os.environ.pop("STEWARD_HYBRID_MESH_BACKEND", None)
+            else:
+                os.environ["STEWARD_HYBRID_MESH_BACKEND"] = saved_backend
 
     def test_install_requires_explicit_backend_and_eager_pings(self):
         saved_renderer = mujoco.Renderer

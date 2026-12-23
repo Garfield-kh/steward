@@ -12,7 +12,9 @@ Protocol on stdin/stdout, one pickled dict of plain Python values per message
   -> ``{"ok": True, "timing": ..., "calibration": dict, "gs_cover": float}``
 
 The caller writes mesh RGB (uint8 HxWx3 at byte 0) and mesh depth (float32 HxW at byte
-``H*W*3``) into the shared-memory block ``shm``. The worker composites 3DGS onto RGB in place.
+``H*W*3``) into the shared-memory block ``shm``. Mesh depth includes 3DGS-bound props.
+The worker composites 3DGS onto RGB in place and writes the fused camera depth
+(3DGS depth on composited pixels, mesh depth elsewhere) back into the same depth slot.
 """
 
 from __future__ import annotations
@@ -25,7 +27,12 @@ import time
 
 import numpy as np
 
-from steward_npu.renderer_hybrid.composite import calibrate_depth, composite_hybrid, depth_from_means
+from steward_npu.renderer_hybrid.composite import (
+    calibrate_depth,
+    composite_hybrid,
+    depth_from_means,
+    fuse_hybrid_depth,
+)
 from steward_npu.renderer_hybrid.splats import (
     concat_gaussians,
     opencv_to_veld_c2w,
@@ -186,25 +193,28 @@ def main() -> None:
                 alpha_thr = float(message.get("alpha_thr", 0.08))
                 depth_eps = float(message.get("depth_eps", 0.12))
                 alpha_over = bool(message.get("alpha_over", False))
+                gs_depth = depth_from_means(points["xyz"], c2w_veld, fx, fy, cx, cy, width, height, alpha_m)
                 if alpha_over:
                     calib = {"n": 0, "scale": 1.0, "bias": 0.0, "rmse_before": None, "rmse_after": None}
-                    gs_depth_aligned = None
+                    gs_depth_aligned = gs_depth
+                    composite_depth = None
                 else:
-                    gs_depth = depth_from_means(points["xyz"], c2w_veld, fx, fy, cx, cy, width, height, alpha_m)
                     calib = calibrate_depth(mesh_depth, gs_depth, alpha_m, alpha_thr)
                     gs_depth_aligned = (calib["scale"] * gs_depth + calib["bias"]).astype(np.float32)
                     gs_depth_aligned[gs_depth <= 0] = 0.0
+                    composite_depth = gs_depth_aligned
 
                 hybrid_rgb, mask = composite_hybrid(
                     mesh_rgb,
                     mesh_depth,
                     gs_rgb,
                     alpha_m,
-                    gs_depth_aligned,
+                    composite_depth,
                     alpha_thr=alpha_thr,
                     depth_eps=depth_eps,
                 )
                 mesh_rgb[:] = hybrid_rgb
+                mesh_depth[:] = fuse_hybrid_depth(mesh_depth, gs_depth_aligned, mask)
                 reply = {
                     "ok": True,
                     "calibration": calib,

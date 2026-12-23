@@ -41,7 +41,7 @@ PYTHONPATH=src MUJOCO_GL=egl .venv/bin/python \
 
 ### Hybrid 3DGS 外观（任务道具）
 
-DISCOVERSE / EmbodiedGen 物体带已对齐的 `gaussians.ply`。对已 compose 的任务场景，hybrid 用 MuJoCo mesh 画房间/家具/机器人，再用 NPU 光栅化的 3DGS 合成可解析到 PLY 的道具（`discoverse/objects`、`embodiedgen/objects`；`ds-plate` 等连字符资产名对应 `ds_plate/`）。
+DISCOVERSE / EmbodiedGen 物体带已对齐的 `gaussians.ply`。对已 compose 的任务场景，hybrid 用 MuJoCo mesh 画房间/家具/机器人，再用 NPU 光栅化的 3DGS 合成可解析到 PLY 的道具（`discoverse/objects`、`embodiedgen/objects`；`ds-plate` 等连字符资产名对应 `ds_plate/`）。相机深度保留这些道具的 mesh，并在 hybrid RGB 取自 3DGS 的像素上写入 3DGS 深度。
 
 需要本机物体树（已 gitignore，用前恢复）、Ascend NPU + veld `gauss_splat`，以及已导入对应 MJCF 的 steward root：
 

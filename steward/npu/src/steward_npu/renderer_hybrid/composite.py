@@ -148,3 +148,25 @@ def composite_hybrid(
     weight = np.where(use, np.clip(a * 1.2, 0.0, 1.0), 0.0)[..., None]
     out = mesh * (1.0 - weight) + np.clip(gs_rgb.astype(np.float32), 0.0, 1.0) * weight
     return (np.clip(out, 0.0, 1.0) * 255.0).astype(np.uint8), use.astype(np.float32)
+
+
+def fuse_hybrid_depth(
+    mesh_depth: np.ndarray,
+    gs_depth: np.ndarray | None,
+    mask: np.ndarray,
+) -> np.ndarray:
+    """Write 3DGS depth onto pixels whose hybrid RGB came from 3DGS; keep mesh depth elsewhere.
+
+    @param mesh_depth Float32 mesh depth including 3DGS-bound props, metres.
+    @param gs_depth Optional calibrated 3DGS depth, metres; ``None`` keeps ``mesh_depth``.
+    @param mask Composite coverage; non-zero where hybrid RGB used 3DGS.
+    @returns Float32 depth map ``(H, W)`` in metres.
+    """
+    out = np.asarray(mesh_depth, dtype=np.float32).copy()
+    if gs_depth is None:
+        return out
+    gd = np.asarray(gs_depth, dtype=np.float32)
+    use = np.asarray(mask) > 0
+    valid = use & np.isfinite(gd) & (gd > 1e-4) & (gd < 50.0)
+    out[valid] = gd[valid]
+    return out

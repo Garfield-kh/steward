@@ -70,27 +70,38 @@ def _effective(policy):
     return (*effective, policy["core"]) if core_enabled() else effective
 
 
-def _direction(evidence, candidate, assessment, history):
+def _direction(evidence, candidate, assessment, history, *, online=False, probes=()):
     """A rejected idea and the decision to leave the research question are separate."""
     import actors96
     from research_policy import compact
 
-    schema = actors96._obj(decision=dict(type="string", enum=["revise", "next_round"]),
+    retry = "revise_once" if online else "revise"
+    schema = actors96._obj(decision=dict(type="string", enum=[retry, "next_round"]),
                            evidence=actors96._TEXT, reason=actors96._TEXT, next_question=actors96._TEXT)
-    task = """You are Evolver. A proposal was returned for revision. You now prefer to keep
-the parent or roll back this idea. You control whether to continue researching this SAME
-round. The default is revise. Prefer to investigate another hypothesis on these same targets,
-run a counterexample or simplify further. Choose next_round only if you independently decide
-this question should be closed. Cite actual evidence, explain why, and identify a next question.
-Time spent, rewrite count, an unknown check or a request for revision never force advancement.
-You cannot approve a proposal, schedule a trial, or change promotion rules here."""
+    task = """You are Evolver. After review you kept the parent or rolled back this idea.
+Choose next_round to close the question with no trial and seek different public evidence.
+Cite actual observations, explain why, and identify a next question. Do not request missing
+historical observations again. A missing measurement is unknown. You cannot approve a proposal,
+schedule a trial, or change promotion rules here."""
+    if online:
+        task += """
+Alternatively choose revise_once to test a DIFFERENT mechanism or obtain new evidence in
+this round. Name the smallest reversible experiment, trigger and negative control in next_question.
+You explicitly authorize next_round if that attempt again keeps or rolls back without a
+changed submission. A real change receives fresh independent review and resets this condition.
+Do not spend this attempt rereading the same archive. Development probes are unscored."""
+    else:
+        task += "\nChoose revise to continue investigating a distinct testable hypothesis this round."
     review = next((item["verifier"] for item in reversed(history) if "verifier" in item), {})
     data = compact(dict(evidence=evidence, action=candidate["operation"], rationale=candidate["rationale"],
-                        verifier=review, assessment=assessment))
+                        verifier=review, assessment=assessment, development_probes=probes))
     result = actors96._ask("evolver-direction", task, data, schema, None)
-    if result.get("decision") not in ("revise", "next_round") or any(
+    if result.get("decision") not in (retry, "next_round") or any(
             not result.get(k,"").strip() for k in ("evidence","reason","next_question")):
         raise ValueError("Explicit Evolver decision and evidence required")
+    if result["decision"] == "revise_once":
+        # Keep the existing handoff format and persist the conditional decision for resume.
+        return dict(result, decision="revise", if_unchanged="next_round")
     return result
 
 
@@ -103,6 +114,7 @@ def propose(n, parent, history, targets, baseline):
     reviewer = partial(review, round_parent=parent) if core_enabled() else review
     research = "robot" in base
     prior_review = None
+    conditional_exit = None
     for attempt in count():
         prefix = "" if not attempt else ("rewrite-" if attempt == 1 else f"rewrite-{attempt:02d}-")
         if research and attempt:
@@ -148,19 +160,34 @@ def propose(n, parent, history, targets, baseline):
                 )
                 restored = dict(candidate, **(parent if retain else base))
                 if research and attempt:
+                    probes = [r["measurement"] for r in lab.log
+                              if r.get("measurement", {}).get("kind") == "exploration"]
+                    if probes:
+                        checked["development_probes"] = probes
+                    if conditional_exit:
+                        checked["evolver_direction"] = conditional_exit
+                        checked["feedback"] += "。本次未提交新的改动，按 Evolver 预先选择转入下一轮。"
+                        return restored, save(path(n, prefix + "review"), checked)
                     note(n, f"第 {n} 轮 · Evolver 决定继续本轮研究或转入下一轮")
-                    direction = model(n, prefix+"direction", _direction,
+                    decide = partial(_direction, online=bool(lab.live), probes=probes)
+                    direction = model(n, prefix+"direction", decide,
                                       (evidence, candidate, assessment), feedback)
                     checked["evolver_direction"] = direction
                     if direction["decision"] == "revise":
+                        if direction.get("if_unchanged") == "next_round":
+                            conditional_exit = direction
                         checked.update(decision="revise", feedback=direction["reason"])
                         save(path(n, prefix+"review"), checked)
                         previous = {k: restored[k] for k in base}
+                        instruction = direction["next_question"]
+                        if conditional_exit:
+                            instruction += " 本次若仍保留父版或回滚，将按你选择的条件结束本轮。"
                         feedback = [*history, dict(verifier=prior_review,
-                            instruction=direction["next_question"], direction=direction)]
+                            instruction=instruction, direction=direction, development_probes=probes)]
                         continue
                     checked["feedback"] = direction["reason"]
                 return restored, save(path(n, prefix + "review"), checked)
+        conditional_exit = None
         note(n, f"第 {n} 轮 · Verifier 审核抽象程度、迁移范围与验证方案")
         checked = model(
             n, prefix + "review", reviewer, (evidence, base, candidate, catalog), verifier_context

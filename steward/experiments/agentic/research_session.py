@@ -109,12 +109,21 @@ under its original limits (4000 characters total, one rule or one library with g
 mix policy edits with source edits. For rewrites compare with round_parent; restore rejected changes.
 explore(tag=benchmark-index from catalog,text=hypothesis) requests independent review then a
 fresh, public, non-scoring Explorer episode. No hidden tasks. Only use after an offline diagnostic.
+When exploratory_budget is positive, treat uncertain impact as an experimental question.
+Start from a real observed decision or interface limitation. Historical logs may never resolve
+what Explorer would do with different feedback. Do not repeatedly ask for unavailable fields.
+After the subtraction audit, try one small reversible edit if it has a measurable mechanism.
+Compare parent and patch on a trigger and a negative control where behavior should be unchanged.
+When the missing evidence requires interaction, use explore on the tested patch. State the
+observable trigger, predicted decision change, falsifier and negative control in text. Prefer
+a case likely to reach the trigger. Spend a second probe on a contrasting case if informative.
+Inspect the returned trajectory before revising or submitting. Development outcomes do not
+count toward promotion. Safety, permissions and control invariants must already be established.
 submit(path=remove|simplify|narrow|add|keep|rollback,text=observed evidence, hypothesis,
 prediction, falsifier, transfer and recovery plan) freezes files. Do not submit an untested patch.
-keep restores round_parent and rollback restores frozen. Do not force a change without evidence.
+keep restores round_parent and rollback restores frozen. Keep when no safe testable change exists.
 Revisions stay on the current research question. Address the counterexample and redo the tests.
-After a return, keeping or rolling back opens a separate explicit choice of further same-round
-revision or next_round. There is no automatic advance for an unsuccessful edit.
+After a return, keeping or rolling back follows your explicit decision on same-round revision.
 """
 
 
@@ -196,6 +205,7 @@ class Lab:
                 k: item[k]
                 for k in (
                     "instruction",
+                    "development_probes",
                     "verifier",
                     "confirmation",
                     "verdict",
@@ -245,6 +255,8 @@ class Lab:
         k = choices[action["tag"]]
         files = self.files()
         self.check(files)
+        if not any(t.get("ok") and t["kind"] == "diagnostic" for t in self.tests(files)):
+            raise ValueError("Run a successful offline diagnostic for the exact policy before explore")
         rev = f"x{self.n:02d}{self.attempt}{slot}"
         checkpoint = self.root / (rev + ".json")
         record = dict(revision=rev, case=list(k), policy=policysha(files), hypothesis=action["text"])
@@ -256,8 +268,10 @@ class Lab:
             out = roles._ask(
                 "verifier",
                 SCOPE + """
-Only decide whether this non-scoring public exploratory trial is safe. Review actual code.
-Forbid bypasses, task constants, hidden access and attempts to tamper with traces or credit.""",
+Review actual code and diagnostics for this non-scoring public exploratory trial.
+Check the proposed trigger, falsifier and negative control. Unproven benefit is expected.
+Refuse unsafe or untestable changes, bypasses, task constants, hidden access and attempts
+to tamper with traces or credit. This review grants no eligibility for formal evaluation.""",
                 compact(
                     dict(
                         proposal=files,

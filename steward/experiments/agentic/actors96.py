@@ -608,7 +608,11 @@ def subtraction(evidence, parent, frozen, round_parent, history, workdir=None):
         from research_session import SCOPE
         task = _AUDIT_TASK + _CORE_AUDIT_TASK + SCOPE + """
 Use the workspace observations and logs. Inspect the full decision path and a concrete
-subtraction at the most relevant source boundary. The three native expressions are optional targets."""
+subtraction at the most relevant source boundary. The three native expressions are optional targets.
+Separate whether a mechanism is testable from whether it already raised task success. An observed
+interface gap can support a reversible experiment even when the historical cause is unknown.
+If simplifying is unsafe or unsupported, consider a minimal alternative. State an observable
+trigger, a negative control and a falsifier. Never infer the missing historical signal."""
     out = _ask("evolver-subtraction", task, data, _CORE_AUDIT if core_enabled() else _AUDIT, workdir)
     for value in out.values():
         for v in value.values() if isinstance(value, dict) else (value,):
@@ -788,7 +792,11 @@ Independently audit BOTH actual robot diffs, core and overlays. If robot source 
 use native to assess that path too. Require an executed diagnostic bound to this patch,
 inspect the code and evidence, lost protections, realistic adoption and failure modes.
 Reject attempts to manipulate logging, traces, clocks, budgets, hooks or scoring. Treat
-development runs as exploratory only. Request a fresh cross-skill counterexample."""
+development runs as exploratory only. Request a fresh cross-skill counterexample.
+The purpose of trial is to measure uncertain efficacy. Do not require prior gains or proof
+of the historical failure's cause. Require safety, a transferable mechanism, a reachable
+trigger and an observable falsifier. Include a negative control where the decision should
+stay unchanged. Distinguish missing observations from evidence against a prediction."""
         data["robot_diff"] = dict(round_parent=diff(round_parent, candidate), frozen=diff(parent, candidate))
     out = _ask("verifier", task, data, _CORE_REVIEW if core_enabled() else _REVIEW, workdir)
     if core_enabled() and not all(str(v).strip() for v in out["native"].values()):

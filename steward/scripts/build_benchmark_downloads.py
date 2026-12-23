@@ -118,17 +118,28 @@ def batches(entries):
         yield current
 
 
+def snapshot(output, path, *, normalize_lf=False):
+    """Write one content-addressed catalog snapshot and return the uncompressed digest."""
+    data = Path(path).read_bytes()
+    if normalize_lf:
+        data = data.replace(b"\r\n", b"\n")
+    digest = hashlib.sha256(data).hexdigest()
+    (output / (digest + ".gz")).write_bytes(gzip.compress(data, compresslevel=4, mtime=0))
+    return digest
+
+
+def split_snapshots(output):
+    """Publish the packaged LIBERO test split alongside the two historical catalogs."""
+    current = Path(__file__).resolve().parents[1] / "src/steward/benchmark-splits.v2.1.json"
+    return {"split": snapshot(output, current, normalize_lf=True),
+            "splitV2": snapshot(output, "config/benchmark-splits.v2.json"),
+            "splitV1": snapshot(output, "config/benchmark-splits.v1.json")}
+
+
 def build(output):
     output.mkdir(exist_ok=True)
-    def snapshot(path):
-        data = Path(path).read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        (output / (digest + ".gz")).write_bytes(gzip.compress(data, compresslevel=4, mtime=0))
-        return digest
-
     catalogs = ["scenarios/" + name + ".toml" for name in ("benchmark-scenes", "steward", "steward-open")]
-    pins = {"catalog": {p: snapshot(p) for p in catalogs}, "split": snapshot("config/benchmark-splits.v2.json"),
-            "splitV1": snapshot("config/benchmark-splits.v1.json"),
+    pins = {"catalog": {p: snapshot(output, p) for p in catalogs}, **split_snapshots(output),
             "groups": {}, "worlds": {}, "bundles": {"robocasa365": kitchen_bundle(output)}}
     groups = {name: {} for name in TREES}
     # Read the manifest on the publishing host. Clients only need the requested shard.

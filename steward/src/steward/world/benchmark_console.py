@@ -203,6 +203,7 @@ class BenchmarkConsole:
             deadline = time.monotonic() + 900
             url = benchmark._connect(proc, out, port, body, 900, self._stop)
             initial = benchmark._score(out)
+            benchmark.check_libero_test(entry, initial)
             if mode == "smoke":
                 windows_benchmark.smoke(url, out, name, deadline, self._stop)
                 report = json.loads((out / "smoke.json").read_bytes())

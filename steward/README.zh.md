@@ -156,9 +156,9 @@ Universal Ego 为实时感知预留 10.5 秒。`/ego/observe` 或 `/ego/candidat
 
 向深容器放置物体时，`place` 可以估计容器内部高度。要放在表面，可指定 `into: false`。释放动作完成后，如果看不到物体，技能可能返回 `succeeded` 和 `verified: false`。若回撤中断，只有新观测确认放置成功时技能才会报告成功，否则返回 `failed`。重试前请先检查夹爪和物体位置。
 
-`/console` 默认按 **Benchmark** 选择场景。依次选择集合、数据集划分和场景 ID。要加载未划分的本地场景，或当前划分清单与已发布的 v2 清单不一致时，请使用此方式。
+`/console` 默认按 **Benchmark** 选择场景。依次选择集合、数据集划分和场景 ID。要加载未划分的本地场景，或当前划分清单与已发布的 v2.1 清单不一致时，请使用此方式。
 
-要跨集合选场景，切换到**按场景和任务**。表格按 6 类环境和 13 类主任务统计 13,884 个场景实例。切换到任务模板计数后，同一任务的光照、相机视角等变体合并统计，全表共有 674 个不同模板。点击环境与主任务交叉处的数字，再选择任务模板和场景实例。
+要跨集合选场景，切换到**按场景和任务**。表格按 6 类环境和 13 类主任务统计 4,054 个场景实例。切换到任务模板计数后，同一任务的光照、相机视角等变体合并统计，全表共有 674 个不同模板。点击环境与主任务交叉处的数字，再选择任务模板和场景实例。
 
 两种方式共用加载和运行按钮，均保留各集合原有的分集和场景 ID。每个分集的 ID 从 0 开始。任务描述跟随选择变化，只有选中的场景与当前加载的 World 一致时才显示目标进度。**Steward（内置）** 将所选场景加载到当前 World。外部场景独立运行，点击**场景自检**可在不调用模型的情况下检查场景，点击**运行任务**并确认后用 robot-1 执行一次。
 
@@ -197,20 +197,29 @@ steward up --scenario bench:aloha --split test --index 0 --bench-mode serve --sa
 
 实时录制在 `metadata.json` 中记录动作维度 `action_dim`、状态列 `state_columns` 和初态来源 `initial_state_source`。同分辨率相机按 `cameras` 顺序写入 `depth_mm` 的第二维。分辨率不同时，按 `depth_keys` 找到每路相机的毫米深度数组。RoboTwin 每次接受动作时记录一帧，Steward 内置任务在仿真推进后采样执行器控制量。这两种轨迹的帧间隔可变，按 `time_s` 对齐，视频采用平均帧率，`evaluator_steps` 单独记录评测步数。
 
-`--split train|validation|test` 在已发布的目录和含有 `config/benchmark-splits.v2.json` 的主机上默认使用 v2。只有 v1 的安装目录沿用 v1。复现旧实验时，在 `benchmark list` 和 `up` 中都指定 `--split-version v1`。复用从零开始的 `index` 前请核对结果记录的 `manifestSha256`。例如，LIBERO Spatial 的任务 5 从训练集第 0 号移到第 99 号。
+`--split train|validation|test` 在已发布的目录中默认使用 [v2.1 清单](src/steward/benchmark-splits.v2.1.json)。挂载目录已有官方 v2 清单时，Steward 直接读取随包提供的 v2.1，不改写挂载目录。自定义 v2 和只有 v1 的目录沿用原划分。复现旧实验时，在 `benchmark list` 和 `up` 中都指定原来的 `--split-version v1` 或 `--split-version v2`。复用从零开始的 `index` 前请核对 `manifestSha256`。
 
 | 集合 | 训练 | 验证 | 测试 |
 |---|---:|---:|---:|
 | RoboCasa | 213 | 53 | 50 |
-| LIBERO | 104 | 26 | 0 |
+| LIBERO | 104 | 26 | 350 |
 | RoboTwin | 32 | 8 | 10 |
 | MetaWorld | 36 | 9 | 5 |
 | Steward | 22 | 6 | 6 |
-| 七个纯测试集合 | 0 | 0 | 13,284 |
+| 五个纯测试集合 | 0 | 0 | 3,104 |
 | ALOHA（仅端口） | 0 | 0 | 20 |
-| 合计 | 407 | 102 | 13,375 |
+| 合计 | 407 | 102 | 3,545 |
 
-v2 按技能大类或套件对训练池进行分层。RoboCasa Target 和 MetaWorld ML45 测题保留在测试集。VLABench、LIBERO-Plus、LIBERO-PRO、SimplerEnv、MolmoSpaces、CALVIN 和 ManiSkill3 只用于测试。LIBERO 变体用于评估熟悉任务在不同干扰下的鲁棒性。v2 剔除了 LIBERO-Plus 的 90 条重复记录，将 ManiSkill2 归档。表中统计场景条目，不展开多个随机种子。跨集合运行全部智能体任务时排除 ALOHA，测试集共 13,355 条。
+v2.1 保留 v2 的训练集和验证集，仅调整 LIBERO 测试集。RoboCasa Target 和 MetaWorld ML45 测题保留在测试集。VLABench、SimplerEnv、MolmoSpaces、CALVIN 和 ManiSkill3 只用于测试。表中统计场景条目，不展开多个随机种子。跨集合运行全部智能体任务时排除 ALOHA，测试集共 3,525 条。
+
+LIBERO 的 350 项测试衡量熟悉任务在不同干扰下的鲁棒性，基础任务可能与训练集重合。编号 0–149 包含 LIBERO-PRO 全部 150 项，编号 150–349 包含 LIBERO-Plus 固定的 200 项，分别从空间关系、物体、目标和长程任务中各选 50 项。在控制台或命令行单独选择 `libero-pro` 或 `libero-plus` 时，子集内编号从 0 开始。例如，LIBERO 第 150 号对应 Plus 第 0 号。汇总时每项只计一次。
+
+```sh
+steward benchmark list --split-version v2.1 --split test --benchmark libero
+steward up --scenario bench:libero --split-version v2.1 --split test --index 150 --bench-mode agent
+```
+
+为便于比较，每项固定 `init=0`，运行一局。使用原生 MuJoCo EGL 渲染，分辨率 128×128，控制频率 20 Hz，每局最多 600 步、限时 720 秒。智能体只使用 RGB、深度、机器人本体状态和语言指令。保留原有扰动设置，禁止读取模拟器真值。按模拟器的官方目标条件判定成功，超时和未完成计为失败，基础设施故障的局次重跑。分别报告 PRO 和 Plus 的成功率，按基础套件和扰动类型列出分项成绩。清单记录了每局的评测设置，选择划分后仍需单独设置每局限时。
 
 自带场景集合名为 `steward`。从筛选结果复制 `index`，或用 `--all` 依次运行所选场景，默认运行第一项。按划分运行时不能改写固定参数。省略划分可手动选场景。划分适用于 benchmark 命令和控制台，不会过滤历史训练数据或独立运行的 RSI 实验。
 

@@ -156,9 +156,9 @@ Use `operator` and `anchors` to rank candidates by `between`, `beside`, `on` or 
 
 For deep containers, `place` can estimate the interior height. Use `into: false` for surface placement. A completed release can return `succeeded` with `verified: false` when the object is out of view. If retraction stalls, the skill reports `failed` unless a fresh observation confirms the placement. Check the gripper and the object’s position before retrying.
 
-In `/console`, the default **Benchmark** view lets you choose a benchmark, split and scene ID. Use this view for unpartitioned local scenes or when the split manifest differs from the published v2 manifest.
+In `/console`, the default **Benchmark** view lets you choose a benchmark, split and scene ID. Use this view for unpartitioned local scenes or when the split manifest differs from the published v2.1 manifest.
 
-To browse across benchmarks, select **按场景和任务** (by scene and task). The table covers 13,884 scene instances across six environments and 13 primary tasks. Switch to template counts to group variants such as lighting and camera changes under the same task, giving 674 distinct templates overall. Select a count at the intersection of an environment and a task, then choose a template and a scene instance.
+To browse across benchmarks, select **按场景和任务** (by scene and task). The table covers 4,054 scene instances across six environments and 13 primary tasks. Switch to template counts to group variants such as lighting and camera changes under the same task, giving 674 distinct templates overall. Select a count at the intersection of an environment and a task, then choose a template and a scene instance.
 
 Both views use the original zero-based ID within each benchmark split and the same controls. The description follows the selected task. Only the matching loaded World shows goal progress. **Steward** loads built-in scenes in the current World. External adapters run independently. Use the smoke test to check the scene without a model, or confirm a single robot-1 run.
 
@@ -197,20 +197,29 @@ Read each line of `manifest.jsonl` as JSON. Resolve `path` relative to the datas
 
 Live recordings list `action_dim`, `state_columns` and `initial_state_source` in `metadata.json`. Equal-resolution cameras share the second axis of `depth_mm` in `cameras` order. For mixed resolutions, `depth_keys` maps each camera to its depth array in millimetres. RoboTwin records each accepted action. Built-in Steward tasks sample actuator controls when the simulation advances. Both use variable intervals. Align frames using `time_s`. Videos use the mean frame rate and `evaluator_steps` records the evaluator's own count.
 
-`--split train|validation|test` uses `config/benchmark-splits.v2.json` in the published catalog and on hosts with that file. A v1-only installation keeps using v1. To replay an old run, pass `--split-version v1` to both `benchmark list` and `up`. Check the recorded `manifestSha256` before reusing a zero-based `index`. For example, LIBERO Spatial task 5 moves from train index 0 to 99.
+`--split train|validation|test` defaults to the [v2.1 manifest](src/steward/benchmark-splits.v2.1.json) in the published catalog. When a mount contains the official v2 manifest, Steward reads the bundled v2.1 file without writing to the mount. Custom v2 and v1-only installations keep their original split. To replay old runs, specify the original `--split-version v1` or `--split-version v2` in both `benchmark list` and `up`. Check `manifestSha256` before reusing a zero-based `index`.
 
 | Collection | Train | Validation | Test |
 |---|---:|---:|---:|
 | RoboCasa | 213 | 53 | 50 |
-| LIBERO | 104 | 26 | 0 |
+| LIBERO | 104 | 26 | 350 |
 | RoboTwin | 32 | 8 | 10 |
 | MetaWorld | 36 | 9 | 5 |
 | Steward | 22 | 6 | 6 |
-| Seven test-only collections | 0 | 0 | 13,284 |
+| Five test-only collections | 0 | 0 | 3,104 |
 | ALOHA (port only) | 0 | 0 | 20 |
-| Total | 407 | 102 | 13,375 |
+| Total | 407 | 102 | 3,545 |
 
-V2 stratifies the training pool by skill family or suite. RoboCasa Target and MetaWorld ML45 test tasks stay in test. VLABench, LIBERO-Plus, LIBERO-PRO, SimplerEnv, MolmoSpaces, CALVIN and ManiSkill3 are test-only. The LIBERO variants measure robustness to changes in familiar tasks. V2 removes 90 duplicate LIBERO-Plus entries and archives ManiSkill2. The table counts selectors before seed sweeps. An all-collection agent run excludes ALOHA, leaving 13,355 test entries.
+V2.1 keeps the v2 training and validation tasks and changes only the LIBERO test selection. RoboCasa Target and MetaWorld ML45 test tasks stay in test. VLABench, SimplerEnv, MolmoSpaces, CALVIN and ManiSkill3 remain test-only. Counts precede seed sweeps. An all-collection agent run excludes ALOHA, leaving 3,525 test entries.
+
+The 350 LIBERO tests measure robustness to changes in familiar tasks. Base tasks can overlap with training. Indices 0–149 cover all 150 LIBERO-PRO variants. Indices 150–349 cover 200 fixed LIBERO-Plus variants, 50 each from Spatial, Object, Goal and Long. Select `libero-pro` or `libero-plus` in the console or CLI to use zero-based indices within that subset. For example, LIBERO index 150 is Plus index 0. The two subsets count once in the total.
+
+```sh
+steward benchmark list --split-version v2.1 --split test --benchmark libero
+steward up --scenario bench:libero --split-version v2.1 --split test --index 150 --bench-mode agent
+```
+
+For comparable results, run one episode per entry at the fixed `init=0`. Use native MuJoCo EGL rendering at 128×128, 20 Hz, at most 600 steps and a 720-second episode limit. Give the agent RGB, depth, robot state and the instruction. Keep the specified perturbations and withhold simulator ground truth. Use the simulator's goal check, count timeouts and incomplete episodes as failures, and rerun infrastructure failures. Report PRO and Plus separately, breaking each result down by base suite and perturbation. The manifest records the episode settings. Selecting the split alone does not configure the wall-clock limit.
 
 Use `steward` for the built-in collection. Pass the listed `index` or use `--all` to run the selection sequentially. The default is the first entry. Split runs reject changes to fixed selectors. Unfiltered runs allow manual selection. The split applies to the benchmark CLI and console. It does not filter previous training data or independent RSI runs.
 

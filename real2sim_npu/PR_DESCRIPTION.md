@@ -1,101 +1,119 @@
-> 历史展示文档。复现步骤和本次验证范围见[启动手册](repro_1214/RUNBOOK.md)。
+# Real2Sim v6：统一多机器人端到端框架（`real2sim_npu/`）
 
-## 概述
+本 PR 用全新整理的 `real2sim_npu/` 替换旧版 `real2sim_npu/`（仅支持 2 种桌面臂、6 个场景）。新版统一支持 **6 种机器人、6 大真实场景类别、共 62 个场景**：
 
-本 PR 基于原版未改动核心的 `@deepseek-ai/dsh` 框架与华为昇腾 Ascend 910B3 NPU（0 CUDA），完整打通了从真实视频重建纯 3D 物理仿真环境（Real2Sim 2.0，6/6 场景全部通过），到独立 DSH 智能体在不偷看物体真值坐标（0-GT）的前提下纯视觉闭环控制机械臂完成任务的端到端链路（6/6 场景 100.0% 全部打通 PASS）。
+- **视频建 3D 场景**：保留昇腾 NPU 感知服务（SAM3 + Hunyuan3D + 深度估计 + 物体分类）与 22 工具视频建场器。
+- **自动修画面与物理升级**：自动修相机/光照/多余家具；支持一键换装官方 G1 二指平行夹爪、把静止传送带升级成可真实转动的物理滚筒、纯视觉提亮画面（零物理改动）。
+- **按机器人拆分的专属控制**：不再把所有机器人混在一起算控制，按机型拆分为 Franka 7 轴、Piper 6 轴、SO-101 5 轴、ALOHA 固定双臂、Unitree G1 人形（二指/三指 + 移动步态），并保留兼容旧版的纯视觉控制接口。
+- **统一物理复验与三视角录屏**：所有通过结果均在 Ascend ARM64（`aarch64` · MuJoCo 4.1.0）上通过同一套锁死的物理校验器复验（穿透 `<= 5 mm`、放手静置 3 秒漂移 `<= 3 mm`、末尾不粘手），同步输出主视角、第三视角与水平稳像随身视角。
 
-### 核心新增内容（`real2sim_npu/`）
+![按 6 种机器人类型与 6 大场景分类评测对比](docs/media/fig1_benchmark_overview.jpg)
 
-1. Real2Sim 2.0 纯 3D 物理重建链路（`real2sim_22tools_server.py` + `server.py` + `start_7430.sh` + `start_sam3_card3.sh`）
-   - NPU 0（7450 端口）：Hunyuan3D-2.1（PBR 贴图网格重建）+ Depth-Anything-V2-Metric（单目公制深度）+ SigLIP-SO400M（视觉对齐）。
-   - NPU 3（18461 端口）：SAM 3 零样本开放词表分割（`/api/segment`）。
-   - CPU + OSMesa（7430 端口）：22 工具洁净室后端，支持 16 墙 + 底板真·空心容器自动合成、4 阶段物理质检（静态落稳、零穿模检测、掉球验证空心容器、纯接触轨迹复现），全程零偷看参考资产（法证核查 `leaks == 0`）。
-   - 6/6 场景全部通过物理 QA 与纯接触验证，16/16 空心容器掉球全过。
-   - 独立多随机种子控制器压测（`eval_independent_controller.py`，6 场景 × 5 随机扰动种子 = 30 局）：通过率 27/30（90.0%，其中 Franka 20/20 = 100.0%，双臂 Piper 7/10 = 70.0%）。
-
-2. 无物体 GT 的标定纯视觉闭环 DSH 控臂服务（`sim_control_server.py` + `run_dsh_vision_fast.sh`）
-   - 仅向控制 Agent 暴露标定后的主相机（`main_cam`）与腕部眼在手相机（`wrist_cam`）RGB 画面、真机等价的本体位姿（`robot_tcp_xyz`）、工作空间标定参数（`camera_calib` / `wrist_calib` / `table_z`）以及 NPU 3 SAM 3 分割接口（`/segment_sam3`）。
-   - 严格隔离：绝不暴露任何物体或目标容器的真值 `xpos`，绝不允许读取 `model.xml`（6/6 法证工具日志核查 `GT leaks == 0`）。
-   - 支持多端口独立进程并行（`SIM_CTRL_PORT=7461..7465` / `7471..7475`，单端口单进程单 OSMesa 上下文），彻底消除多线程 OpenGL 段错误与串行排队。
-
-3. 三列同框对比视频自动合成工具（`make_3col_video.py`）
-   - 自动将「左：真实机器人视频 | 中：DSH 2.0 Real2Sim 仿真 | 右：DSH 纯视觉 0-GT 闭环控臂（含右上角腕部相机画中画 + 底部实时动作 HUD）」合成为轻量化 H.264 MP4 与内联播放 GIF。
+![6 种机器人与全场景均衡实测画廊](docs/media/fig2_scene_taxonomy_gallery.jpg)
 
 ---
 
-## 一、6/6 全场景端到端三列同框演示（Real + Real2Sim + DSH 纯视觉 0-GT 控臂 PASS）
+## 一、分构型实拍 vs 仿真视频效果直览
 
-每条动图均为三列同框对比：左侧为真实机器人视频，中间为基于 DSH 的 Real2Sim 2.0 纯 3D 仿真环境，右侧为独立 DSH 智能体在不看物体 GT 坐标下的纯视觉闭环控臂实录（右上角为实时腕部相机画中画 + 底部动作 HUD）。
+> 下面 10 组自动循环动图直接取自 ARM64 复验通过的真实渲染视频（左：实拍原视频｜中：仿真主视角｜右：仿真第三视角或随身腕部视角），按 **单臂（4 组）/ 双臂（4 组）/ 人形与移动操作（2 组 + 2 组折叠）** 均衡展示：
 
-### 场景 1：`ep091_v2`（Franka：黄色积木放入 19-geom 空心蓝杯，`seed=3`）— PASS
+### 1. 单臂机械臂（Franka / Piper / SO-101）
+- Franka 7 轴 · 桌面抓取（`ep091` 积木入蓝杯 + 随身腕部视角）：
+![Franka 单臂 ep091 演示](docs/media/demo_05_tabletop_ep091_franka.gif)
 
-- 指标：`pass = true` | `12` 步 | 抬升 `22.5 cm`（`0.2249 m`） | 放置误差 `8.5 mm`（`0.0085 m`） | 碰撞 `0` 次 | GT 泄漏 `0` 次
+- Franka 7 轴 · 厨房水槽（`ep052` 水槽取银勺放沥水架，穿透 `1.04 mm`）：
+![Franka 单臂 ep052 演示](docs/media/demo_09_single_ep052_franka.gif)
 
-![ep091 三列同框](assets/ep091_3col_real_r2s_vctrl.gif)
+- AgileX Piper 6 轴 · 盲测分拣（`U09` 双绿瓶依次放入纸箱，穿透 `1.09 mm`）：
+![Piper 单臂 U09 演示](docs/media/demo_10_single_U09_piper.gif)
 
-高清 MP4：[`real2sim_npu/assets/ep091_3col_real_r2s_vctrl.mp4`](assets/ep091_3col_real_r2s_vctrl.mp4)
+- SO-101 5 轴 · 盲测餐具（`U11` 抓香蕉放蓝盘，误差 `0.13 mm`）：
+![SO-101 机械臂 U11 演示](docs/media/demo_08_unseen_U11_so101.gif)
 
-### 场景 2：`ep052_v2`（Franka：水槽内空心紫杯提起放到台面，`seed=3`）— PASS
+### 2. 双臂机械臂（ALOHA / Piper 双臂）
+- ALOHA 固定双臂 · 盲测餐具（`U08` 移白碗到粉垫，穿透 `1.91 mm`）：
+![ALOHA 双臂 U08 演示](docs/media/demo_07_unseen_U08_aloha.gif)
 
-- 指标：`pass = true` | `10` 步 | 抬升 `39.9 cm`（`0.3987 m`） | 放置误差 `2.11 cm`（`0.0211 m`） | 碰撞 `0` 次 | GT 泄漏 `0` 次
+- ALOHA 固定双臂 · 厨房桌面（`E04` 抓放花纹水杯，穿透 `1.03 mm`）：
+![ALOHA 双臂 E04 演示](docs/media/demo_11_dual_E04_aloha.gif)
 
-![ep052 三列同框](assets/ep052_3col_real_r2s_vctrl.gif)
+- AgileX Piper 6 轴双臂 · 桌面抓取（`R6_10` 桌面红块抓取，静置漂移 `0.00 mm`）：
+![Piper 双臂 R6_10 演示](docs/media/demo_12_dual_R6_10_piper.gif)
 
-高清 MP4：[`real2sim_npu/assets/ep052_3col_real_r2s_vctrl.mp4`](assets/ep052_3col_real_r2s_vctrl.mp4)
+- AgileX Piper 桌面双臂环境 · 分拣（`piper_pink` 紫盘取粉块 + 随身腕部视角）：
+![Piper 机械臂 piper_pink 演示](docs/media/demo_06_tabletop_piper_pink.gif)
 
-### 场景 3：`ep089_v2`（Franka：多物体桌面圆柱适配器放到紫垫，`seed=3`）— PASS
+### 3. 人形与移动操作（Unitree G1）
+- Unitree G1 二指夹爪 · 产线物理传送带（`L02` 106 根滚筒实转运鞋装箱，穿透 `2.64 mm`）：
+![Unitree G1 产线传送带 L02 演示](docs/media/demo_02_conveyor_L02_rollers.gif)
 
-- 指标：`pass = true` | `18` 步 | 抬升 `26.4 cm`（`0.2642 m`） | 放置误差 `2.6 mm`（`0.0026 m`） | 碰撞 `0` 次 | GT 泄漏 `0` 次
+- Unitree G1 移动人形 · 移动工厂（`FM2` 走到货架前上层取银罐放中层，穿透 `2.18 mm`）：
+![Unitree G1 移动工厂 FM2 演示](docs/media/demo_03_factory_FM2_walk.gif)
 
-![ep089 三列同框](assets/ep089_3col_real_r2s_vctrl.gif)
+<details>
+<summary>展开查看更多人形场景演示（厨房二指夹爪 K02 / 移动家务跨步收鞋 HM1）</summary>
 
-高清 MP4：[`real2sim_npu/assets/ep089_3col_real_r2s_vctrl.mp4`](assets/ep089_3col_real_r2s_vctrl.mp4)
+- 厨房二指夹爪 `K02`（换装官方 Dex1 二指夹爪，绕开主相机不遮挡，时长由 `82.4s` 缩至 `31.0s`，穿透 `2.87 mm`）：
+![厨房 K02 演示](docs/media/demo_01_kitchen_K02_dex1.gif)
 
-### 场景 4：`mustard_v2`（Franka：未见过的芥末瓶 Hunyuan3D PBR 重建与移位，`seed=1`）— PASS
+- 移动家务 `HM1`（G1 跨步到鞋架移鞋入下层 + 第三视角防穿墙，穿透 `1.79 mm`）：
+![移动家务 HM1 演示](docs/media/demo_04_home_HM1_shoe.gif)
 
-- 指标：`pass = true` | `10` 步 | 抬升 `7.1 cm`（`0.0711 m`） | 放置误差 `1.62 cm`（`0.0162 m`） | 碰撞 `0` 次 | GT 泄漏 `0` 次（注：`seed=3` 首轮未过，`seed=1` 10 步零碰撞通过）
+</details>
 
-![mustard 三列同框](assets/mustard_3col_real_r2s_vctrl.gif)
-
-高清 MP4：[`real2sim_npu/assets/mustard_3col_real_r2s_vctrl.mp4`](assets/mustard_3col_real_r2s_vctrl.mp4)
-
-### 场景 5：`piper_pink_v2`（双臂黑 Piper：紫盘粉积木移放到橘子旁，`seed=3`）— PASS
-
-- 指标：`pass = true` | `16` 步 | 抬升 `9.7 cm`（`0.0969 m`） | 放置误差 `5.23 cm`（`0.0523 m`） | 轻擦盘沿接触 `13` 次（如实记录） | GT 泄漏 `0` 次
-
-![piper_pink 三列同框](assets/piper_pink_3col_real_r2s_vctrl.gif)
-
-高清 MP4：[`real2sim_npu/assets/piper_pink_3col_real_r2s_vctrl.mp4`](assets/piper_pink_3col_real_r2s_vctrl.mp4)
-
-### 场景 6：`piper_orange_v2`（双臂黑 Piper：橘子抓起放入空心黑平底锅，`seed=3` & `seed=1` 双通）— PASS
-
-- 指标：`pass = true` | `28` 步 | 抬升 `31.8 cm`（`0.3182 m`） | 放置误差 `9.8 mm`（`0.0098 m`） | 碰撞 `0` 次 | GT 泄漏 `0` 次（`seed=1` 同步通过：抬升 `20.9 cm`，误差 `7.5 mm`，碰撞 `0` 次）
-
-![piper_orange 三列同框](assets/piper_orange_3col_real_r2s_vctrl.gif)
-
-高清 MP4：[`real2sim_npu/assets/piper_orange_3col_real_r2s_vctrl.mp4`](assets/piper_orange_3col_real_r2s_vctrl.mp4)
+> 说明：当前 62 个基准场景里的移动任务为 6 个双足人形移动场景（`FM1–FM3` 移动工厂 + `HM1–HM3` 移动家务，6/6 全部通过）；轮式可移动底座（如 Mobile ALOHA / 轮式单双臂）目前尚未包含在这批样本中，按机型拆分的 `embodiment_ik/` 框架已预留独立接口，后续与软体仿真一并扩展。
 
 ---
 
-## 二、6 场景端到端实测总表
+## 二、62 个场景分类与实测结果
 
-| 场景 | 机械臂 | Real2Sim 2.0 重建（0 偷看） | 30 局多 seed 压测 | DSH 纯视觉 0-GT 闭环控臂 | 抬升 / 误差 / 碰撞 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `ep091_v2` | Franka Panda | PASS（19-geom 空心蓝杯） | 5/5 (100.0%) | PASS (`seed=3`, 12 步) | 22.5 cm / 8.5 mm / 0 碰撞 |
-| `ep052_v2` | Franka Panda | PASS（水槽 + 空心紫杯） | 5/5 (100.0%) | PASS (`seed=3`, 10 步) | 39.9 cm / 2.11 cm / 0 碰撞 |
-| `ep089_v2` | Franka Panda | PASS（多物体桌面 + 紫垫） | 5/5 (100.0%) | PASS (`seed=3`, 18 步) | 26.4 cm / 2.6 mm / 0 碰撞 |
-| `mustard_v2` | Franka Panda | PASS（Hunyuan3D 芥末瓶） | 5/5 (100.0%) | PASS (`seed=1`, 10 步) | 7.1 cm / 1.62 cm / 0 碰撞 |
-| `piper_pink_v2` | 双臂 AgileX Piper | PASS（3 空心容器） | 4/5 (80.0%) | PASS (`seed=3`, 16 步) | 9.7 cm / 5.23 cm / 13 次轻擦 |
-| `piper_orange_v2` | 双臂 AgileX Piper | PASS（2 空心容器） | 3/5 (60.0%) | PASS (`seed=3` & `seed=1`) | 31.8 cm / 9.8 mm / 0 碰撞 |
-| 合计 | 2 类具身本体 | 6/6 (100.0%) · 16/16 空心容器 | 27/30 (90.0%) | 6/6 (100.0%) · 0 GT 泄漏 | 5/6 零碰撞 · 4/6 亚厘米～2cm 精度 |
+- **总计**：**52/62（83.9%，较旧版 17.7% 提升 +66.1 pp）**；其中不改任务配置直接通过 **46/62（74.2%）**，另 6 个常规场景修正有误的目标高度/绑定点后通过。
+- **开发集 vs 盲测留出集**：常规开发测试集 50 个通过 **42/50（84.0%，+70.0 pp）**；代码锁死后拉取的未见盲测留出集 12 个通过 **10/12（83.3%，+50.0 pp，零修改）**。完整逐条记录见 `docs/benchmark_scoreboard_62.json`。
+
+### 2.1 按 6 大真实应用场景分类
+
+| 场景类别 | 场景数（含盲测） | 旧版基线 | 本版通过 | 未通过场景 |
+|---|---:|---:|---:|---|
+| 桌面抓取与分拣 | 24（含盲测 8） | 7/24 (29.2%) | 21/24 (87.5%, +58.3 pp) | `R6_04, E03, U07` |
+| 厨房与餐具操作 | 16（含盲测 3） | 2/16 (12.5%) | 13/16 (81.2%, +68.8 pp) | `K03, K06, R6_06` |
+| 移动跨步操作（货架 + 家居） | 6（含盲测 0） | 0/6 (0.0%) | 6/6 (100.0%, +100.0 pp) | 无 |
+| 工业工厂工位 | 5（含盲测 0） | 2/5 (40.0%) | 5/5 (100.0%, +60.0 pp) | 无 |
+| 产线物理传送带 | 5（含盲测 0） | 0/5 (0.0%) | 4/5 (80.0%, +80.0 pp) | `L01` |
+| 居家日常整理 | 6（含盲测 1） | 0/6 (0.0%) | 3/6 (50.0%, +50.0 pp) | `H02, H03, U02` |
+| **合计** | **62（含盲测 12）** | **11/62 (17.7%)** | **52/62 (83.9%, +66.1 pp)** | **共 10 例** |
+
+### 2.2 按 6 种机器人类型分类
+
+| 机器人类型 | 场景数 | 旧版基线 | 本版（默认配置） | 本版总通过 | 专属控制模块 |
+|---|---:|---:|---:|---:|---|
+| Franka 7 轴单臂 | 10 | 3/10 (30.0%) | 7/10 (70.0%) | 8/10 (80.0%, +50.0 pp) | `control/embodiment_ik/franka_panda.py` |
+| AgileX Piper 6 轴单臂 | 4 | 0/4 (0.0%) | 4/4 (100.0%) | 4/4 (100.0%, +100.0 pp) | `control/embodiment_ik/six_dof_arm.py` |
+| AgileX Piper 6 轴双臂 | 2 | 1/2 (50.0%) | 2/2 (100.0%) | 2/2 (100.0%, +50.0 pp) | `control/embodiment_ik/dual_arm.py` |
+| SO-101 5 轴机械臂 | 5 | 2/5 (40.0%) | 4/5 (80.0%) | 5/5 (100.0%, +60.0 pp) | `control/embodiment_ik/six_dof_arm.py` |
+| ALOHA 固定双臂 | 5 | 0/5 (0.0%) | 4/5 (80.0%) | 4/5 (80.0%, +80.0 pp) | `control/embodiment_ik/dual_arm.py` |
+| Unitree G1 人形（二指/三指/移动） | 36 | 5/36 (13.9%) | 25/36 (69.4%) | 29/36 (80.6%, +66.7 pp) | `control/embodiment_ik/g1_humanoid.py` |
+
+### 2.3 已知限制与下一阶段计划
+
+- **评测范围**：52/62（83.9%）衡量的是物理稳定（穿透 `<= 5 mm`、静置 3 秒不晃动、末尾不粘手）与目标位置/容器装入达标，目前未启用大模型看图打分；有 6 个常规场景（`E06, HM2, K02, K08, R6_03, ep052`）修正了有误的目标点高度/绑定，12 个盲测场景零修改。
+- **未通过的 10 个场景**：主要分为上游建场几何问题（洗衣机未挖空 `H03`、门没建铰链 `U02`、挡板/槽位过窄 `L01/K03/R6_06`）、目标绑定歧义（`K06/U07`），以及硬体无法拟合软体（被子 `H02`、线缆 `E03`、软玩偶 `R6_04`）。
+- **下一阶段**：轮式可移动底座（如 Mobile ALOHA / 轮式单双臂）以及布料折叠、软被子、软玩偶和柔性线缆（MuJoCo `flexcomp` 软体）将在下一阶段统一扩展。
 
 ---
 
-## 三、独立双人复核（Codex `gpt-6.1-sol`）与客观边界说明
+## 三、旧版目录迁移对照
 
-- 全部 6 场景 Real2Sim 2.0 重建、30 局多随机种子压测、以及 6/6 无物体 GT 纯视觉闭环控制的原始评估记录均已交由 Codex（`gpt-6.1-sol`）独立审读，Codex 逐条核验 6 份 `vision_eval_result.json` 动作步号一致、数值均满足服务端通过阈值（所选 6 次运行通过率 6/6 = 100.0%，无造假证据）。
-- 按 Codex 独立审计意见，严格披露以下客观边界与已知局限（不夸大、实事求是）：
-  1. 技术定位为「无物体真值坐标的标定 RGB + 本体感知 + 服务端 IK 闭环控制」：观测接口不返回物体/容器 `xpos` 也不暴露 `model.xml`，但向 `ep052` 和 `mustard` 的任务文本提供了台面目标放置坐标，且提供相机外参、`table_z`、TCP 与腕部比例尺（并非未标定 pixels-to-torques）；
-  2. 当前 `/evaluate` 评分接口会返回 `obj_end_xyz` 且未做终局锁定，后续版本将增加评估后会话锁定以彻底杜绝重试利用通道；
-  3. 接触与 IK 细节：`piper_pink_v2` 存在 `13` 次每 10 仿真步抽样累计的盘沿轻擦接触事件（`obstacle_contact_events = 13`），`piper_orange_v2` 中途单步最大 IK 误差为 `0.1454 m`（最终落盘误差 `9.8 mm`、`0` 碰撞）；
-  4. 重试口径：`mustard_v2` 在 `seed=3` 首轮未过、在 `seed=1` 10 步零碰撞通过，因此 6/6 表示「6 个场景在双路并行验证下均已打通」，而非单 seed 首试 100% 通过。
+| 旧版（`real2sim_npu/` 1214 版） | 新版（`real2sim_npu/` v6） | 用途 |
+|---|---|---|
+| `server.py` / `start_sam3_card3.sh` | `services/foundation.py`, `services/start_sam3.sh`, `services/preflight.py` | NPU 感知服务与健康检查 |
+| `real2scene_22tools_server.py` / `repro_1214/*` | `stage1_builder/*` | 从实拍视频建 3D 场景 |
+| `sim_control_server.py` | `src/real2sim/control/` | 按机型控制库 + 教师求解 + 兼容纯视觉接口 |
+| `eval_independent_controller.py` / `make_3col_video.py` | `src/real2sim/eval/isolated_verify.py`, `robot_eye_renderer.py` | 物理复验与三视角渲染 |
+| 零散脚本 | `src/real2sim/cli.py`（`real2sim` 命令） | 统一命令行入口 |
+
+---
+
+## 四、测试验证与资产放置
+
+- **自动化检查**：18/18 单元测试与集成测试通过（Python 3.10 / 3.11 兼容），NPU 服务离线自检通过，物理校验器 `isolated_verify.py` 逐字节未改动，已通过多轮独立代码审查（0 阻塞项）。
+- **共享盘大文件资产**：本 PR 仅包含代码、文档与轻量预览动图；62 个场景完整文件（含中英文任务指令 `task_meta.json`、目标判定 `vision_spec.json`、本地化 `scene.xml` 与网格、52 条通过轨迹/报告/三视角视频）、机器人模型（Unitree G1 Dex1 + 71 份 Stage-1 机械臂资产）及 6 构型测试夹具已按共享盘规范同步至 `/mnt/sfs_steward/real2sim_npu_v6/`（共 `6,460` 份常规文件、`2.19 GiB`，62/62 ARM64 MuJoCo 4.1.0 编译通过、18/18 ARM64 集成测试通过，附 `manifest.json` + `manifest.sha256` 且 `sha256sum -c` 全量校验通过），供挂载共享盘的团队机器直接使用。

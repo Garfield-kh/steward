@@ -329,11 +329,29 @@ class LiteMotion:
                                     return True
                     return False
 
-                def _has_grasp_evidence(measured):
+                def _has_grasp_evidence(measured, gcmd=None):
                     if not isinstance(measured, dict):
                         return False
                     grippers = measured.get("grippers")
                     if isinstance(grippers, dict):
+                        if isinstance(gcmd, dict):
+                            # RoboTwin dual-arm: check the specific arm(s) that closed
+                            closed_arms = [
+                                arm_k for arm_k, gv in gcmd.items()
+                                if gv == "close" or (isinstance(gv, (int, float)) and not isinstance(gv, bool) and float(gv) <= 0.15)
+                            ]
+                            if closed_arms:
+                                matched_any = False
+                                for arm_k in closed_arms:
+                                    aliases = {"L": ("L", "left", "gripper_left"), "R": ("R", "right", "gripper_right")}.get(str(arm_k).upper(), (str(arm_k),))
+                                    for ak in aliases:
+                                        gstate = grippers.get(ak)
+                                        if isinstance(gstate, dict):
+                                            matched_any = True
+                                            if gstate.get("holding") is True:
+                                                return True
+                                if matched_any:
+                                    return False
                         for gv in grippers.values():
                             if isinstance(gv, dict) and gv.get("holding") is True:
                                 return True
@@ -424,15 +442,15 @@ class LiteMotion:
                                             note = f"Waypoint {i} stalled without reaching target. Check obstacles/residuals and replan."
                                             stalled_exit = True
                                             break
-                            # Non-destructive plateau early-exit for default arrival (saves motionless ticks without false aborts)
-                            elif mode == "arrival" and not item.get("require_arrived") and offset >= 12:
+                            # Non-destructive plateau early-exit for default arrival (strictly motionless: <1.5mm over 24 ticks / 1.2s)
+                            elif mode == "arrival" and not item.get("require_arrived") and offset >= 20:
                                 if plateau_anchor is None:
                                     plateau_anchor = measured
                                     plateau_chunks = 0
                                 else:
                                     plateau_chunks += 1
-                                    if plateau_chunks >= 4:
-                                        if _progress_made(plateau_anchor, measured, pos_tol=0.003, yaw_tol=0.015, rot_tol=0.015, joint_tol=0.008):
+                                    if plateau_chunks >= 6:
+                                        if _progress_made(plateau_anchor, measured, pos_tol=0.0015, yaw_tol=0.010, rot_tol=0.012, joint_tol=0.006):
                                             plateau_anchor = measured
                                             plateau_chunks = 0
                                         else:
@@ -452,16 +470,25 @@ class LiteMotion:
                                 break
                             if failure_reason == "ok":
                                 failure_reason = "partial_progress"
-                            continue
-                    job["log"].append(f"waypoint {i} elapsed")
+                    else:
+                        job["log"].append(f"waypoint {i} elapsed")
                 if stalled_exit:
                     break
                 if item.get("require_hold") and "gripper" in cmd:
                     gcmd = cmd["gripper"]
-                    is_close = (gcmd == "close") or (isinstance(gcmd, dict) and any(v == "close" for v in gcmd.values()))
+                    is_close = (
+                        gcmd == "close"
+                        or (
+                            isinstance(gcmd, dict)
+                            and any(
+                                v == "close" or (isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) <= 0.15)
+                                for v in gcmd.values()
+                            )
+                        )
+                    )
                     if is_close:
                         measured_hold = rt.robot.state()
-                        if not _has_grasp_evidence(measured_hold):
+                        if not _has_grasp_evidence(measured_hold, gcmd):
                             waypoint_residuals.append(_residual_info(measured_hold, "grasp_missed"))
                             job["log"].append(f"waypoint {i} grasp_missed")
                             status = "failed"

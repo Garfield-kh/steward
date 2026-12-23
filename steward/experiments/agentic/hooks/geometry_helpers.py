@@ -191,15 +191,23 @@ def summarize_cameras(data_dir, max_masks: int = 24, max_native: int = 24) -> di
             if "program_tracks_json" in f0:
                 try:
                     raw_tr = json.loads(str(f0["program_tracks_json"]))
-                    if isinstance(raw_tr, dict) and raw_tr:
-                        tr_out = {}
+                    tr_list = []
+                    if isinstance(raw_tr, list):
+                        for item in raw_tr[:16]:
+                            if isinstance(item, dict):
+                                tr_list.append({
+                                    k: item[k] for k in ("id", "label", "category", "position", "p", "state", "status") if k in item
+                                })
+                    elif isinstance(raw_tr, dict):
                         for tid, tval in list(raw_tr.items())[:16]:
                             if isinstance(tval, dict):
-                                tr_out[str(tid)] = {
-                                    k: tval[k] for k in ("label", "category", "position", "p", "status") if k in tval
-                                }
-                        if tr_out:
-                            out["_program_tracks"] = tr_out
+                                row = {"id": str(tid)}
+                                for k in ("label", "category", "position", "p", "state", "status"):
+                                    if k in tval:
+                                        row[k] = tval[k]
+                                tr_list.append(row)
+                    if tr_list:
+                        out["_program_tracks"] = tr_list
                 except Exception:
                     pass
     for cam_name, fname in cam_files.items():
@@ -271,6 +279,17 @@ def summarize_cameras(data_dir, max_masks: int = 24, max_native: int = 24) -> di
                 rows.sort(key=lambda r: r["px"], reverse=True)
                 entry["masks"] = rows[:max_masks]
             out[cam_name] = entry
+    # Soft byte-budget guard (< 48 KiB) so result never trips python_worker's 64 KiB JSON limit
+    try:
+        if len(json.dumps(out, allow_nan=False).encode("utf-8")) > 49152:
+            if "_native_objects" in out and len(out["_native_objects"]) > 12:
+                out["_native_objects"] = out["_native_objects"][:12]
+            if len(json.dumps(out, allow_nan=False).encode("utf-8")) > 49152:
+                for ck, cv in out.items():
+                    if not ck.startswith("_") and isinstance(cv, dict) and isinstance(cv.get("masks"), list):
+                        cv["masks"] = cv["masks"][:12]
+    except Exception:
+        pass
     return out
 
 
@@ -547,7 +566,8 @@ def check_placement_3d(obj_pts, support_pts, xy_margin_m: float = 0.0, z_tol_m: 
     inside_xy = bool(min_xy_margin >= float(xy_margin_m))
     xy_offset = float(math.hypot(float(o_ctr[0] - s_ctr[0]), float(o_ctr[1] - s_ctr[1])))
     z_clearance = float(o_min[2] - s_max[2])
-    z_ok = bool(o_ctr[2] >= float(s_min[2]) - float(z_tol_m) and z_clearance <= float(z_tol_m))
+    # Object bottom must not be buried far below support bottom, and not floating above support top
+    z_ok = bool(float(o_min[2]) >= float(s_min[2]) - float(z_tol_m) and z_clearance <= float(z_tol_m))
 
     return {
         "obj_center_odom": [round(float(v), 4) for v in o_ctr],

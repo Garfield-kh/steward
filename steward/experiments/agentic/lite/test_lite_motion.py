@@ -440,10 +440,10 @@ class TestLite(unittest.TestCase):
             job2 = lm2.wait(lm2.run(rec2["id"])["id"], 10.)
         self.assertEqual(job2["state"], "succeeded")
         self.assertEqual(job2["postcondition"]["commands"], 2)
-        self.assertLess(job2["postcondition"]["ticks"], 50)
+        self.assertLess(job2["postcondition"]["ticks"], 60)
         self.assertTrue(any(r.get("reason") == "settled_plateau" for r in job2["postcondition"]["waypoint_residuals"]))
 
-        # 3. summarize_cameras exposes _native_objects + check_placement_3d verifies containment
+        # 3. summarize_cameras exposes _native_objects + _program_tracks (list schema) + check_placement_3d verifies containment
         hooks_dir = str(_Path(__file__).resolve().parents[1] / "hooks")
         if hooks_dir not in _sys.path:
             _sys.path.insert(0, hooks_dir)
@@ -460,14 +460,14 @@ class TestLite(unittest.TestCase):
                 native_objects_json=np.array(_json.dumps([
                     {"id": "e:1", "category": "fridge", "position": [2.0, 0.5, 1.0], "sizeM": [0.8, 0.8, 1.6], "lastSeenAgoS": 1.0}
                 ])),
-                program_tracks_json=np.array(_json.dumps({"bowl_1": {"label": "black bowl", "position": [0.5, 0.1, 0.8]}})),
+                program_tracks_json=np.array(_json.dumps([{"id": "bowl_1", "category": "bowl", "position": [0.5, 0.1, 0.8], "state": "measured"}])),
             )
             s = summarize_cameras(p)
             self.assertIn("_native_objects", s)
             self.assertEqual(s["_native_objects"][0]["category"], "fridge")
             self.assertIn("suggested_base", s["_native_objects"][0]["reach"])
             self.assertIn("_program_tracks", s)
-            self.assertIn("bowl_1", s["_program_tracks"])
+            self.assertEqual(s["_program_tracks"][0]["id"], "bowl_1")
         ok_res = check_placement_3d(
             {"bbox_min": [0.45, 0.05, 0.80], "bbox_max": [0.55, 0.15, 0.88]},
             {"bbox_min": [0.35, -0.05, 0.78], "bbox_max": [0.65, 0.25, 0.81]},

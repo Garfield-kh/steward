@@ -15731,8 +15731,8 @@ class UniversalEgoRuntime:
         target_ids: list[str] | None = None,
         target_prompts: list[str] | None = None,
         budget_s: float = 25.0,
-    ) -> float | None:
-        """Re-observe live sensors after a motion skill with bounded wall-clock budget and target-scoped prompts."""
+    ) -> frozenset[str] | None:
+        """Return object IDs detected by this observation, or None if the observation failed."""
         scope = self._reobserve_scope
         eff_ids = target_ids if target_ids is not None else (scope.get("target_ids") if isinstance(scope, dict) else None)
         eff_prompts = target_prompts if target_prompts is not None else (scope.get("target_prompts") if isinstance(scope, dict) else None)
@@ -15756,8 +15756,9 @@ class UniversalEgoRuntime:
                 prompts_override=scoped_prompts,
                 cameras_override=scoped_cams,
             )
+            visible = frozenset(item["id"] for item in obs["visible"])
             self._last_reobserve_ok = True
-            return float(obs.get("t", self.stamp))
+            return visible
         except (_EpisodeEnded, _SkillAborted, _SkillBudgetExceeded):
             self._last_reobserve_ok = False
             raise
@@ -15776,8 +15777,8 @@ class UniversalEgoRuntime:
         target_ids: list[str] | None = None,
         target_prompts: list[str] | None = None,
         budget_s: float = 25.0,
-    ) -> float | None:
-        """Invoke ``_safe_post_motion_reobserve`` with target scope while staying compatible with 1-arg test mocks."""
+    ) -> frozenset[str] | None:
+        """Limit post-motion sensing to the requested targets and return the IDs seen in that pass."""
         self._last_reobserve_ok = True
         prev_scope = self._reobserve_scope
         self._reobserve_scope = {
@@ -18173,36 +18174,33 @@ class UniversalEgoRuntime:
             retract_partial = True
             job.log.append(f"post-release retract stalled ({exc}); object already released (retract_partial=True)")
 
-        pre_reobs_t = float(self.stamp)
         try:
-            obs_t = self._reobserve_after_motion(
+            observed_ids = self._reobserve_after_motion(
                 run_vlm=False,
                 target_ids=[x for x in (prev_held, sup_id) if isinstance(x, str) and x],
             )
         except _SkillBudgetExceeded:
             if not retract_partial:
                 raise
-            obs_t = None
+            observed_ids = None
         hdr_after = self._read_proprio()
         grip_after = (self._extract_side_gripper(hdr_after, arm) or self.gripper_states.get(arm) or {}) if arm else (hdr_after.get("gripper") or self.gripper_state)
         holding_after = bool(self._arm_holding_check(grip_after, arm) or grip_after.get("holding") is True)
         placed_arr = placed_est.copy()
-        actual_on: str | None = sup_id
+        actual_on: str | None = None
         other_held = {x for x in (self.holding_left, self.holding_right, self.held_id) if x is not None}
         reobs_matched = False
-        reobs_had_fresh_scene = False
+        # Paused simulators can deliver a new camera frame without advancing the simulation clock.
         with self._lock:
             p_obj = self.objects.get(prev_held) if prev_held else None
-            if obs_t is not None:
-                reobs_had_fresh_scene = any(float(o.last_seen) > pre_reobs_t + 1e-4 for o in self.objects.values())
-            if p_obj is not None and obs_t is not None and p_obj.last_seen > pre_reobs_t + 1e-4:
+            if p_obj is not None and observed_ids and p_obj.id in observed_ids:
                 placed_arr = p_obj.center.copy()
                 actual_on = p_obj.on
                 reobs_matched = True
-            elif obs_t is not None and not retract_partial and prev_held is None:
+            elif observed_ids and not retract_partial and prev_held is None:
                 near_fresh = [
                     o for o in self.objects.values()
-                    if o.id != sup_id and o.id not in other_held and o.last_seen > pre_reobs_t + 1e-4
+                    if o.id in observed_ids and o.id != sup_id and o.id not in other_held
                     and o.category not in _SUPPORT_CATS
                     and math.hypot(float(o.center[0]) - float(placed_est[0]), float(o.center[1]) - float(placed_est[1])) <= 0.18
                 ]
@@ -18214,8 +18212,6 @@ class UniversalEgoRuntime:
                     placed_arr = best_o.center.copy()
                     actual_on = best_o.on
                     reobs_matched = True
-            elif p_obj is not None:
-                actual_on = p_obj.on
 
             off_target_m: float | None = None
             off_warning = ""
@@ -18235,8 +18231,9 @@ class UniversalEgoRuntime:
                     and abs(float(placed_arr[1]) - float(dest_obj.center[1])) <= tol_y
                 )
                 tol_d = math.hypot(tol_x, tol_y)
-                on_target = bool(actual_on == sup_id and footprint_inside)
-                if not on_target:
+                if reobs_matched:
+                    on_target = actual_on == sup_id and footprint_inside
+                if on_target is False:
                     off_warning = f" OFF_TARGET(actual_on={actual_on!r}, off_target_m={off_target_m:.3f}m, tol={tol_d:.2f}m)"
             else:
                 off_target_m = round(float(math.hypot(float(placed_arr[0]) - ox_tgt, float(placed_arr[1]) - oy_tgt)), 4)
@@ -18263,16 +18260,16 @@ class UniversalEgoRuntime:
 
         placed_pos = [round(float(v), 4) for v in placed_arr]
         fresh_verified = bool(reobs_matched and not holding_after and on_target is True)
-        # A completed release can precede the next sensor tick. A partial retract needs positive evidence.
-        waiting_for_frame = not retract_partial and not holding_after and obs_t is not None and not (
-            reobs_had_fresh_scene or reobs_matched
-        )
-        job.state = "succeeded" if fresh_verified or waiting_for_frame else "failed"
+        # An empty observation can confirm release only through the gripper. A partial retract needs visual evidence.
+        released_unverified = not retract_partial and not holding_after and observed_ids == frozenset()
+        job.state = "succeeded" if fresh_verified or released_unverified else "failed"
         off_str = f", off_target_m={off_target_m:.3f}m" if off_target_m is not None else ""
         retract_str = ", retract_partial=True" if retract_partial else ""
+        outcome = "placed" if fresh_verified else "place unconfirmed for"
+        position_label = "placed_pos" if reobs_matched else "estimated_pos"
         job.message = (
-            f"placed {prev_held or 'object'}" + (f" on {sup_id}" if sup_id else "")
-            + f" (holding_after={holding_after}, placed_pos={placed_pos}{off_str}, actual_on={actual_on!r}, verified={fresh_verified}{retract_str}){off_warning}"
+            f"{outcome} {prev_held or 'object'}" + (f" on {sup_id}" if sup_id else "")
+            + f" (holding_after={holding_after}, {position_label}={placed_pos}{off_str}, actual_on={actual_on!r}, verified={fresh_verified}{retract_str}){off_warning}"
         )
         job.postcondition = {
             "released": prev_held,
@@ -18285,6 +18282,7 @@ class UniversalEgoRuntime:
             "verified": fresh_verified,
             **({"requires_reobserve": True} if not fresh_verified else {}),
             "placed_pos": placed_pos,
+            "position_source": "observed" if reobs_matched else "estimated",
             "off_target_m": off_target_m,
             "actual_on": actual_on,
             **({"retract_partial": True} if retract_partial else {}),

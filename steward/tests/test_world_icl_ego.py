@@ -1361,8 +1361,8 @@ def test_robocasa_rc1_perception_scoping_wrist_skip_pipelining_lru_and_startup_d
     mug.camera = "robot0_agentview_left"
     captured_kw: dict[str, Any] = {}
     monkeypatch.setattr(rt, "_refresh_perception", lambda **kw: (captured_kw.update(kw) or {"t": 2.0, "visible": [], "objects": []}))
-    t_ret = rt._safe_post_motion_reobserve(run_vlm=False, target_ids=[mug.id], budget_s=22.0)
-    assert t_ret == 2.0
+    visible = rt._safe_post_motion_reobserve(run_vlm=False, target_ids=[mug.id], budget_s=22.0)
+    assert visible == frozenset()
     assert rt._last_reobserve_ok is True
     assert captured_kw["abort_on_stop"] is True
     assert captured_kw["live_deadline"] is not None
@@ -1664,7 +1664,7 @@ def test_ego_fix_mw8_corridor_filtered_transit_z_and_fixed_place_wp_cap(monkeypa
     monkeypatch.setattr(rt, "_move_world_xyz", lambda x, y, z, **kw: (moves.append((float(x), float(y), float(z), int(kw.get("max_steps_per_wp", 35)))) or tcp.__setitem__(slice(None), [float(x), float(y), float(z)]) or (True, False)))
     monkeypatch.setattr(rt, "_tcp_map_pos", lambda *a, **kw: np.array(tcp, float))
     monkeypatch.setattr(rt, "_set_gripper", lambda st, **kw: {"state": st, "holding": False})
-    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda run_vlm=False: 1.0)
+    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda run_vlm=False: frozenset())
     plan = {
         "on": tbl.id, "spot": [0.15, 0.20, 0.04], "gripSpot": [0.15, 0.20, 0.04],
         "approachZ": 0.12, "wristYaw": 0.0, "wristRoll": 0.0,
@@ -1738,7 +1738,7 @@ def test_ego_fix_rc5_mobile_place_retract_clearance_and_radial_pullback(monkeypa
     monkeypatch.setattr(rt, "_move_planar_pose", lambda yaw, r, l, **kw: (planar_calls.append((float(yaw), float(r), float(l))) or (True, False)))
     monkeypatch.setattr(rt, "_tcp_map_pos", lambda *a, **kw: np.array(tcp, float))
     monkeypatch.setattr(rt, "_set_gripper", lambda st, **kw: {"state": st, "holding": False})
-    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda run_vlm=False: 1.0)
+    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda run_vlm=False: frozenset())
     plan = {
         "on": sink.id, "into": True, "spot": [0.65, 0.0, 0.82], "gripSpot": [0.65, 0.0, 0.82],
         "approachZ": 0.96, "wristYaw": 0.0, "wristRoll": 0.0,
@@ -2326,7 +2326,7 @@ def test_ego_fix_rc10_mobile_place_post_release_clearance_guard(monkeypatch):
     monkeypatch.setattr(rt, "_tcp_map_pos", lambda *a, **kw: np.array(tcp, float))
     monkeypatch.setattr(rt, "_set_gripper", lambda st, **kw: (setattr(rt.link, "holding", st == "close") or {"state": st, "holding": st == "close"}))
     monkeypatch.setattr(rt, "_step_clock", lambda dt=0.04: 0.0)
-    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda **kw: 1.0)
+    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda **kw: frozenset())
 
     job = _SkillJob(id="j_rc10", skill="place", receipt="r_rc10")
     rt._execute_place(job, {
@@ -3200,7 +3200,7 @@ def test_ego_fix_rt9_table_relative_floor_pad_place_retract_yaw_and_open_settle(
     monkeypatch.setattr(rt, "_move_world_xyz", lambda x, y, z, **kw: (retract_wys.append(float(kw.get("wrist_yaw", 0.0))) or tcp.__setitem__(slice(None), [x, y, z]) or (True, False)))
     monkeypatch.setattr(rt, "_tcp_map_pos", lambda *a, **kw: np.array(tcp, float))
     monkeypatch.setattr(rt, "_set_gripper", lambda st, **kw: {"state": st, "holding": False})
-    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda **kw: 1.0)
+    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda **kw: frozenset())
     j_p = _SkillJob(id="j_rt9", skill="place", receipt="r_rt9")
     rt._execute_place(j_p, pred["plan"])
     assert retract_wys and retract_wys[-1] == pytest.approx(0.62, abs=0.005)  # retract preserves wy!
@@ -3278,7 +3278,7 @@ def test_ego_fix_rt10_native_synchronized_bimanual_pick_and_place(monkeypatch):
     assert any("gripper" in c and "fl_link6" in c["gripper"] and "fr_link6" in c["gripper"] for c in cmds_sent)
 
     # Lockstep bimanual place releases both arms cleanly
-    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda **kw: 2.0)
+    monkeypatch.setattr(rt, "_safe_post_motion_reobserve", lambda **kw: frozenset())
     pred_pl = rt.predict("place", {"at": [0.46, 0.0, 0.80]})
     assert pred_pl["feasible"] is True and pred_pl["plan"].get("bimanualPlace") is True
     j_pl = _SkillJob(id="j_rt10_pl", skill="place", receipt="r_rt10_pl")

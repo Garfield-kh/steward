@@ -50,12 +50,11 @@ def plan(args: argparse.Namespace) -> list[DriverConfig]:
             if not training and (params.get("key", "0") != "0" or params.get("init", "0") != "0"):
                 raise ValueError(f"Changed V0 initial state for {group}/{index}")
             task = f"{params['suite']}/{params['task-id']}" if group == "libero" else params["task"]
-            body = spec.get("suite_bodies", {}).get(params.get("suite"), spec["body"])
-            values = dict(params, root=str(root), python=str(root / spec["python"]), body=body)
-            env = {k: v.format_map(values) for k, v in spec.get("env", {}).items()}
-            env.update(STEWARD_BODY=body, STEWARD_BENCH_RENDERER="native")
-            argv = ["env", "-C", str(root), *(a.format_map(values) for a in spec["port"]),
-                    "--port", "{port}", "--out", "{out}"]
+            body = benchmark.episode_body(root, spec, row)
+            command, resolved = benchmark._command(root, spec, params, body, "{port}", "{out}", "native")
+            port_keys = {*spec.get("env", {}), "STEWARD_BODY", "STEWARD_BENCH_RENDERER", "STEWARD_PROFILE_PATH"}
+            env = {key: value for key, value in resolved.items() if key in port_keys}
+            argv = ["env", "-C", str(root), *command]
             robotwin_seed = None
             if group == "robotwin":
                 seeds = root / "config" / "robotwin" / "clean-50" / task / "seed.txt"

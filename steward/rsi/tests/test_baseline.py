@@ -1,5 +1,6 @@
 """Offline checks for V0 episode selection, injection and scoring."""
 
+import argparse
 import csv
 import hashlib
 import json
@@ -77,6 +78,35 @@ class BaselineTest(unittest.TestCase):
             p.dir.mkdir()
             text, _, ids = bench_runner.prepare_world_icl(cfg, p, {}, pb, lib)
             self.assertTrue(text and ids)
+
+    def test_training_uses_the_room_camera_for_both_port_and_ego(self):
+        from steward import benchmark
+        from steward.assets.generated import GENERATED_DIR
+
+        task_map = self.root / "sources/LIBERO-master/libero/libero/benchmark/libero_suite_task_map.py"
+        task_map.parent.mkdir(parents=True)
+        task_map.write_text('libero_task_map = {"libero_10": ["LIVING_ROOM_SCENE2", "STUDY_SCENE1", "KITCHEN_SCENE1"]}',
+                            encoding="utf-8")
+        spec = dict(body="libero-mounted-panda", python="envs/libero/bin/python", port=["{python}", "{body}"],
+                    env={"STEWARD_PROFILE_PATH": "{root}/profiles/{body}.yaml"})
+        rows = [dict(index=i, scenario="bench:libero", split="train", manifestSha256=baseline.SPLIT_SHA256,
+                     params={"suite": "libero_10", "task-id": str(i), "init": "0"}) for i in range(3)]
+        profiles = self.root / "profiles"
+        profiles.mkdir()
+        (profiles / "libero-mounted-panda-living-room.yaml").touch()
+        with (patch.object(benchmark, "_catalog", return_value=(self.root, {"libero": spec}, None)),
+              patch.object(benchmark, "_select", return_value=rows)):
+            for i, room in enumerate(("-living-room", "-study", "")):
+                with self.subTest(room=room):
+                    args = argparse.Namespace(train_index=i, init=1, bench_root=self.root, repo_root=Path(__file__).resolve().parents[3],
+                                              port=18660, out=self.root, seg_config=None, dsh_template=None, dsh_bin="")
+                    cfg, = baseline.plan(args)
+                    body = "libero-mounted-panda" + room
+                    argv, _, env, chosen = bench_driver.build_port_command(cfg)
+                    self.assertEqual((chosen, env["STEWARD_BODY"], cfg.seed), (body, body, 1))
+                    self.assertIn(body, argv)
+                    folder = GENERATED_DIR if room == "-study" else profiles
+                    self.assertEqual(Path(env["STEWARD_PROFILE_PATH"]), folder / f"{body}.yaml")
 
     def test_infrastructure_failure_does_not_publish_a_score(self):
         output = self.root / "run"

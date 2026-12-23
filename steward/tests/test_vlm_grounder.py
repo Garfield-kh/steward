@@ -284,7 +284,8 @@ def test_universal_ego_vlm_grounding_end_to_end_and_manual_annotate_preserved(mo
         sam.stop()
 
 
-def test_furniture_avoidance_and_pick_place_postconditions(monkeypatch, tmp_path):
+@pytest.mark.parametrize("bowl_on_plate", [True, False])
+def test_furniture_avoidance_and_pick_place_postconditions(monkeypatch, tmp_path, bowl_on_plate):
     monkeypatch.setenv("STEWARD_EGO_ENGINE", "universal")
     monkeypatch.delenv("STEWARD_VLM_BASE_URL", raising=False)
 
@@ -351,14 +352,19 @@ def test_furniture_avoidance_and_pick_place_postconditions(monkeypatch, tmp_path
 
             # Place A3 postcondition
             r_pl = call("POST", f"{api.url}/ego/predict", {"skill": "place", "params": {"on": plate_id}})
+            # The mock gripper reports holding without moving geometry. Supply the scene seen after release.
+            if bowl_on_plate:
+                scene_objs[1]["center"] = (1.28, -0.22, 0.81)
             j_pl = call("POST", f"{api.url}/skill/run", {"receipt": r_pl["id"]})
             res_pl = call("POST", f"{api.url}/skill/wait", {"job": j_pl["id"], "timeoutS": 25.0})
-            assert res_pl["state"] == "succeeded"
+            assert res_pl["state"] == ("succeeded" if bowl_on_plate else "failed")
             post_pl = res_pl["postcondition"]
+            assert post_pl["verified"] is bowl_on_plate
+            assert post_pl.get("requires_reobserve", False) is not bowl_on_plate
+            assert post_pl["actual_on"] == (plate_id if bowl_on_plate else None)
             assert post_pl["holding_after"] is False
             assert isinstance(post_pl["placed_pos"], list)
             assert post_pl["off_target_m"] is not None
-            assert "actual_on" in post_pl
         finally:
             api.stop()
             runtime.stop()

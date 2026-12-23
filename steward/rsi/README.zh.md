@@ -255,9 +255,11 @@ python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --out runs/v0
 
 评测命令先校验任务划分和经验库的哈希值，再根据每局环境给出的指令检索经验。18 局全部取得有效判分后，命令写出 `summary.json`。评测使用原生渲染、Universal Ego 和 DeepSeek Flash。控制模型推理强度为 medium，视觉模型为 low，控制模型上下文为 1,048,576 个 Token，单次输出上限为 32,768 个 Token。每次启动等待上限为 240 秒，智能体每局有 1,800 秒。基础设施错误会中止评测。如需关闭记忆做对照，在评测命令前加 `STEWARD_WORLD_ICL=0` 并更换输出目录。
 
+单臂将物体放到支撑面后，即使仿真时间没有推进，Universal Ego 也会根据动作结束后这次相机观测确认物体的位置。`verified=true` 表示放置已确认。若 `requires_reobserve=true`，请重新观察场景再判断是否放好。`position_source` 标明 `placed_pos` 是观测值还是估计值。
+
 ### 在训练集上继续自进化
 
-[示例配置](v0-train.toml)选取两个 LIBERO 训练任务，每个任务运行两个初始状态。按机器调整设备和后端，依次运行、评分和演练。演练会复测失败局与已通过的对照局，通过验收后将新经验写入 `steward/rsi/runs/v0-train/wicl/`。内置卡片和模型权重保持不变。这组命令从 V0 继续演练。生成这 15 张卡的完整历史训练记录尚未提供。
+[示例配置](v0-train.toml)选取两个 LIBERO 客厅训练任务，每个任务运行两个初始状态。训练和验证都按评测任务表中的房间选择相机安装位置。按机器调整设备和后端，依次运行、评分和演练。演练会复测失败局与已通过的对照局，通过验收后将新经验写入 `steward/rsi/runs/v0-train/wicl/`。内置卡片和模型权重保持不变。这组命令从 V0 继续演练。生成这 15 张卡的完整历史训练记录尚未提供。
 
 ```sh
 cfg=steward/rsi/v0-train.toml

@@ -249,9 +249,11 @@ python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --out runs/v0
 
 The validation command checks the split and card library hashes, retrieves guidance from each port's instruction and writes `summary.json` after 18 scored episodes. It uses the native renderer, Universal Ego and DeepSeek Flash with medium controller effort, low vision effort, a 1,048,576-token controller context and a 32,768-token output cap. Startup waits allow 240 seconds each and the agent gets 1,800 seconds. Infrastructure errors stop the run. For a control run, prefix the validation command with `STEWARD_WORLD_ICL=0` and choose another output directory.
 
+For a single-arm placement on a support, Universal Ego checks the released object in the camera observation taken after the motion, even if simulation time has not advanced. A confirmed placement has `verified=true`. If `requires_reobserve=true`, check the scene again before relying on the placement. The `position_source` field distinguishes an observed `placed_pos` from an estimate.
+
 ### Continue training on the train split
 
-[The example](v0-train.toml) runs two LIBERO train tasks with two initial states each. Adjust the device and backend for the host. Run, score and rehearse in order. Rehearsal compares candidate guidance against the original episodes and passing controls. It can publish accepted revisions under `steward/rsi/runs/v0-train/wicl/`. The bundled cards and model weights stay fixed. These commands continue from V0. The complete training history that produced the 15 cards is unavailable.
+[The example](v0-train.toml) runs two LIBERO living-room tasks with two initial states each. Training and validation use the benchmark task map to choose the camera mount for each room. Adjust the device and backend for the host. Run, score and rehearse in order. Rehearsal compares candidate guidance against the original episodes and passing controls. It can publish accepted revisions under `steward/rsi/runs/v0-train/wicl/`. The bundled cards and model weights stay fixed. These commands continue from V0. The complete training history that produced the 15 cards is unavailable.
 
 ```sh
 cfg=steward/rsi/v0-train.toml

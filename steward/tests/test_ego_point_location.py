@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from steward.ego import server
 from steward.ego.point_location import LOCATE, PointLocator, _runs
 from steward.ego.server import ego_api
 from steward.net import HttpError, JsonServer, call
@@ -97,6 +98,8 @@ def test_optional_capability_and_port_validation(monkeypatch):
 
 
 def test_same_frame_mask_depth_and_camera_to_odometry(service):
+    # The enabled server handles the read locally, without changing other profiles.
+    assert LOCATE not in server.UNRECORDED
     control = call("GET", service.url + "/ego/control")
     assert control["pointSegmentation"] and control["owner"] == "pilot"
     assert control["rgbdCameras"] == ["front", "wrist"]

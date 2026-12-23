@@ -39,7 +39,6 @@ from steward.viewloop import ViewSettings, frame_response
 # Requests that neither change the robot's state nor draw on the world's randomness; all others are
 # applied at a world instant and recorded (:meth:`EgoRuntime.apply`).
 UNRECORDED = frozenset({
-    LOCATE,
     ("GET", "/ego/state"), ("GET", "/ego/control"), ("GET", "/ego/alerts"), ("GET", "/ego/dropped"), ("GET", "/ego/view"),
     ("POST", "/ego/view"),
     ("GET", "/ego/segmentation"),
@@ -75,7 +74,9 @@ def ego_api(runtime: EgoRuntime, port: int = 0, bind_wait_s: float = 0.0, *,
     program_routes = runtime.plus_routes() if has_programs else {}
 
     def recorded(route, fn):
-        if route in UNRECORDED or route in program_routes:
+        # Only registered handlers reach this point. Optional RGB-D reads must
+        # stay out of replay without changing the shared default profile.
+        if route in UNRECORDED or route in program_routes or route == LOCATE:
             return fn
         method, path = route
         return lambda q, b: runtime.apply({"method": method, "path": path, "query": q, "body": b}, lambda: fn(q, b))

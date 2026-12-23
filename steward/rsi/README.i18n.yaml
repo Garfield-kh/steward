@@ -48,8 +48,14 @@
   en: cf3a5ce5427f23bb
   zh: b468782d75f62dab
 /steward-rsi-self-improvement-rounds-for-the-toy-assembly-task/steward-performance-baseline-v0:
-  en: fc3882e747c6bfe6
-  zh: c1db6eb7b868a7dc
+  en: f5b82da8efffd3cf
+  zh: f5d85d631141ce99
+/steward-rsi-self-improvement-rounds-for-the-toy-assembly-task/steward-performance-baseline-v0/results-on-dataset-v2-1:
+  en: 89f0791e9c697fc0
+  zh: facdb9c0198369d4
+/steward-rsi-self-improvement-rounds-for-the-toy-assembly-task/steward-performance-baseline-v0/reproduce-the-18-validation-cases-from-96:
+  en: c97c3b290f704772
+  zh: 3312ab7dce1bb1f1
 /steward-rsi-self-improvement-rounds-for-the-toy-assembly-task/steward-performance-baseline-v0/continue-training-on-the-train-split:
   en: e16c353baad7b69b
   zh: b388a4b43f0e4a5b

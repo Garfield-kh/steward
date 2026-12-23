@@ -210,7 +210,34 @@ Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior
 
 The [15 workflow cards](src/steward_rsi/data/world_icl_v2_unified.json) contain reusable action sequences, checks and recovery advice. For example, when placing an object in a drawer, check the opening, confirm the grasp and verify the release. Universal Ego records attempts in `shadow` mode and can warn about repeated failures without blocking an action. The benchmark adapter scores the episode.
 
-Revision `f574966895ca24dd1ff0c43309281e5f427a4639` passed **11/18 (61.1%)** on the [18 validation cases from #96](https://github.com/hengliao1972/steward/pull/96), one trial per task. RoboTwin and LIBERO each passed 4/6 and RoboCasa passed 3/6. See the [per-episode results](baseline-v0.csv). This is a measured reference point for that revision. It does not measure the isolated benefit of World-ICL.
+### Results on dataset v2.1
+
+The [v2.1 manifest](../src/steward/benchmark-splits.v2.1.json) changes only the LIBERO test set. It selects 150 LIBERO-PRO and 200 LIBERO-Plus tasks, each with `init=0`. All other tasks and splits match v2.
+
+V0 covers the five collections below, with 1,789 planned episodes across 930 tasks. Training accounts for 407 tasks and 601 episodes, validation for 102 tasks and 458 episodes, and testing for 421 tasks and 730 episodes. Use the episode counts in the table for each task. Reuse these tasks and counts for subsequent performance comparisons. Pending rows have no reported score and are excluded from scoring.
+
+| Benchmark | Split v2.1 | Tasks | Episodes per task | Planned episodes | Successes / episodes (success rate) |
+|---|---|---:|---:|---:|---:|
+| MetaWorld | Train | 36 | 2 | 72 | Pending |
+| MetaWorld | Validation | 9 | 5 | 45 | 16/45 (35.6%) |
+| MetaWorld | Test | 5 | 10 | 50 | 10/50 (20.0%) |
+| RoboTwin | Train | 32 | 2 | 64 | Pending |
+| RoboTwin | Validation | 8 | 5 | 40 | 22/40 (55.0%) |
+| RoboTwin | Test | 10 | 5 | 50 | 11/50 (22.0%) |
+| LIBERO | Train | 104 | 2 | 208 | Pending |
+| LIBERO | Validation | 26 | 3 | 78 | 21/78 (26.92%) |
+| LIBERO | Test | 350 | 1 | 350 | 106/350 (30.29%) |
+| RoboCasa | Train | 213 | 1 | 213 | Pending |
+| RoboCasa | Validation | 53 | 5 | 265 | Pending |
+| RoboCasa | Test | 50 | 5 | 250 | 13/250 (5.20%) |
+| Built-in Steward | Train | 22 | 2 | 44 | Pending |
+| Built-in Steward | Validation | 6 | 5 | 30 | Pending |
+| Built-in Steward | Test | 6 | 5 | 30 | Pending |
+| **Total** | — | **930** | — | **1,789** | — |
+
+### Reproduce the 18 validation cases from #96
+
+Revision `f574966895ca24dd1ff0c43309281e5f427a4639` passed **11/18 (61.1%)** on the [18 validation cases from #96](https://github.com/hengliao1972/steward/pull/96), one trial per task. RoboTwin and LIBERO each passed 4/6 and RoboCasa passed 3/6. See the [per-episode results](baseline-v0.csv). These 18 episodes are reported separately and excluded from the table above.
 
 From the repository root on Linux, use Python 3.11+, Steward, a built DSH with an Ego profile, a working SAM service and the installed v2 benchmarks. Set `STEWARD_BENCH_ROOT` to the benchmark root, `DEEPSEEK_API_KEY` in the environment and `DSH_HOME` if the template is outside `steward/var/dsh/robot-1`. Use a fresh output directory per run. Live commands incur model and simulator costs.
 

@@ -76,6 +76,12 @@ AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿�
 
 传入 `--misnames-config ''` 会禁用名称映射。缺少映射时切换到 `phase0-misnamed` 会被拒绝，当前世界和后续 Episode 保留原感知级别。
 
+## World 相机与外观
+
+新启动的 World 默认使用带贴图的 Mesh。控制台、机器人相机、预览和录像共用这套外观，RGB、深度和实例 ID 取自同一套几何体。用 `NPU_DEVICE` 分配昇腾物理卡后默认使用 `npu_tex`，未分配卡时使用 MuJoCo。可用 `--appearance flat` 选择平涂外观。运行中切换控制台外观只影响观察视角。旧版内置场景加载时可以在内存中补上匹配的网格，保留原场景文件、自定义外观、碰撞形状和任务定义。
+
+要复现共享图库，先运行 `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks`，或将其设为可信的安装目录。Steward 从该目录下的 `sources/steward/assets/visual/` 读取扫描资产，从 `sources/steward/data/` 读取场景。派生网格写入安装目录外的 `$XDG_CACHE_HOME/steward/meshes/` 或 `~/.cache/steward/meshes/`。在内层 `steward/` 目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews`，每个场景会输出一张 JPEG 和一份 JSON 记录。图库支持 `npu_tex` 和 `mujoco`。如需使用 `STEWARD_RENDER_BACKEND=npu_hybrid` 等实验后端，请手动启动 World。
+
 ## Doro 控制器
 
 在内层 `steward/` 目录运行 `./scripts/setup-dsh-profiles.sh`（Windows 使用 `./scripts/setup-dsh-profiles.ps1`）。在服务器环境或 `steward/.env` 中配置所选模型的密钥。OpenAI 使用 `OPENAI_API_KEY`，DeepSeek 使用 `DEEPSEEK_API_KEY`，Google Gemini 使用 `GEMINI_API_KEY`。Gemini 也接受 `GOOGLE_API_KEY`，两个 Google 密钥同时存在时优先用后者。Doro 默认使用 `gpt-6.2-sol`，可用 `DORO_MODEL` 更改。四个 OpenAI 主力模型使用 Responses，其他 OpenAI 预设使用 Chat Completions。OpenAI 网关通过 `DORO_OPENAI_BASE_URL` 配置。Gemini 使用原生流式 GenerateContent 和函数调用。Gemini 网关通过 `DORO_GEMINI_BASE_URL` 配置，地址包含 API 版本，默认是 `https://generativelanguage.googleapis.com/v1beta`。服务器环境变量优先于文件。控制台对话优先使用 `var/runtime/bin` 中的 Node，未安装时使用服务的 `PATH`。启动器失败时，对话框会显示错误。

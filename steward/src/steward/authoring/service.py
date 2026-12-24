@@ -26,6 +26,7 @@ from steward.assets.generators import GENERATORS
 from steward.assets.library import AssetLibrary, instantiate
 from steward.assets.preview import render_scene, render_template
 from steward.assets.validator import validate_template
+from steward.assets.world_files import mounted_variants, read_world_scene
 from steward.authoring.merom import build_merom_house, merom_house_spec
 from steward.authoring.robot_tests import RETIRED_ROBOT_TESTS, ROBOT_TESTS, TEST_ASSETS, RobotTest
 from steward.authoring.imported_kitchens import PANDAOMRON, SCENARIOS as BUILTIN_KITCHENS, kitchen_scenario
@@ -205,7 +206,7 @@ class AuthoringService:
         path = self.root / "scenes" / f"{name}.json"
         if not path.exists():
             raise AuthoringError(f"unknown scene {name!r}")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return read_world_scene(path)
 
     def list_scenes(self) -> list[str]:
         return sorted(p.stem for p in (self.root / "scenes").glob("*.json"))
@@ -219,7 +220,7 @@ class AuthoringService:
         """
         out: dict[str, dict] = {}
         kitchens = bundle_scenes("robocasa365")
-        for name in self.list_scenarios():
+        for name in sorted(set(self.list_scenarios()) | mounted_variants()):
             if name in BUILTIN_KITCHENS:
                 out[name] = {"name": name, "task": kitchens[name]["task"], "built": True,
                              "robots": {"w:robot-1": describe(PANDAOMRON)}, "fixedBody": PANDAOMRON}
@@ -285,7 +286,7 @@ class AuthoringService:
             try:
                 if pair := published_world(name):
                     record, scene = pair
-                    return json.loads(record.read_bytes()) | {"sceneState": json.loads(scene.read_bytes())}
+                    return json.loads(record.read_bytes()) | {"sceneState": read_world_scene(scene)}
             except (DownloadError, OSError, ValueError) as exc:
                 raise AuthoringError(f"cannot load published World {name}: {exc}") from exc
         if not path.exists():
@@ -294,11 +295,46 @@ class AuthoringService:
         builtin_test = ROBOT_TESTS.get(name)
         if builtin_test is not None and scenario.get("testRevision") == builtin_test.revision:
             scenario["task"] = builtin_test.task
-        return scenario | {"sceneState": self.load_scene(scenario["scene"])}
+        scene = self.load_scene(scenario["scene"])
+        restore_builtin_visuals(name, scene)
+        return scenario | {"sceneState": scene}
 
     def list_scenarios(self) -> list[str]:
         names = {p.stem for p in (self.root / "scenarios").glob("*.json") if p.stem not in RETIRED_ROBOT_TESTS}
         return sorted(names | BUILTIN_KITCHENS.keys())
+
+
+def restore_builtin_visuals(name: str, scene: dict) -> None:
+    """Attach missing scans to a loaded pre-texture built-in without editing the saved scene."""
+    if name not in BUILTIN_SCENARIOS or name == "merom-house":
+        return
+    if any(g.get("when") == "textured" for e in scene["entities"] for link in e["body"]["links"]
+           for g in link["geometry"].get("visual", [])):
+        return
+    recipes = KITCHEN_ASSETS | TEST_ASSETS | TOY_ASSEMBLY_ASSETS | SCREW_BOARD_ASSETS | COBOT_FURNITURE
+    if puzzle := PUZZLES.get(name.removeprefix("puzzle-")):
+        width, depth = puzzle.table_m
+        recipes[_puzzle_table(width, depth)] = ("dining_table", {"width": width, "depth": depth})
+    for ent in scene["entities"]:
+        asset = ent.get("asset") or {}
+        links = ent["body"]["links"]
+        if ent["role"] == "robot" or any(link["geometry"].get("visual") for link in links):
+            continue
+        key = asset.get("id", "")
+        if key not in recipes:
+            continue
+        generator, params = recipes[key]
+        if generator not in GENERATORS:
+            continue
+        reference = GENERATORS[generator](**params).to_dict()["body"]["links"]
+        # Keep authored shapes, pose, dynamics and task data exactly as saved.
+        if [(link["id"], link["geometry"].get("collision")) for link in links] != [
+                (link["id"], link["geometry"].get("collision")) for link in reference]:
+            continue
+        for link, source in zip(links, reference):
+            visuals = [g for g in source["geometry"].get("visual", []) if g.get("when") == "textured"]
+            if visuals:
+                link["geometry"]["visual"] = visuals
 
 
 def _inner_floor(model: mujoco.MjModel, data: mujoco.MjData, body_name: str, obb) -> float:
@@ -774,6 +810,10 @@ def puzzle_textures(image_file: str, lid_m: float, grid: int) -> tuple[str, list
     return png_b64(lid, lid_px), pieces
 
 
+def _puzzle_table(width: float, depth: float) -> str:
+    return f"puzzle-table-{round(width * 100)}x{round(depth * 100)}"
+
+
 def puzzle_spec(name: str, image: str, seed: int) -> tuple[list[tuple[str, str, dict]], dict, dict]:
     """Assets, scene spec and goal for a picture puzzle: an open box with its printed lid on a table,
     the pieces lying shuffled and turned by quarter turns inside it.
@@ -783,7 +823,7 @@ def puzzle_spec(name: str, image: str, seed: int) -> tuple[list[tuple[str, str, 
     puzzle = PUZZLES[image]
     n = puzzle.grid
     table_w, table_d = puzzle.table_m
-    table = f"puzzle-table-{round(table_w * 100)}x{round(table_d * 100)}"
+    table = _puzzle_table(table_w, table_d)
     box_w = puzzle_box_m(n)
     lid_w = box_w + 2 * PUZZLE_BOX_WALL_M
     full, pieces = puzzle_textures(puzzle.image, lid_w, n)
@@ -893,6 +933,16 @@ def build_default_kitchen(service: AuthoringService) -> dict:
             "puzzles": puzzles}
 
 
+COBOT_FURNITURE = {
+    "cobot-room": ("building", {"width": 4.0, "depth": 4.0, "height": 2.6}),
+    "cobot-table": ("dining_table", {"width": 1.0, "depth": 0.9}),
+    "cobot-kitchen-table": ("dining_table", {"width": 1.2, "depth": 1.0}),
+    "cobot-errand-room": ("building", {"width": 8.0, "depth": 5.0, "height": 2.6}),
+    "cobot-errand-table": ("dining_table", {"width": 1.2, "depth": 1.0}),
+    "cobot-errand-counter": ("counter", {"width": 1.8, "depth": 0.6, "height": 0.9}),
+}
+
+
 def cobot_spec() -> dict:
     """The Cobot Magic workstation: the twin parked at a tabletop, a bowl and a plate on it.
 
@@ -977,8 +1027,8 @@ def build_cobot_workstation(service: AuthoringService) -> dict:
     # so it is registered here rather than at import time (that would be a cycle).
     GENERATORS.setdefault("cobot_magic", cobot_magic)
     assets = {
-        "cobot-room": ("building", {"width": 4.0, "depth": 4.0, "height": 2.6}),
-        "cobot-table": ("dining_table", {"width": 1.0, "depth": 0.9}),
+        "cobot-room": COBOT_FURNITURE["cobot-room"],
+        "cobot-table": COBOT_FURNITURE["cobot-table"],
         "cobot-magic": ("cobot_magic", {}),
         "bowl": KITCHEN_ASSETS["bowl"],
         "plate": KITCHEN_ASSETS["plate"],
@@ -1009,7 +1059,7 @@ def build_cobot_kitchen(service: AuthoringService) -> dict:
         "cobot-magic": ("cobot_magic", {}),
         # Small enough that the whole top is inside the work camera's frame from where the robot
         # parks: a region cut by the image border never becomes a track.
-        "cobot-kitchen-table": ("dining_table", {"width": 1.2, "depth": 1.0}),
+        "cobot-kitchen-table": COBOT_FURNITURE["cobot-kitchen-table"],
         "bowl-red-large": KITCHEN_ASSETS["bowl-red-large"],
         "bowl-green-medium": KITCHEN_ASSETS["bowl-green-medium"],
         "bowl-blue-small": KITCHEN_ASSETS["bowl-blue-small"],
@@ -1085,10 +1135,10 @@ def build_cobot_errand(service: AuthoringService) -> dict:
     GENERATORS.setdefault("cobot_magic", cobot_magic)
     assets = {
         # Long enough for a 2.3 m drive around the table with room to spare at both ends.
-        "cobot-errand-room": ("building", {"width": 8.0, "depth": 5.0, "height": 2.6}),
+        "cobot-errand-room": COBOT_FURNITURE["cobot-errand-room"],
         "cobot-magic": ("cobot_magic", {}),
-        "cobot-errand-table": ("dining_table", {"width": 1.2, "depth": 1.0}),
-        "cobot-errand-counter": ("counter", {"width": 1.8, "depth": 0.6, "height": 0.9}),
+        "cobot-errand-table": COBOT_FURNITURE["cobot-errand-table"],
+        "cobot-errand-counter": COBOT_FURNITURE["cobot-errand-counter"],
         "bowl": KITCHEN_ASSETS["bowl"],
     }
     published = _publish_assets(service, assets)
@@ -1220,8 +1270,8 @@ def build_cobot_screw_board(service: AuthoringService) -> dict:
 
     GENERATORS.setdefault("cobot_magic", cobot_magic)
     assets = {
-        "cobot-room": ("building", {"width": 4.0, "depth": 4.0, "height": 2.6}),
-        "cobot-table": ("dining_table", {"width": 1.0, "depth": 0.9}),
+        "cobot-room": COBOT_FURNITURE["cobot-room"],
+        "cobot-table": COBOT_FURNITURE["cobot-table"],
         "cobot-magic": ("cobot_magic", {}),
         "screw-board": ("screw_board", {}),
         "toy-screw": ("toy_screw", {}),

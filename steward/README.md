@@ -76,6 +76,12 @@ AgileX preserves its arm posture until docking succeeds. Placement checks the re
 
 Passing `--misnames-config ''` disables name mappings. A switch to `phase0-misnamed` without a mapping is rejected, and the running world and later episodes retain the previous phase.
 
+## World cameras and appearance
+
+New Worlds use textured meshes for the console, robot cameras, previews and recordings. RGB, depth and instance IDs use the same geometry. Assign a physical Ascend card with `NPU_DEVICE` to use `npu_tex`. Without a card assignment World uses MuJoCo. Use `--appearance flat` for primitive colours. Switching appearance in the console only affects the observer. Older built-ins can load matching meshes in memory while preserving saved files, authored visuals, collisions and tasks.
+
+For the shared gallery, run `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks` or set it to your trusted installation. Steward reads scans from `sources/steward/assets/visual/` and scenarios from `sources/steward/data/` under that root. Generated meshes go to `$XDG_CACHE_HOME/steward/meshes/` or `~/.cache/steward/meshes/` outside the installation. From the inner `steward/` directory, run `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews` to export one JPEG and JSON record per scene. The gallery supports `npu_tex` and `mujoco`. Select experimental backends such as `STEWARD_RENDER_BACKEND=npu_hybrid` only for manual World runs.
+
 ## Doro controller
 
 From the inner `steward/` directory run `./scripts/setup-dsh-profiles.sh` (Windows: `./scripts/setup-dsh-profiles.ps1`). Configure the key for the selected model in the server environment or `steward/.env`: `OPENAI_API_KEY` for OpenAI, `DEEPSEEK_API_KEY` for DeepSeek, or `GEMINI_API_KEY` for Google Gemini. Gemini also accepts `GOOGLE_API_KEY`, which takes precedence when both Google keys are set. Doro defaults to `gpt-6.2-sol`; set `DORO_MODEL` to change it. The four featured OpenAI models use Responses and the other OpenAI presets use Chat Completions. Set `DORO_OPENAI_BASE_URL` for an OpenAI gateway. Gemini uses native streaming GenerateContent with function calls. Set `DORO_GEMINI_BASE_URL` for a Gemini gateway, including the API version (default `https://generativelanguage.googleapis.com/v1beta`). Server environment variables take precedence over the file. Console chats use Node in `var/runtime/bin` when present, otherwise the service’s `PATH`. Launcher failures appear in the chat.

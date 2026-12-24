@@ -22,16 +22,17 @@ Use the [robot test scenarios](docs/robot-test-scenarios/README.md) to compare p
 
 See [Steward defaults and optional settings](docs/opt-in-flags.md) for perception and manipulation behavior, screw-board scoring, and the simulation settings that affect comparisons.
 
-World reports episode checks for six household tasks and their `-open` variants through `GET /wca/goal`. A published `goal` takes precedence. When a recognized household scenario has an instruction and lacks a goal, Steward adds checks in memory and leaves the SFS record intact. The final state must persist for 0.25 simulated seconds. Editing the world invalidates the episode.
+World reports scores for the seven tasks below through `GET /wca/goal`. Published goals take precedence. Steward supplies missing checks for recognized household tasks in memory. It also supplies an instruction and goal for a legacy Merom record missing both. The final state must persist for 0.25 simulated seconds. Editing the world invalidates the episode.
 
 | Scenario | Success conditions |
 | --- | --- |
 | `phase0-kitchen` | Release the upright cup directly onto the table. |
-| `phase0-shuttle` | Complete one cycle of six transfers. Move the bowl to the empty sideboard first, then alternate items into the next empty station. |
+| `phase0-shuttle` | Move the bowl from the cabinet to the empty sideboard first. Alternate items into the next empty station. After six transfers the cup must be back on the table and the bowl on the cabinet. |
 | `phase0-chores` | Arrange the five items by footprint in a row along the table, smallest at either end. Nest the bowls on the sideboard and stand the glass and mug there. Exchange all drawer contents and close both drawers. |
 | `cobot-table` | Use one gripper at a time, place the bowl on the plate and park each arm used. |
 | `cobot-kitchen` | Nest the bowls largest to smallest on the table and leave both drinking vessels there. |
 | `cobot-errand` | Carry the bowl to the counter, raise the lift there and release the upright bowl on the counter. |
+| `merom-house` | Drive straight for about 1.2 m along the left side of the prep table and stop in front of the long brown sofa. |
 
 Size order uses the horizontal area of each physical bounding box. Areas within 1% count as ties. The arm and lift checks in `cobot-table` and `cobot-errand` require `cobot-magic`. Selecting another body leaves these two tasks unscored.
 
@@ -50,14 +51,14 @@ uv sync
 .venv/bin/steward demo          # 构建厨房并运行「把杯子放到桌上」，按 World State 判定成败
 .venv/bin/steward up --scenario phase0-shuttle --no-dispatch-task   # 常驻运行世界与机器人，搬运交给下面的 shuttle
 open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、相机、地图、指标、控制
-.venv/bin/steward shuttle --api http://127.0.0.1:7420 --steps 0   # 在餐桌、柜子、餐边柜之间循环搬运
+.venv/bin/steward shuttle --api http://127.0.0.1:7420 --steps 6
 ./scripts/check.sh              # Python 测试、DSH 插件编译与测试、组合配置快照比对
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
 Use **包围盒** beside **World State** to select an object and display its oriented bounding box as a dashed outline. Use **碰撞体** to overlay the selected object's active MuJoCo collision geometry in cyan.
 
-The `shuttle` mission checks which surfaces are occupied before each move. When the estimated drawer overlaps an object on the cabinet or sideboard, the mission counts the object on the furniture if its center lies above the top and within the top’s footprint.
+The `steward shuttle` command exits after six transfers by default. With `--steps 0`, press Ctrl+C to stop it. The `shuttle` mission checks which surfaces are occupied before each move. When the estimated drawer overlaps an object on the cabinet or sideboard, the mission counts the object on the furniture if its center lies above the top and within the top’s footprint.
 
 The `chores` mission uses a short push when the drawer protrudes by more than 2 cm but less than 5 cm. After a push it checks the 2 cm limit on slide travel, subtracting the 3.5 cm handle overhang included in Phase 0 detections. When the tracked item changes both category and color, the mission looks again at its planned position and checks its size, category and color before picking it up.
 
@@ -95,7 +96,7 @@ New Worlds use textured meshes for the console, robot cameras, previews and reco
 
 For the shared gallery, run `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks` or set it to your trusted installation. Steward reads scans from `sources/steward/assets/visual/` and scenarios from `sources/steward/data/` under that root. Generated meshes go to `$XDG_CACHE_HOME/steward/meshes/` or `~/.cache/steward/meshes/` outside the installation. From the inner `steward/` directory, run `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews` to export one JPEG and JSON record per scene. The gallery supports `npu_tex` and `mujoco`. Select experimental backends such as `STEWARD_RENDER_BACKEND=npu_hybrid` only for manual World runs.
 
-Without a mount, run `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --out previews` from the same directory. The gallery includes all 71 published Worlds and four fixed kitchens. Specify scene names to download a subset. Omit `--resume` after an asset update to regenerate existing images.
+Without a mount, run `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --out previews` from the same directory. The gallery covers 41 scenes, including 34 built-in Worlds, three standalone tasks (`open-cookware-stow`, `open-fruit-sort`, `open-table-declutter`) and four fixed kitchens. Remove the `-open` suffix from paired scenario names in older scripts. Specify scene names to download a subset. Omit `--resume` after an asset update to regenerate existing images.
 
 ## Doro controller
 
@@ -255,6 +256,8 @@ To register another benchmark, install the adapter, Python environment and asset
 ## Merom house
 
 `merom-house` loads the bundled, optimized full-house layout from `phyagentos_assets_new`. Its environment uses metres and Z-up, with 132 fixed entities and 1,163 separate collision pieces: 105 objects, 15 walls and 12 floor sections. Object categories describe the furniture and contents; all imported bodies remain fixed. A Cobot Magic robot starts in the living room at `(1.7, 7.2, 0)` m, facing +Y toward the sofa. The ten doorways have 0.99–1.61 m of clear width, including baseboards. Wall sections and the lintel above each doorway are perceived separately so the navigation map preserves the opening. Original USD files and a USD decoder are not required.
+
+Keep the base center within x = 1.50–1.90 m and y = 8.25–8.55 m for 0.25 s, with speed at most 0.02 m/s and angular speed at most 0.05 rad/s.
 
 From this directory after installation:
 

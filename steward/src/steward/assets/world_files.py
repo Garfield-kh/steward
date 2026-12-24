@@ -50,8 +50,7 @@ def mounted_variants() -> set[str]:
         return set()
     records = root / catalog.WORLD / "data" / "scenarios"
     published = json.loads(catalog.PINS.read_bytes())["worlds"]
-    return {p.stem for p in records.glob("*.json")
-            if p.stem in published and (p.stem.startswith("open-") or p.stem.endswith("-open"))}
+    return {p.stem for p in records.glob("open-*.json") if p.stem in published}
 
 
 def _asset_path(root: Path, value: str) -> str:

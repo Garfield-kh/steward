@@ -126,6 +126,10 @@ class EpisodeGoal:
                 current, start = sample.pose(entity), self.initial_poses[entity]
                 aligned = abs(sum(a * b for a, b in zip(current["q"], start["q"], strict=True)))
                 return math.dist(current["p"], start["p"]) <= rule["positionM"] and aligned >= math.cos(math.radians(5))
+            case "base-stopped":
+                joints = self.sim.build.names[entity].root_joints
+                vx, vy, turn = (float(self.sim.data.joint(joint).qvel[0]) for joint in joints)
+                return math.hypot(vx, vy) <= rule["speedMps"] and abs(turn) <= rule["turnRadPerSec"]
             case "region":
                 x, y, _ = sample.pose(entity)["p"]
                 xmin, xmax, ymin, ymax = rule["bounds"]

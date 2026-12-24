@@ -1,11 +1,12 @@
-"""World-side episode goals for the original household scenarios and their visual variants."""
+"""World-side episode goals for built-in household scenarios."""
 
 from __future__ import annotations
 
 from steward.assets.cobot import park
-from steward.authoring.robot_tests import _check, _drawer, _forbid, _goal, _held, _in_drawer, _rule
+from steward.authoring.robot_tests import _check, _drawer, _forbid, _goal, _held, _in_drawer, _region, _rule
 from steward.embodiments import embodiment_of
 
+MEROM_TASK = "沿备餐桌左侧的过道直行约 1.2 米，在棕色长沙发前停稳。"
 _TABLE = "table-1"
 _CABINET = "cabinet-1"
 _BOARD = "sideboard-1"
@@ -114,7 +115,13 @@ def _chores() -> dict:
     )
 
 
+def _merom() -> dict:
+    return _goal(_check("park-by-sofa", _region((1.50, 1.90, 8.25, 8.55)),
+                        _rule("base-stopped", "robot-1", speedMps=0.02, turnRadPerSec=0.05)))
+
+
 _GOALS = {
+    "merom-house": _merom,
     "phase0-kitchen": _kitchen,
     "phase0-chores": _chores,
     "phase0-shuttle": _shuttle,
@@ -123,47 +130,33 @@ _GOALS = {
     "cobot-errand": _errand,
 }
 
-# Published and mounted visual variants use different names for the same entity IDs.
-_OPEN_TASKS = {
-    "cobot-kitchen-open": {
-        "把桌上的红碗、黄碗和粉碗按从大到小叠起来；高脚杯和咖啡杯留在桌上。",
-        "把桌上的大灰碗、麻点碗和小灰碗按从大到小叠起来；高脚杯和灰杯留在桌上。",
-        "把桌上的大灰碗、褐碗和小灰碗按从大到小叠起来；高脚杯和白杯留在桌上。",
-    },
-    "phase0-chores-open": {
-        "餐桌上的红碗、黄碗、粉碗、一个透明高脚酒杯和一个咖啡杯：",
-        "餐桌上的大灰碗、麻点碗、小灰碗、一个高脚酒杯和一个灰杯：",
-        "餐桌上的大灰碗、褐碗、小灰碗、一个高脚酒杯和一个白杯：",
-    },
-}
-
 
 def with_household_goal(record: dict, scene: dict, builtins: dict, *, published: bool = False) -> dict:
     """Enrich a known built-in record in memory, preserving explicit goals and custom tasks."""
     name = record.get("name", "")
-    base = name.removesuffix("-open")
     task = record.get("task")
-    if base not in _GOALS or "goal" in record or not isinstance(task, str) or not task.strip():
+    if name not in _GOALS or "goal" in record:
         return record
-    # A published scenario can change its scene revision and visual vocabulary together.
-    # Only a local copy needs to match the original instruction to inherit a scorer.
-    if not published:
-        canonical = builtins[base]["task"]
-        variants = _OPEN_TASKS.get(name, set())
-        if name == "phase0-chores-open":
-            variants = {prefix + canonical.partition("：")[2] for prefix in variants}
-        if name != record.get("scene") or task not in {canonical, *variants}:
+    if name == "merom-house":
+        if task not in ("", None, MEROM_TASK):
             return record
-    robot = _COBOT if base.startswith("cobot-") else "robot-1"
+        task = MEROM_TASK
+    elif not isinstance(task, str) or not task.strip():
+        return record
+    if not published and (name != record.get("scene") or task != builtins[name]["task"]):
+        return record
+    robot = _COBOT if name.startswith("cobot-") else "robot-1"
     if record.get("robots") != [f"w:{robot}"]:
         return record
-    expected = {entity["id"] for entity in builtins[base]["spec"]()["entities"]}
+    expected = {entity["id"] for entity in builtins[name]["spec"]()["entities"]}
     entities = {entity["id"]: entity for entity in scene["entities"]}
+    if name == "merom-house":
+        expected.update(("w:sofa_xhxdqf_0", "w:prep_obj_instance"))
     if not expected <= entities.keys():
         return record
-    goal = _GOALS[base]()
-    if base in ("cobot-table", "cobot-errand"):
+    goal = _GOALS[name]()
+    if name in ("cobot-table", "cobot-errand"):
         if embodiment_of(entities[f"w:{robot}"]) != "cobot-magic":
             return record
         goal["requiredBody"] = "cobot-magic"
-    return record | {"goal": goal}
+    return record | {"task": task, "goal": goal}

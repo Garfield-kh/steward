@@ -28,6 +28,9 @@ PACKAGED_SPLIT = Path(__file__).with_name("benchmark-splits.v2.1.json")
 LIBERO = "53b6776952c61959f75ac9a9e413f0cd383ab7a9b98f24a899e50b61ec315fb6"
 WORLD = "sources/steward/"
 MOUNT = Path("/mnt/sfs_steward/steward-benchmarks")
+# Removing the paired Worlds changed only the World list. Keep the verified simulator
+# archives and still check the active pins before selecting any cached scenario.
+_COMPATIBLE_CACHES = {"9ff760d3f8a931b6": "cb6505404a5b7a0f"}
 # Follow the same explicit proxy environment as the command-line download client.
 _open = build_opener(ProxyHandler(getproxies_environment())).open
 
@@ -42,6 +45,17 @@ def installation():
     if configured:
         return Path(configured)
     return MOUNT if (MOUNT / "scenarios").is_dir() else None
+
+
+@lru_cache(maxsize=1)
+def _retired_worlds(pins: Path) -> set[str]:
+    worlds = json.loads(pins.read_bytes())["worlds"]
+    return {name + "-open" for name in worlds if not name.startswith("open-")}.difference(worlds)
+
+
+def retired_world(name: str) -> bool:
+    """Identify former paired World names without reserving arbitrary private -open names."""
+    return name.endswith("-open") and name in _retired_worlds(PINS)
 
 
 def bundle_scenes(bundle):
@@ -281,7 +295,8 @@ class DownloadCache:
             assets["split"] = assets.pop("splitV1")
             data = (json.dumps(assets, indent=2) + "\n").encode()
         base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-        self.root = (base / "steward" / "benchmarks" / hashlib.sha256(data).hexdigest()[:16]).resolve()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        self.root = (base / "steward" / "benchmarks" / _COMPATIBLE_CACHES.get(key, key)).resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._installed = set()
         self.split_version = None

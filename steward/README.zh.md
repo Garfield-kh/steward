@@ -22,16 +22,17 @@ Cobot 按物理夹爪分别跟踪持物。显式 `arm` 选择工作手，不会�
 
 [Steward 默认行为与可选设置](docs/opt-in-flags.md)介绍了感知与操作逻辑、螺丝板评分规则以及影响结果可比性的仿真设置。
 
-World 通过 `GET /wca/goal` 提供六个家务场景及其 `-open` 版本的评分。优先使用 SFS 中的 `goal`。已识别的家务场景有任务指令且缺少目标时，Steward 在内存中补齐检查项，保留 SFS 原始记录。最终状态须持续 0.25 秒仿真时间。编辑世界会使本局失效。
+World 通过 `GET /wca/goal` 报告下列七项任务的评分。优先采用 SFS 的目标。已知家务任务缺少目标时，Steward 在内存中补齐检查项。Merom 住宅的旧记录缺少指令和目标时，一并补齐两者。最终状态须持续 0.25 秒仿真时间。编辑世界会使本局失效。
 
 | 场景 | 成功条件 |
 | --- | --- |
 | `phase0-kitchen` | 松开杯子，让它直立在桌面上。 |
-| `phase0-shuttle` | 完成一轮六次搬运。先把碗搬到空着的餐边柜，再交替把物品搬到下一处空位。 |
+| `phase0-shuttle` | 先将碗从柜顶搬到餐边柜，再交替搬杯和碗，每次放到下一处空位。第六次搬运后，杯回到餐桌，碗回到柜顶。 |
 | `phase0-chores` | 按占地面积沿餐桌长轴将五件餐具排成一行，最小件可在任一端。将碗叠放到餐边柜台面上，两只杯子也直立放在台面上。对调两只抽屉中的全部物品并关好抽屉。 |
 | `cobot-table` | 每次只用一个夹爪，把碗放到盘子上，用过的机械臂都回到停放姿态。 |
 | `cobot-kitchen` | 将三个碗在桌上从大到小叠放，两只杯子留在桌上。 |
 | `cobot-errand` | 持碗行驶到台面前，再升起升降柱，将碗直立放到台面上并松开。 |
+| `merom-house` | 沿备餐桌左侧的过道直行约 1.2 米，在棕色长沙发前停稳。 |
 
 大小顺序按物理包围盒的水平面积确定，面积相差 1% 以内的物品允许互换次序。`cobot-table` 和 `cobot-errand` 中的机械臂及升降柱检查依赖 `cobot-magic`。切换到其他机体时，这两项任务不判分。
 
@@ -50,14 +51,14 @@ uv sync
 .venv/bin/steward demo          # 构建厨房并运行「把杯子放到桌上」，按 World State 判定成败
 .venv/bin/steward up --scenario phase0-shuttle --no-dispatch-task   # 常驻运行世界与机器人，搬运交给下面的 shuttle
 open http://127.0.0.1:7400/console   # 浏览器控制台：斜视主视图、相机、地图、指标、控制
-.venv/bin/steward shuttle --api http://127.0.0.1:7420 --steps 0   # 在餐桌、柜子、餐边柜之间循环搬运
+.venv/bin/steward shuttle --api http://127.0.0.1:7420 --steps 6
 ./scripts/check.sh              # Python 测试、DSH 插件编译与测试、组合配置快照比对
 .venv/bin/steward build-kitchen # 机器人模型改动后（如头部加装的广角相机）重建默认场景
 ```
 
 在 **World State** 旁的 **包围盒** 列表选择物体，即可显示随物体转动的虚线包围盒。使用 **碰撞体** 可以用青色线框查看所选物体当前生效的 MuJoCo 碰撞几何。
 
-`shuttle` 任务在每次搬运前检查哪些台面已被占用。若抽屉的估计范围与柜顶物体重叠，且物体中心位于柜子或餐边柜的顶面上方、水平投影落在顶面内，任务会将该物体计入柜顶。
+脚本 `steward shuttle` 默认搬运六次后退出。指定 `--steps 0` 时持续搬运，按 Ctrl+C 停止。`shuttle` 任务在每次搬运前检查哪些台面已被占用。若抽屉的估计范围与柜顶物体重叠，且物体中心位于柜子或餐边柜的顶面上方、水平投影落在顶面内，任务会将该物体计入柜顶。
 
 `chores` 任务在抽屉突出柜体大于 2 厘米且小于 5 厘米时短推一次。推后复查滑轨开度是否在 2 厘米内，使用 Phase 0 检测结果时扣除把手突出的 3.5 厘米。叠碗时，若跟踪到的物体类别和颜色同时变化，任务会重新观察原定位置，核对尺寸、类别和颜色后再抓取。
 
@@ -95,7 +96,7 @@ AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿�
 
 要复现共享图库，先运行 `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks`，或将其设为可信的安装目录。Steward 从该目录下的 `sources/steward/assets/visual/` 读取扫描资产，从 `sources/steward/data/` 读取场景。派生网格写入安装目录外的 `$XDG_CACHE_HOME/steward/meshes/` 或 `~/.cache/steward/meshes/`。在内层 `steward/` 目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews`，每个场景会输出一张 JPEG 和一份 JSON 记录。图库支持 `npu_tex` 和 `mujoco`。如需使用 `STEWARD_RENDER_BACKEND=npu_hybrid` 等实验后端，请手动启动 World。
 
-没有挂载盘时，在同一目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --out previews`。图库包含 71 个已发布的 World 和 4 个固定厨房。指定场景名可以只下载所需场景。资产更新后请去掉 `--resume`，重新生成已有的图片。
+没有挂载盘时，在同一目录运行 `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --out previews`。图库共 41 项，包括 34 个内置场景、3 个独立开放物体任务（`open-cookware-stow`、`open-fruit-sort`、`open-table-declutter`）和 4 个固定厨房。旧脚本中的配对场景名请去掉 `-open` 后缀。指定场景名可以只下载所需场景。资产更新后请去掉 `--resume`，重新生成已有的图片。
 
 ## Doro 控制器
 
@@ -255,6 +256,8 @@ steward up --scenario bench:libero --split-version v2.1 --split test --index 150
 ## Merom 全屋场景
 
 `merom-house` 加载随包提供的 `phyagentos_assets_new` 优化版全屋布局。环境使用米和 Z 轴向上坐标，包含 132 个固定实体和 1,163 个独立碰撞部件：105 个物体、15 段墙和 12 块地板。物体类别标明家具和物品种类；所有导入刚体保持固定。Cobot Magic 机器人从客厅 `(1.7, 7.2, 0)` m 处开始，朝向沙发一侧的 +Y 方向。计入踢脚线后，10 处门洞的净宽为 0.99–1.61 m。感知系统分别识别门洞两侧的墙段和上方的门楣，导航地图保留通行开口。不需要原始 USD 文件或 USD 解码器。
+
+底盘中心须停在 X 为 1.50–1.90 米、Y 为 8.25–8.55 米的区域内，线速度不超过 0.02 米/秒，角速度不超过 0.05 弧度/秒，持续 0.25 秒。
 
 安装后，在本目录运行：
 

@@ -28,7 +28,7 @@ from steward.assets.library import AssetLibrary, instantiate
 from steward.assets.preview import render_scene, render_template
 from steward.assets.validator import validate_template
 from steward.assets.world_files import read_world_scene
-from steward.authoring.household_goals import with_household_goal
+from steward.authoring.household_goals import MEROM_TASK, with_household_goal
 from steward.authoring.merom import build_merom_house, merom_house_spec
 from steward.authoring.robot_tests import RETIRED_ROBOT_TESTS, ROBOT_TESTS, TEST_ASSETS, RobotTest
 from steward.authoring.imported_kitchens import PANDAOMRON, SCENARIOS as BUILTIN_KITCHENS, kitchen_scenario
@@ -263,15 +263,15 @@ class AuthoringService:
         return sorted(p.stem for p in (self.root / "scenes").glob("*.json"))
 
     def _uses_publication(self, name: str) -> bool:
-        if name not in self._published:
-            return False
         local = self.root / "scenarios" / f"{name}.json"
-        if is_local_scenario(name, local):
+        if downloads.retired_world(name) and not is_local_scenario(name, local):
+            raise AuthoringError(f"retired scenario {name!r}, use {name.removesuffix('-open')!r}")
+        if name not in self._published or is_local_scenario(name, local):
             return False
         records = _installed_records()
         if records and (records / local.name).is_file():
             return True
-        return self.use_published or (not local.exists() and (name.startswith("open-") or name.endswith("-open")))
+        return self.use_published or (not local.exists() and name.startswith("open-"))
 
     def scenario_catalog(self) -> list[dict]:
         """List installed and local scenarios without downloading unselected Worlds."""
@@ -371,7 +371,9 @@ class AuthoringService:
         return with_household_goal(scenario, scene, BUILTIN_SCENARIOS) | {"sceneState": scene}
 
     def list_scenarios(self) -> list[str]:
-        names = {p.stem for p in (self.root / "scenarios").glob("*.json") if p.stem not in RETIRED_ROBOT_TESTS}
+        names = {p.stem for p in (self.root / "scenarios").glob("*.json")
+                 if p.stem not in RETIRED_ROBOT_TESTS
+                 and (not downloads.retired_world(p.stem) or is_local_scenario(p.stem, p))}
         return sorted(names | BUILTIN_KITCHENS.keys())
 
 
@@ -1410,7 +1412,7 @@ def _build_robot_test(service: AuthoringService, name: str, case: RobotTest) -> 
 # them before they exist in a root. ``build`` may write several scenarios at once (the kitchen
 # builder saves all three Phase 0 scenarios), so the table names each one it produces.
 BUILTIN_SCENARIOS: dict[str, dict] = {
-    "merom-house": {"build": build_merom_house, "spec": merom_house_spec, "task": ""},
+    "merom-house": {"build": build_merom_house, "spec": merom_house_spec, "task": MEROM_TASK},
     "phase0-kitchen": {"build": build_default_kitchen, "spec": kitchen_spec, "task": KITCHEN_TASK},
     "phase0-shuttle": {"build": build_default_kitchen, "spec": shuttle_spec, "task": SHUTTLE_TASK},
     "phase0-chores": {"build": build_default_kitchen, "spec": chores_spec, "task": CHORES_TASK},

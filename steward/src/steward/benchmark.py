@@ -20,7 +20,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.request import urlopen
 
-from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, split_manifest
+from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, retired_world, split_manifest
 from steward.net import HttpError
 from steward.trajectory import default_root
 
@@ -78,7 +78,7 @@ def _catalog(args):
     catalogs = cache.catalog(args.split, version) if cache else sorted((root / "scenarios").glob("*.toml"))
     scenes = {}
     for file in catalogs:
-        # Open variants do not have independent split assignments.
+        # The standalone open-object Worlds do not have split assignments.
         if args.split and file.name == "steward-open.toml":
             continue
         with file.open("rb") as stream:
@@ -86,6 +86,9 @@ def _catalog(args):
         if type(data.get("version")) is not int or data["version"] != 1 or not isinstance(data.get("scene"), dict):
             raise BenchmarkError(f"{file} needs version 1 and [scene.NAME] entries")
         for name, spec in data["scene"].items():
+            # The mounted and pinned TOML catalogs can still include old paired Worlds.
+            if file.name == "steward-open.toml" and retired_world(name):
+                continue
             if name in scenes or not re.fullmatch("[a-z][a-z0-9_-]*", name):
                 raise BenchmarkError(f"{file} has a duplicate or invalid scenario {name}")
             if not isinstance(spec, dict) or set(spec) - {"body", "python", "port", "smoke", "env", "params",

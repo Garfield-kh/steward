@@ -29,7 +29,7 @@ def _write(root, name, task, *, state=None, **fields):
     return scenario, scene
 
 
-@pytest.mark.parametrize("name", ["test-size-select", "test-size-select-open", "phase0-kitchen"])
+@pytest.mark.parametrize("name", ["test-size-select", "open-fruit-sort", "phase0-kitchen"])
 def test_installation_replaces_stale_builtin_as_one_unit(tmp_path, installation, monkeypatch, name):
     local = tmp_path / "local"
     stale = _write(local, name, "old", goal={"kind": "old"})
@@ -52,7 +52,7 @@ def test_installation_replaces_stale_builtin_as_one_unit(tmp_path, installation,
 
 
 def test_published_instructions_can_change_without_losing_household_checks(tmp_path, installation, monkeypatch):
-    name = "cobot-kitchen-open"
+    name = "cobot-kitchen"
     items = BUILTIN_SCENARIOS["cobot-kitchen"]["spec"]()["entities"]
     state = {"entities": [{"id": item["id"], "asset": {"id": item["asset"]}, "body": {"links": []}}
                           for item in items]}

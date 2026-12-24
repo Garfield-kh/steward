@@ -210,6 +210,8 @@ def _offline(root, name, pointer, cause):
 
 def sync_world(root: Path, name: str, cancel=None, progress=None) -> Path:
     """Publish a complete immutable scene and instruction pair after resolving all its files."""
+    if cdn.retired_world(name):
+        raise cdn.DownloadError(f"no published World for {name}")
     # Emit a consistent path prefix even when only some resources exceed MAX_PATH.
     root = cdn._extended(cdn._path(root, "world-data"))
     root.mkdir(parents=True, exist_ok=True)

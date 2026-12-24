@@ -51,7 +51,15 @@ finally:
 
 默认 `Cameras(w)` 使用 `strip`、`ss=2`，仅返回 RGB 和深度。两个后端都可标注可见 geom。刚体模式按 `geom_bodyid` 合并同一刚体上的几何体，多关节物体仍有多个 ID。
 
-两档均保留相机原始网格。T2 的光照使用插值后的网格法线。`ss=1` 保留原生分辨率，只对台阶状边缘做局部平滑。`ss=2` 每轴两倍采样，线性 RGB 取均值，深度和 ID 同取最近子样本。静态光源深度预烘焙，动态阴影使用简化投影网格和九点滤波。GGX 材质缺失参数按材质族估计。
+两档均保留相机原始网格。T2 的光照使用插值后的网格法线。`ss=1` 保留原生分辨率，对台阶状边缘做局部平滑，并在低对比度区域恢复纹理细节。`ss=2` 每轴两倍采样，线性 RGB 取均值，深度和 ID 同取最近子样本。静态光源深度预烘焙，动态阴影使用简化投影网格和九点滤波。GGX 材质缺失参数按材质族估计。
+
+### T2 材质
+
+以下效果在 `backend="t2"` 时默认启用。三路主相机保留原网格。
+
+- 纹理以 1024×1024 为基准生成 11 级 mipmap。按屏幕上相邻像素的 UV 变化估算采样层级，在相邻两级做三线性过滤。
+- 透明材质单独绘制，在不透明物体的时域滤波后合成。只混合最近一层的材质色，不模拟多层折射。深度和实例 ID 仍取最前方表面。
+- 从静态反光盒体中选一个平面，优先选择水平台面。镜像相机使用简化着色，256×256 主图对应 64×64 倒影，柔化后按材质反射率混合。无合适反射面时跳过此步骤。
 
 ### T2 连续帧
 
@@ -67,6 +75,7 @@ finally:
 ```bash
 run_render -m checks.verify
 run_render -m checks.verify --compare
+run_render -m checks.optics
 run_render -m checks.temporal
 run_render -m checks.segmentation smoke
 run_render -m checks.segmentation ref
@@ -78,6 +87,7 @@ run_render -m checks.compare --task grasp --backend t2 --ss 1
 ```
 
 - `checks.verify --compare` 依赖 212 保留的 `results/grasp.bin`、`results/doors.bin`，按原始 SpatialRT 配置核对全轨迹深度。
+- `checks.optics` 检查纹理重复与缩小过滤、透明层遮挡和反射对颜色、深度及实例 ID 的影响。
 - `checks.temporal` 检查暂停时输出是否稳定、清空历史后的 RGB 是否与独立渲染一致，以及深度和实例 ID 是否受历史影响。
 - `checks.segmentation` 比较 15 个关键姿态的三路 ID，检查 qpos、深度和背景。标签参考为主分支 npu_tex，其中还包含可见 site 的 (site_id, 6)。比较几何体掩码时需要同时检查类型和 ID。刚体导出包括名称映射、原始掩码和预览。
 - `checks.compare` 在同一仿真状态生成上下对照视频和深度差统计，上排为 npu_tex，下排为指定后端。视频按仿真时间 20 Hz 编码。

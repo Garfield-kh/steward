@@ -54,7 +54,11 @@ def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False):
             over50=int(sum(x > 50 for x in times)),
             physics_ms=np.mean([r["physics_ms"] for r in rows]),
             coverage=coverage,
-            triangles=v.render.miss if v.fusion else v.robot.T + v.room.T,
+            triangles=(
+                v.render.miss + (v.layers.glass.miss if v.layers.glass else 0)
+                if v.fusion
+                else v.robot.T + v.room.T
+            ),
         )
         print(stats, flush=True)
         (path / (scene + ".json")).write_text(json.dumps(dict(**stats, samples=rows), indent=2))

@@ -44,29 +44,35 @@ def morton(v, f):
 
 
 class T2:
-    def __init__(self, robot, room, size, cams, m):
+    def __init__(self, parts, size, cams, m, *, ids=None, flat=None, reflectivity=None):
         self.size = size
-        self.ids = sorted({g[0] for g in robot + room})
+        self.ids = ids or sorted({g[0] for g in parts})
         verts, faces, owners, attrs = [], [], [], []
         total = 0
-        for body, v, n, c, f in robot + room:
+        for i, part in enumerate(parts):
+            body, v, n, c, f = part
             k = self.ids.index(body)
             if len(f) > 64:
                 f = morton(v, f)
-            slot = c[0, 3]
-            # Interpolate the imported mesh normals on both the arm and the room.
-            values = np.column_stack((c[:, :2], n))
-            attrs.append(attributes(v, f, values, k, -slot if slot > 0 else c[0, 2]))
+            if flat is not None:
+                attrs.append(np.broadcast_to(np.float32(flat[i]), (len(f), len(flat[i]))))
+            else:
+                slot = c[0, 3]
+                values = np.column_stack((c[:, :2], n))
+                a = attributes(v, f, values, k, -slot if slot > 0 else c[0, 2])
+                a[:, 22] = (reflectivity or {}).get(id(part), 0.0)
+                attrs.append(a)
             vv, ix = np.unique(v, axis=0, return_inverse=True)
             verts.append(vv)
             owners.append(np.full(len(vv), k, np.int64))
             faces.append(ix.ravel()[f] + total)
             total += len(vv)
-        self.table = dev(np.vstack([*attrs, np.zeros((1, 24), np.float32)]))
+        self.table = dev(np.vstack([*attrs, np.zeros((1, attrs[0].shape[1]), np.float32)]))
         # Many adjacent rays hit the same countertop triangle. Stripe reads across
         # identical table copies to avoid serializing a hot HBM address on 910B3.
         self.miss = len(self.table) - 1
-        copies = max(1, min(16, (640 << 20) // (96 * len(self.table))))
+        budget, limit = (64, 32) if flat is not None else (640, 16)
+        copies = max(1, min(limit, (budget << 20) // (4 * self.table.numel())))
         pixels = len(cams) * size * size
         self.offset = (torch.arange(pixels, dtype=torch.int32, device=self.table.device) % copies) * len(
             self.table
@@ -142,17 +148,29 @@ class T2:
             self.batch.close()
             self.batch = None
 
-    def draw(self, p, eye, ray):
+    def _hits(self, p, camera=None):
         b = self.batch
         # Use the upstream batch's bound buffers and operations. launch() would read back
         # status mid-graph, so defer that synchronization until Cameras.finish().
         b._in_poses.copy_(p[: len(self.ids)])
-        b._in_wfc.copy_(p[len(self.ids) :])
+        b._in_wfc.copy_(p[len(self.ids) :] if camera is None else camera)
         for op in b._ops:
             op.launch()
         s = self.size
         tri = b.triangle.reshape(-1).clamp(0, self.miss) + self.offset
         z = b.depth.int().view(torch.float32).view(-1, 1, s, s)
+        return tri, z
+
+    def flat_draw(self, p, camera=None):
+        tri, z = self._hits(p, camera)
+        attr = (
+            self.table.index_select(0, tri).T.contiguous().view(self.table.shape[1], -1, self.size, self.size)
+        )
+        return attr.transpose(0, 1), z
+
+    def draw(self, p, eye, ray):
+        tri, z = self._hits(p)
+        s = self.size
         point = eye + ray * z.clamp_max(1600.0)
         a = self.table.index_select(0, tri).T.contiguous().view(24, -1, s, s)
         r = p.index_select(0, a[20].int().flatten()).T.contiguous().view(16, -1, s, s)
@@ -167,4 +185,4 @@ class T2:
         depth = z[:, 0]
         fg = torch.stack((-4 * slot, ny, nz, torch.where(arm, depth, 1.0e10)), 1)
         room = torch.stack((su, sv, slot, torch.where(arm, 1.0e10, depth)), 1)
-        return fg, room, (a[20], u, v, w), torch.stack((nx, ny, nz), 1)
+        return fg, room, (a[20], u, v, w), torch.stack((nx, ny, nz), 1), a[22]

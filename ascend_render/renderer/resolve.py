@@ -53,8 +53,14 @@ def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr)
     kx = 2 * center - left - right
     ky = 2 * center - up - down
     corner = tl.minimum(tl.abs(kx), tl.abs(ky))
-    mix = tl.minimum(0.42, tl.maximum(0.0, (corner - 0.018) * 3.4))
-    cur = center - 0.25 * mix * (kx + ky)
+    mix = tl.minimum(0.32, tl.maximum(0.0, (corner - 0.048) * 2.65))
+    # Recover low-contrast texture detail and avoid boosting silhouettes.
+    span = tl.maximum(tl.maximum(left, right), tl.maximum(up, down)) - tl.minimum(
+        tl.minimum(left, right), tl.minimum(up, down)
+    )
+    detail = tl.maximum(0.0, 1.0 - 3.4 * span) * 0.72
+    residual = tl.minimum(0.027, tl.maximum(-0.027, 0.25 * detail * (kx + ky)))
+    cur = tl.maximum(0.0, tl.minimum(1.0, center - 0.25 * mix * (kx + ky) + residual))
     if TEMP:
         h = tl.load(H + row * W + x)
         ok = tl.load(VALID + ((row // (W * 3)) * W + row % W) * W + x)
@@ -62,7 +68,7 @@ def _edges(X, H, VALID, Y, W: tl.constexpr, B: tl.constexpr, TEMP: tl.constexpr)
         hi = tl.maximum(center, tl.maximum(tl.maximum(left, right), tl.maximum(up, down)))
         # Clamp to this frame's cross to keep changing occlusion edges responsive.
         prev = tl.maximum(lo, tl.minimum(hi, h))
-        blend = 0.68 * ok / (1.0 + 3.0 * tl.abs(h - cur))
+        blend = (0.42 + tl.minimum(0.25, span)) * ok / (1.0 + 4.0 * tl.abs(h - cur))
         cur = cur + blend * (prev - cur)
     tl.store(Y + row * W + i, cur, i < W)
 

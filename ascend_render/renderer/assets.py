@@ -109,7 +109,7 @@ def caster(body, v, n, c, f):
     return body, v, np.zeros_like(v), attr, f
 
 
-def build(m, indexed=False, fusion=False):
+def build(m, indexed=False, fusion=False, lookup=None):
     room_ids, arm_ids = [(0, -1)], [(0, -1)]
     textured = []
     robot = []
@@ -132,7 +132,8 @@ def build(m, indexed=False, fusion=False):
         v = (v @ rot.T + m.geom_pos[i]) * [-100, 100, 100]
         n = (n @ rot.T) * [-1, 1, 1]
         ident = body if indexed == "body" else i
-        if arm(m, i):
+        is_arm = arm(m, i)
+        if is_arm:
             key = tuple(mat(m, i)[:3])
             if key not in surfaces:
                 surfaces[key] = len(surfaces) + 1
@@ -185,6 +186,8 @@ def build(m, indexed=False, fusion=False):
                 [uv, np.full(len(v), len(room_ids) - 1 if indexed else texmap[key]), np.full(len(v), -1.0)]
             )
             textured.append((body, v, n, c, f))
+        if lookup is not None:
+            lookup[id(robot[-1] if is_arm else textured[-1])] = i
     moving = [caster(*part) for part in robot + textured if m.body_treeid[part[0]] >= 0]
     fixed = [part for part in textured if m.body_treeid[part[0]] < 0]
     print(

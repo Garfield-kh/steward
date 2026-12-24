@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from .strip import dev
+from .texture import Pyramid
 
 
 def dot(a, b):
@@ -127,7 +128,7 @@ def ambient(z):
 
 
 class Materials:
-    def __init__(self, pages, texmap, palette, ids=None):
+    def __init__(self, pages, texmap, palette, ids=None, mip=False):
         self.palette = palette
         # One lookup for the visible surface, sharing roughness, metallic and UV mode.
         room = vec(texmap)
@@ -146,6 +147,9 @@ class Materials:
             meta[len(room_ids) :, 0] = 0
             self.params = torch.cat([self.params.index_select(0, dev(indices)), vec(meta)], 1)
             self.pages, self.arm_count = len(room_ids), len(arm_ids)
+        self.pyramid = Pyramid(pages) if mip else None
+        if mip:
+            return
         self.size = 512
         s = self.size
         layers = [torch.zeros((s, s, 3), device="npu")]
@@ -162,6 +166,8 @@ class Materials:
         self.table = torch.cat((row, row.roll(-1, 1)), -1).view(-1, 12)
 
     def sample(self, page, u, v):
+        if self.pyramid is not None:
+            return self.pyramid.sample(page, u, v)
         s = self.size
         x = (u - u.floor()) * s - 0.5
         y = (v - v.floor()) * s - 0.5

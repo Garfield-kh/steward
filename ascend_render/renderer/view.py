@@ -17,14 +17,19 @@ class View:
         self.m, self.cams, self.ss = w.model, cams, ss
         self.body_ids = segmentation == "body"
         self.fusion = backend == "t2"
+        lookup = {} if self.fusion else None
         self.robot, self.room, palette, pages, slots, self.casters, fixed, ids = build(
-            self.m, segmentation, self.fusion
+            self.m, segmentation, self.fusion, lookup
         )
-        self.mat = Materials(pages, slots, palette, ids)
+        self.mat = Materials(pages, slots, palette, ids, mip=self.fusion)
         if self.fusion:
-            from .fusion import T2
+            from .layers import Layers
 
-            self.render = T2(self.robot, self.room, size * ss, cams, self.m)
+            self.layers = Layers(
+                self.m, w.data, self.robot + self.room, lookup, cams, size * ss, segmentation
+            )
+            self.render = self.layers.main
+            self.robot = self.room = None
         else:
             self.render = Renderer(size * ss)
         self.light = Renderer(256)
@@ -47,7 +52,8 @@ class View:
 
     def _record(self):
         if self.fusion:
-            self.render.bind(self.device_inputs[1])
+            for render in self.layers.passes:
+                render.bind(self.device_inputs[1])
         for _ in range(3):
             self.draw()
         if not self.fusion:
@@ -81,7 +87,7 @@ class View:
         rays = eye, ray, unit(-ray)
         shading_normal = None
         if self.fusion:
-            fg, room, local, shading_normal = self.render.draw(self.device_inputs[1], eye, ray)
+            fg, room, local, shading_normal, reflectivity = self.render.draw(self.device_inputs[1], eye, ray)
         else:
             n = len(cam)
             raw = self.render.draw(
@@ -96,6 +102,16 @@ class View:
         if self.static is not None:
             shadow = torch.minimum(shadow, self.static)
         rgb, depth, *label = self.mat.shade(fg, room, rays, self.lamp[0], shadow, shading_normal)
+        if self.fusion:
+            rgb = self.layers.reflect(rgb, depth, self.device_inputs[1], eye, ray, reflectivity)
+            # Temporal history follows the opaque surface, even behind moving glass.
+            if self.ss == 1:
+                rgb = (
+                    self.history.resolve(rgb, depth, local, self.device_inputs[1], self.render.intrinsic)
+                    if self.history
+                    else resolve(rgb)
+                )
+            rgb, depth, label = self.layers.overlay(rgb, depth, label, self.device_inputs[1])
         if self.ss > 1:
             rgb = F.avg_pool2d(rgb, self.ss, self.ss)
             if label:
@@ -107,12 +123,6 @@ class View:
                 depth = depth.squeeze(-1)
             else:
                 depth = -F.max_pool2d(-depth[:, None], self.ss, self.ss)[:, 0]
-        elif self.fusion:
-            rgb = (
-                self.history.resolve(rgb, depth, local, self.device_inputs[1], self.render.intrinsic)
-                if self.history
-                else resolve(rgb)
-            )
         return self._outputs(rgb, depth, label)
 
     def _outputs(self, rgb, depth, label):
@@ -148,7 +158,7 @@ class View:
                 self.render.rebalance()
             return
         # Capacity checks are valid only after completion. Replay the same inputs on growth.
-        while self.render.grow():
+        while any(renderer.grow() for renderer in self.layers.passes):
             self.graph.reset()
             self._record()
             self.graph.replay()
@@ -159,4 +169,5 @@ class View:
         self.graph.reset()
         self.graph = None
         if self.fusion:
-            self.render.close()
+            for render in self.layers.passes:
+                render.close()

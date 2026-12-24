@@ -7,25 +7,25 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from steward.ego.lite_port_motion import number, pose, prepare, xyzq
+from steward.ego.lite_port_motion import DUAL_ARM, number, pose, prepare, xyzq
 from steward.net import call, HttpError
 
 
 def _atomic(robot, verb, args):
     """Convert a single relative command to one measured, absolute waypoint."""
     args = dict(args)
-    twin = robot.group == "robotwin"
+    twin = robot.group in DUAL_ARM
     wp = {}
     if "ticks" in args:
         if twin:
-            raise ValueError("RoboTwin commands are synchronous. Omit ticks.")
+            raise ValueError("Dual-arm commands are synchronous. Omit ticks.")
         wp["ticks"] = args.pop("ticks")
     suffix = ""
     if twin:
         arm = str(args.pop("arm", "")).lower()
         suffix = {"l": "_left", "left": "_left", "r": "_right", "right": "_right"}.get(arm)
         if not suffix:
-            raise ValueError("Choose arm L or R for RoboTwin.")
+            raise ValueError("Choose arm L or R for this dual-arm robot.")
     if verb == "gripper":
         grip = args.pop("action", None)
         if grip not in ("open", "close"):
@@ -228,7 +228,7 @@ class LiteMotion:
                         intended = cmd
                         sent += 1
                     count = min(4, total-offset)
-                    if rt.robot.group != "robotwin":
+                    if rt.robot.group not in DUAL_ARM:
                         call("POST", rt.link.url + "/clock/wait", dict(seconds=.05*count,timeoutS=70),timeout=90)
                     ticks += count
                     rt.audit("actions", execution=ev, measured=rt.robot.state(), clock_ticks=ticks)

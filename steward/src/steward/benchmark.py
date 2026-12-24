@@ -378,7 +378,8 @@ def _drive(args, proc, out, url, body, mode, capture=None):
     with ExitStack() as stack:
         info = {"robot": url, "body": body}
         if mode != "serve":
-            if sys.platform == "win32" and body != "metaworld-sawyer" and args.segmentation_config is None:
+            if (sys.platform == "win32" and body not in ("metaworld-sawyer", "robodojo-arx-x5")
+                    and args.segmentation_config is None):
                 from steward.windows_benchmark import depth_segmenter
                 segmenter = depth_segmenter()
             else:
@@ -540,7 +541,7 @@ def _episode(args, root, spec, out, result):
         if body not in EMBODIMENTS:
             raise BenchmarkError(f"install a Steward runtime with the {body} body profile or use serve mode")
     port = _free_port()
-    native = spec.get("native")
+    native = "robodojo" if body == "robodojo-arx-x5" else spec.get("native")
     command, env = _command(root, spec, params, body, port, out, result["renderer"], smoke=mode == "smoke" and not native)
     timeout = args.bench_timeout if args.bench_timeout is not None else 900
     if timeout <= 0:
@@ -650,7 +651,8 @@ def run_scenario(args) -> int:
             if any(pair.partition("=")[0] in row.get("fixed", ()) for pair in args.bench_set or ()):
                 raise BenchmarkError("cannot override a split selector, choose the scene with --index")
             row["params"] = _parameters({"params": row["params"]}, args.bench_set)
-            if os.name != "posix" and (not cache or name in cache.pins["groups"]) and not spec.get("native"):
+            if (os.name != "posix" and spec["body"] != "robodojo-arx-x5"
+                    and (not cache or name in cache.pins["groups"]) and not spec.get("native")):
                 raise BenchmarkError(f"{name} requires a Linux adapter")
             if spec.get("install"):
                 raise BenchmarkError(f"install Windows dependencies with: {spec['install']}")
@@ -671,7 +673,10 @@ def run_scenario(args) -> int:
                 if missing := _missing(root, scenes[name]):
                     raise BenchmarkError(f"download incomplete for {name}: {', '.join(missing)}")
             out = Path(tempfile.mkdtemp(prefix=name + "-", dir=runs))
-            status = _run_one(args, root, scenes[name], out, row | {"mode": mode, "renderer": "native"})
+            renderer = "native"
+            if scenes[name]["body"] == "robodojo-arx-x5":
+                renderer = "mujoco-cpu" if row["params"].get("backend") == "cpu" else "isaac-rtx"
+            status = _run_one(args, root, scenes[name], out, row | {"mode": mode, "renderer": renderer})
             if status == 130:
                 return status
             failed += status != 0

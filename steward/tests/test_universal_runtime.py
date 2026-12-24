@@ -2766,7 +2766,7 @@ def test_base_escape_from_overhang_object_spot_points_translation_and_linear_ope
     link = _BasePlaceLink()
     rt = UniversalEgoRuntime(link, body="steward-bot", out_dir=tmp_path / "r4")
     rt._refresh_perception = lambda **kw: {"t": link.t, "visible": [], "objects": []}
-    rt._safe_post_motion_reobserve = lambda **kw: link.t
+    rt._safe_post_motion_reobserve = lambda **kw: frozenset()
 
     # 1) Escaping from under a table overhang backs perpendicularly out first instead of cutting legs
     supports = [(0.81, 0.0, 0.56, 0.38, 0.0)]
@@ -2802,6 +2802,8 @@ def test_base_escape_from_overhang_object_spot_points_translation_and_linear_ope
     j_pl = rt.run(rcpt_pl["id"])
     res_pl = rt.wait(j_pl["id"], timeout=30.0)
     assert res_pl["state"] == "succeeded"
+    assert res_pl["postcondition"]["verified"] is False
+    assert res_pl["postcondition"]["requires_reobserve"] is True
     assert abs(float(rt.objects["e:cup"].points[:, 0].mean()) - float(rt.objects["e:cup"].center[0])) < 0.04
     gx_repick, gy_repick, _, _, _ = rt._select_grasp_pose(rt.objects["e:cup"])
     assert math.hypot(gx_repick - float(rt.objects["e:cup"].center[0]), gy_repick - float(rt.objects["e:cup"].center[1])) < 0.10
@@ -2825,7 +2827,7 @@ def test_base_escape_from_overhang_object_spot_points_translation_and_linear_ope
             drw_obj.center[1] = 0.78 + shift
             pts_o, _ = _box_points_grid((-0.55, float(drw_obj.center[1]), 0.68), (0.54, 0.04, 0.16), step=0.02)
             drw_obj.points = pts_o
-        return link.t
+        return frozenset({drw_obj.id})
     rt._safe_post_motion_reobserve = _sync_open
     link.probe_events.clear()
     rcpt_op = rt.predict("open", {"target": "e:drw"})
@@ -2873,7 +2875,7 @@ def test_base_escape_from_overhang_object_spot_points_translation_and_linear_ope
             drw_obj.center = np.array([-0.55, 0.78 + shift, 0.68])
             drw_obj.size = np.array([0.54, 0.04, 0.16])
             drw_obj.points, _ = _box_points_grid((-0.55, 0.78 + shift, 0.68), (0.54, 0.04, 0.16), step=0.02)
-        return link.t
+        return frozenset({drw_obj.id})
 
     rt._safe_post_motion_reobserve = _sync_refine
     link.probe_events.clear()

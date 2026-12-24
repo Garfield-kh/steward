@@ -1,0 +1,100 @@
+# Steward · Ascend 三路渲染
+
+在 212 的 `jpl_drive` 容器中使用。CPU 执行 Steward WorldSim、MuJoCo 和控制器，单张 Ascend 910B3 负责三路 RGB、深度、实例 ID、动态阴影和 PBR 着色。环境依赖 MuJoCo 3.5.0、CANN 9.0.1、torch_npu、Ascend Triton、Steward 源码与 `bundle/` 场景。生成视频另需 FFmpeg。
+
+## 在 212 运行
+
+从 Steward 仓库根目录开始，确保同级目录有 [mujoco-warp-npu](https://github.com/jpl917/mujoco-warp-npu)。场景资源需单独准备。将 RoboCasa365 场景放入 `ascend_render/bundle/robocasa365-<场景名>/`，或将包含这些目录的压缩包放在 `ascend_render/source.zip`，首次运行时会自动解压。抓取和开柜门使用 `open-cabinet`。
+
+```bash
+cd ../mujoco-warp-npu
+app=../steward/ascend_render
+run_render() {
+    bash scripts/run-212.sh 2 env NPU_DEVICE=2 TASK_QUEUE_ENABLE=0 taskset -c 158-167 \
+        bash "$app/run_t2.sh" "$@"
+}
+
+# 仅首次或修改内核后编译。212 已装好两个后端。
+# bash scripts/run-212.sh 2 bash "$app/build.sh"
+# run_render build
+
+run_render benchmark.py --backend t2 --ss 1 --segmentation
+run_render benchmark.py --backend t2 --ss 1 --segmentation --host
+run_render benchmark.py --backend stock --segmentation
+run_render benchmark.py --backend strip --ss 2 --segmentation
+run_render scenes.py --backend t2 --ss 1 --segmentation
+```
+
+卡号 2 和 CPU 158–167 对应这台服务器的 NUMA 拓扑。只使用 SpatialRT 时，编译 `build.sh` 后可直接在容器的 `ascend_render/` 下运行 `python benchmark.py`。T2 的 `build` 命令要求新的构建目录。已有安装可通过 `STEWARD_NPU_TEX_VENDOR` 指定。切换 Steward 版本后请复测，融合版使用了 `46c87bc53a` 的 DeviceBatchFrame 内部接口。
+
+## 相机接口
+
+```python
+from views import Cameras
+
+cams = Cameras(w, size=256, devices=1, backend="t2", ss=1, segmentation="body")
+try:
+    rgb, depth_m, body = cams.capture(w.data)[0]
+    target = body == w.model.body("door_obj_main").id
+finally:
+    cams.close()
+```
+
+每张卡返回一组张量。单卡视角依次为左、右、腕部。图重放会复用缓冲区，跨帧保留结果需在下次提交前 `clone()`。灯位由创建相机时的姿态决定，复现 RGB 时应从同一初始状态创建相机。
+
+| 输出 | 单卡形状 | 约定 |
+| --- | --- | --- |
+| RGB | [3, H, W, 3] | uint8 |
+| 深度 | [3, H, W] | float32，米，背景为 0 |
+| `segmentation=True` | [3, H, W, 2] | int32，(geom_id, 5)，背景为 (-1, -1) |
+| `segmentation="body"` | [3, H, W] | int32，MuJoCo 刚体 ID，背景为 -1 |
+
+默认 `Cameras(w)` 使用 `strip`、`ss=2`，仅返回 RGB 和深度。两个后端都可标注可见 geom。刚体模式按 `geom_bodyid` 合并同一刚体上的几何体，多关节物体仍有多个 ID。
+
+两档均保留相机原始网格。T2 的光照使用插值后的网格法线。`ss=1` 保留原生分辨率，只对台阶状边缘做局部平滑。`ss=2` 每轴两倍采样，线性 RGB 取均值，深度和 ID 同取最近子样本。静态光源深度预烘焙，动态阴影使用简化投影网格和九点滤波。GGX 材质缺失参数按材质族估计。
+
+### T2 连续帧
+
+当 `backend="t2", ss=1` 时，默认使用前一帧的 RGB。用当前命中点的刚体局部坐标、上一帧刚体变换和相机外参定位历史像素。深度或刚体不符时丢弃历史颜色，其余颜色被约束在当前邻域的范围内。深度和实例 ID 始终来自当前帧。极细线条仍可能因单次采样闪烁。
+
+- 连续回放时每个时间步都要调用相机，复现某一帧需要相同的历史。时间回退或间隔超过 0.1 秒时自动重置。跨镜头或仿真时间连续的场景重置，先调用 `cams.reset_history()`。
+- 独立帧渲染可传 `temporal=False`。SpatialRT 和四倍超采样模式不读历史帧。
+
+## 回归与对照
+
+在上面的 shell 中执行。首次核验先跑 `ref` 生成主分支标签，再跑 `t2 1` 生成刚体对照所需的几何体样本。
+
+```bash
+run_render -m checks.verify
+run_render -m checks.verify --compare
+run_render -m checks.temporal
+run_render -m checks.segmentation smoke
+run_render -m checks.segmentation ref
+run_render -m checks.segmentation t2 1
+run_render -m checks.segmentation body
+run_render -m checks.segmentation t2 2
+run_render -m checks.segmentation strip 2
+run_render -m checks.compare --task grasp --backend t2 --ss 1
+```
+
+- `checks.verify --compare` 依赖 212 保留的 `results/grasp.bin`、`results/doors.bin`，按原始 SpatialRT 配置核对全轨迹深度。
+- `checks.temporal` 检查暂停时输出是否稳定、清空历史后的 RGB 是否与独立渲染一致，以及深度和实例 ID 是否受历史影响。
+- `checks.segmentation` 比较 15 个关键姿态的三路 ID，检查 qpos、深度和背景。标签参考为主分支 npu_tex，其中还包含可见 site 的 (site_id, 6)。比较几何体掩码时需要同时检查类型和 ID。刚体导出包括名称映射、原始掩码和预览。
+- `checks.compare` 在同一仿真状态生成上下对照视频和深度差统计，上排为 npu_tex，下排为指定后端。视频按仿真时间 20 Hz 编码。
+- `benchmark.py` 执行 126 步双指抓取和 460 步开双柜门。计时含控制、物理、渲染和同步，排除预热、策略推理和落盘。每步推进 50 ms。默认输出留卡，`--host` 逐步回读，`stock` 固定为单卡同步回读。`--pipeline` 仅适合下一步控制可先读取物理状态的场合。
+- `scenes.py` 在洗碗机、咖啡机和剩菜装碗场景各执行 64 步运动，检查适配和帧率，不判断任务成功。
+
+## 目录
+
+| 位置 | 用途 |
+| --- | --- |
+| `views.py` | 公开接口 `Cameras`，管理多路相机、提交和同步 |
+| `renderer/view.py` | 单卡计算图、渲染调度、采样和输出格式 |
+| `renderer/strip.py`、`renderer/fusion.py` | SpatialRT、T2 两个后端 |
+| `renderer/assets.py`、`renderer/materials.py`、`renderer/resolve.py` | 原始网格、材质与阴影、时域抗锯齿 |
+| `kernel/` | Ascend C 投影、光栅化和共享头文件 |
+| `tasks.py`、`physics.py`、`controller.cpp` | 任务、仿真和控制 |
+| `benchmark.py`、`scenes.py` | 操作任务、跨场景测试，共用 `checks/timing.py` 的计时循环 |
+| `checks/` | 几何、深度、阴影、连续帧、分割和主分支对照 |
+| `build/` | 控制器、原生库、T2 算子和场景缓存 |
+| `results/benchmarks/`、`results/checks/` | 当前性能和验证输出，历史数据留在原位置 |

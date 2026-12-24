@@ -188,7 +188,7 @@ class BenchmarkConsole:
         if missing := benchmark._missing(root, spec):
             raise HttpError(409, "资源不完整：" + ", ".join(missing))
         params = entry["params"]
-        body = spec.get("suite_bodies", {}).get(params.get("suite"), spec["body"])
+        body = benchmark.episode_body(root, spec, entry)
         port = benchmark._free_port()
         runs = self.root / "batches" / "benchmarks"
         runs.mkdir(parents=True, exist_ok=True)
@@ -203,6 +203,7 @@ class BenchmarkConsole:
             deadline = time.monotonic() + 900
             url = benchmark._connect(proc, out, port, body, 900, self._stop)
             initial = benchmark._score(out)
+            benchmark.check_libero_test(entry, initial)
             if mode == "smoke":
                 windows_benchmark.smoke(url, out, name, deadline, self._stop)
                 report = json.loads((out / "smoke.json").read_bytes())

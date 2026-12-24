@@ -267,3 +267,28 @@ def test_up_native_root_reaches_child_processes_and_restores_env(monkeypatch, tm
     monkeypatch.setattr(cli, "cmd_up", lambda args: cdn.installation())
     assert main(["up", "--scenario", "robocasa365-open-cabinet", "--bench-root", str(tmp_path)]) == tmp_path
     assert cdn.installation() == Path("previous")
+
+
+def test_v21_reuses_installed_assets_and_repairs_only_the_pinned_split(published):
+    urls, requests, pins = published
+    cdn.PINS.write_bytes((json.dumps(pins, indent=2) + "\n").encode())
+    previous = cdn.DownloadCache().root
+    old, current = pins["split"], sha256(b"v2").hexdigest()
+    digest = sha256(cdn.PACKAGED_SPLIT.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    pins.update(splitV1=old, splitV2=current, split=digest)
+    cdn.PINS.write_text(json.dumps(pins))
+    urls[f"downloads/{current}.gz"] = gzip.compress(b"v2")
+    cache = cdn.DownloadCache()
+    assert cache.root == previous
+    cache.catalog("test")
+    assert cache.split_version == "v2.1"
+    target = previous / cdn.SPLIT_PATHS["v2.1"]
+    assert sha256(target.read_bytes()).hexdigest() == digest
+    assert f"downloads/{current}.gz" not in requests
+    cache.catalog("test", "v2")
+    cache.catalog("test", "v1")
+    assert (previous / cdn.SPLIT_PATHS["v2"]).read_bytes() == b"v2"
+    target.write_bytes(b"corrupt")
+    urls.clear()
+    cache.catalog("test")
+    assert sha256(target.read_bytes()).hexdigest() == digest

@@ -57,6 +57,42 @@ class EpisodeDriverTest(unittest.TestCase):
         self.assertIn("libero_object", plan["portCmd"])
         self.assertIn("libero-mounted-panda-floor", plan["egoCmd"])
 
+    def test_robocasa_split_override_replaces_default_and_vlabench_track(self):
+        default_plan = driver.dry_run_plan(self.config(bench="robocasa", task="PnPCounterToCab"))
+        self.assertEqual(default_plan["portCmd"].count("--split"), 1)
+        idx = default_plan["portCmd"].index("--split")
+        self.assertEqual(default_plan["portCmd"][idx + 1], "target")
+
+        for bench in ("robocasa", "robocasa_gr1"):
+            for extra in (["--split", "pretrain"], ["--split=pretrain"]):
+                with self.subTest(bench=bench, extra=extra):
+                    plan = driver.dry_run_plan(self.config(bench=bench, task="PnPCounterToCab", extra_port_args=extra))
+                    split_tokens = [a for a in plan["portCmd"] if a == "--split" or a.startswith("--split=")]
+                    self.assertEqual(len(split_tokens), 1)
+                    self.assertNotIn("target", plan["portCmd"])
+                    self.assertTrue("pretrain" in plan["portCmd"] or "--split=pretrain" in plan["portCmd"])
+
+        vla_plan = driver.dry_run_plan(
+            self.config(bench="vlabench", task="select_poker", extra_port_args=["--track", "track_2_cross_category"])
+        )
+        self.assertIn("--track", vla_plan["portCmd"])
+        self.assertIn("track_2_cross_category", vla_plan["portCmd"])
+
+    def test_resolve_vlm_env_handles_placeholders_and_base_url(self):
+        env = {
+            "STEWARD_VLM_API_KEY": "EMPTY",
+            "DEEPSEEK_API_KEY": "sk-real-key",
+            "STEWARD_RSI_CONTROLLER_BASE_URL": "https://example.com/v1",
+        }
+        driver.resolve_vlm_env(env)
+        self.assertEqual(env["STEWARD_VLM_API_KEY"], "sk-real-key")
+        self.assertEqual(env["STEWARD_VLM_BASE_URL"], "https://example.com/v1")
+
+        env_empty = {"STEWARD_VLM_API_KEY": "EMPTY", "OPENAI_API_KEY": "none"}
+        driver.resolve_vlm_env(env_empty)
+        self.assertNotIn("STEWARD_VLM_API_KEY", env_empty)
+        self.assertNotIn("STEWARD_VLM_BASE_URL", env_empty)
+
     def test_steward_batch_report_and_three_ports(self):
         plan = driver.dry_run_plan(self.config(bench="steward_bot", task="screw-board"))
         self.assertEqual(plan["mode"], "steward_up")

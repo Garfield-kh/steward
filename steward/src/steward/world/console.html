@@ -2329,6 +2329,7 @@ function scenePicker() {
 
   function label(row) {
     if (world()) return row.index === undefined ? row.name : row.index + ' · ' + row.name;
+    if (row.taskName) return row.index + ' · LIBERO #' + row.liberoIndex + ' · ' + row.params.suite + ' · ' + row.taskName;
     return row.index + ' · ' + Object.entries(row.params).map(([k,v]) => k + '=' + v).join('  ');
   }
   function fill(select, prompt, items) {

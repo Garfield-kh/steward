@@ -118,17 +118,28 @@ def batches(entries):
         yield current
 
 
+def snapshot(output, path, *, normalize_lf=False):
+    """Write one content-addressed catalog snapshot and return the uncompressed digest."""
+    data = Path(path).read_bytes()
+    if normalize_lf:
+        data = data.replace(b"\r\n", b"\n")
+    digest = hashlib.sha256(data).hexdigest()
+    (output / (digest + ".gz")).write_bytes(gzip.compress(data, compresslevel=4, mtime=0))
+    return digest
+
+
+def split_snapshots(output):
+    """Publish the packaged LIBERO test split alongside the two historical catalogs."""
+    current = Path(__file__).resolve().parents[1] / "src/steward/benchmark-splits.v2.1.json"
+    return {"split": snapshot(output, current, normalize_lf=True),
+            "splitV2": snapshot(output, "config/benchmark-splits.v2.json"),
+            "splitV1": snapshot(output, "config/benchmark-splits.v1.json")}
+
+
 def build(output):
     output.mkdir(exist_ok=True)
-    def snapshot(path):
-        data = Path(path).read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        (output / (digest + ".gz")).write_bytes(gzip.compress(data, compresslevel=4, mtime=0))
-        return digest
-
     catalogs = ["scenarios/" + name + ".toml" for name in ("benchmark-scenes", "steward", "steward-open")]
-    pins = {"catalog": {p: snapshot(p) for p in catalogs}, "split": snapshot("config/benchmark-splits.v2.json"),
-            "splitV1": snapshot("config/benchmark-splits.v1.json"),
+    pins = {"catalog": {p: snapshot(output, p) for p in catalogs}, **split_snapshots(output),
             "groups": {}, "worlds": {}, "bundles": {"robocasa365": kitchen_bundle(output)}}
     groups = {name: {} for name in TREES}
     # Read the manifest on the publishing host. Clients only need the requested shard.
@@ -154,12 +165,20 @@ def build(output):
             paths = {Path(PORTS, f) for f in ("run_smoke.sh", "planar_bridge.py", "libero_port.py",
                      "renderer_factory.py", "render_sidecar.py", "sapien3_renderer.py", "calvin_renderer.py",
                      name.replace("-", "_") + "_port.py")}
+        if name == "libero-pro":
+            # The published corrections replace scene descriptions and initial states in pairs.
+            package = Path("sources/LIBERO-PRO/liberopro/liberopro")
+            paths.update(package.glob("bddl_files/*/*.bddl"))
+            paths.update(package.glob("init_files/*/*.pruned_init"))
         if name == "calvin":
             paths.add(Path("assets/calvin/jobs.json"))
         if name in ("maniskill3", "robotwin"):
             paths.update(p for p in Path("config", name).rglob("*") if p.is_file())
         if "STEWARD_PROFILE_PATH" in spec["env"] and name != "maniskill3":
-            for body in {spec["body"], *spec.get("suite_bodies", {}).values()}:
+            bodies = {spec["body"], *spec.get("suite_bodies", {}).values()}
+            if name in ("libero", "libero-plus", "libero-pro"):
+                bodies.update(("libero-mounted-panda-living-room", "libero-mounted-panda-study"))
+            for body in bodies:
                 paths.add(Path("adapters/embodiments/generated", body + ".yaml"))
         for path in paths:
             groups[name][str(path)] = [str(path), sha(path)]

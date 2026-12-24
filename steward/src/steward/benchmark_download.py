@@ -23,7 +23,8 @@ import zipfile
 
 BASE = "https://linxlab-research.com/steward_data/steward-benchmarks/"
 PINS = Path(__file__).with_name("benchmark_downloads.json")
-SPLIT_PATHS = {v: f"config/benchmark-splits.{v}.json" for v in ("v1", "v2")}
+SPLIT_PATHS = {v: f"config/benchmark-splits.{v}.json" for v in ("v1", "v2", "v2.1")}
+PACKAGED_SPLIT = Path(__file__).with_name("benchmark-splits.v2.1.json")
 LIBERO = "53b6776952c61959f75ac9a9e413f0cd383ab7a9b98f24a899e50b61ec315fb6"
 WORLD = "sources/steward/"
 MOUNT = Path("/mnt/sfs_steward/steward-benchmarks")
@@ -240,6 +241,31 @@ def _link_assets(link, target, cancel=None):
                     replacement.replace(alias)
 
 
+def packaged_split(digest):
+    """Read the pinned v2.1 selectors, independent of checkout line endings."""
+    data = PACKAGED_SPLIT.read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise DownloadError("SHA-256 mismatch for packaged v2.1 split manifest")
+    return data
+
+
+def split_manifest(root, version):
+    """Select the installed partition, upgrading only the exact published v2 to bundled v2.1."""
+    pins = json.loads(PINS.read_bytes())
+    current = root / SPLIT_PATHS["v2.1"]
+    previous = root / SPLIT_PATHS["v2"]
+    if version in (None, "v2.1") and os.path.lexists(current):
+        version = "v2.1"
+    elif version in (None, "v2.1") and "splitV2" in pins and _valid(previous, pins["splitV2"]):
+        return "v2.1", packaged_split(pins["split"])
+    if version is None:
+        version = "v2" if os.path.lexists(previous) else "v1"
+    raw = (root / SPLIT_PATHS[version]).read_bytes()
+    if version == "v2.1" and hashlib.sha256(raw).hexdigest() != pins["split"]:
+        raise DownloadError("SHA-256 mismatch for installed v2.1 split manifest")
+    return version, raw
+
+
 class DownloadCache:
     """Use only indexes pinned by this Steward release, including for executable adapters."""
 
@@ -249,6 +275,7 @@ class DownloadCache:
         # Changing only the partition must not invalidate gigabytes of v1 simulator archives.
         if "splitV1" in self.pins:
             assets = self.pins.copy()
+            assets.pop("splitV2", None)
             assets["split"] = assets.pop("splitV1")
             data = (json.dumps(assets, indent=2) + "\n").encode()
         base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -260,14 +287,19 @@ class DownloadCache:
     def catalog(self, split, version=None):
         """Fetch small catalogs only, including the split manifest when requested."""
         if split:
+            versions = {"v1": self.pins.get("splitV1", self.pins["split"])}
             if "splitV1" in self.pins:
-                version = version or "v2"
-                digest = self.pins["splitV1" if version == "v1" else "split"]
+                versions["v2"] = self.pins.get("splitV2", self.pins["split"])
+            if "splitV2" in self.pins:
+                versions["v2.1"] = self.pins["split"]
+            version = version or next(reversed(versions))
+            if version not in versions:
+                raise DownloadError(f"this release does not include a {version} split manifest")
+            digest = versions[version]
+            if version == "v2.1":
+                _materialize(self.root / SPLIT_PATHS[version], packaged_split(digest))
             else:
-                if version == "v2":
-                    raise DownloadError("this release does not include a v2 split manifest")
-                version, digest = "v1", self.pins["split"]
-            _fetch(self.root, *_snapshot(SPLIT_PATHS[version], digest))
+                _fetch(self.root, *_snapshot(SPLIT_PATHS[version], digest))
             self.split_version = version
         return [_fetch(self.root, *_snapshot(key, digest)) for key, digest in self.pins["catalog"].items()
                 if not split or key != "scenarios/steward-open.toml"]

@@ -64,6 +64,22 @@ def test_console_and_gallery_include_published_variants_once(mount, tmp_path):
     assert variants <= set(names) and "private-open" not in names
 
 
+def test_unmounted_gallery_includes_public_worlds_without_fetching(mount, tmp_path, monkeypatch):
+    from render_world_gallery import installed_names
+    from steward.authoring.imported_kitchens import SCENARIOS
+
+    monkeypatch.delenv("STEWARD_BENCH_ROOT")
+    monkeypatch.setattr(catalog, "MOUNT", tmp_path / "absent")
+    root = tmp_path / "empty"
+    published = set(json.loads(catalog.PINS.read_bytes())["worlds"])
+    names = installed_names(root)
+    assert set(names) == published | set(SCENARIOS)
+    assert len(names) == len(set(names))
+    (root / "scenarios").mkdir(parents=True)
+    (root / "scenarios/puzzle-cat-open.json").write_text("{}")
+    assert installed_names(root) == names
+
+
 def test_only_geometry_files_relocate_under_the_installation(mount):
     old = "/home/steward-benchmarks/sources/steward/assets/visual/dish.obj"
     texture = "/mnt/sfs_steward/steward-benchmarks/sources/steward/assets/open-objects/dish.png"

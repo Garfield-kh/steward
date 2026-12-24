@@ -140,6 +140,7 @@ def build(output):
     output.mkdir(exist_ok=True)
     catalogs = ["scenarios/" + name + ".toml" for name in ("benchmark-scenes", "steward", "steward-open")]
     pins = {"catalog": {p: snapshot(output, p) for p in catalogs}, **split_snapshots(output),
+            "worldRuntime": {p: sha(p) for p in ("adapters/steward/episode.py", WORLD + "config/misnames.toml")},
             "groups": {}, "worlds": {}, "bundles": {"robocasa365": kitchen_bundle(output)}}
     groups = {name: {} for name in TREES}
     # Read the manifest on the publishing host. Clients only need the requested shard.

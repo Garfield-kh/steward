@@ -16,6 +16,8 @@ from PIL import Image
 
 from preview_worlds import build_world, world_names
 from steward.assets.world_files import mounted_variants
+from steward.authoring.service import published_names
+from steward.benchmark_download import installation
 from steward.scene.schema import SceneState
 from steward.world import DEFAULT_WORLD_APPEARANCE
 from steward.world.rendering import world_backend, world_renderer
@@ -31,10 +33,12 @@ def _mesh_backend() -> str:
 
 
 def installed_names(root: Path) -> list[str]:
-    """List native, fixed kitchen and installed open-object scenarios once each."""
+    """Include public variants on hosts without a mounted catalog."""
+    base = world_names()
     variants = {p.stem for p in (root / "scenarios").glob("*.json")
                 if p.stem.startswith("open-") or p.stem.endswith("-open")}
-    return world_names() + sorted(variants | mounted_variants())
+    available = mounted_variants() if installation() else published_names()
+    return base + sorted((variants | available).difference(base))
 
 
 def render_frame(name: str, root: Path, out: Path, width: int, height: int) -> dict:

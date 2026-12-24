@@ -1,4 +1,4 @@
-"""Resolve pinned benchmark files on hosts without the shared installation."""
+"""Resolve current World data and release-pinned benchmark runtimes."""
 
 from __future__ import annotations
 
@@ -76,16 +76,17 @@ def bundle_directory(bundle, scene):
 
 
 def published_world(name):
-    """Resolve an optional named World without replacing a user's locally authored scenario."""
+    """Read a named World from one installation or its public SFS mirror."""
     if name not in json.loads(PINS.read_bytes())["worlds"]:
         return None
     root = installation()
     if root:
-        data = root / WORLD / "data"
-        record = data / "scenarios" / (name + ".json")
+        data = (root / WORLD / "data").resolve()
+        record = _path(data, f"scenarios/{name}.json")
         if record.is_file():
             scene = json.loads(record.read_bytes())["scene"]
-            return record, _path(data.resolve(), f"scenes/{scene}.json")
+            return record, _path(data, f"scenes/{scene}.json")
+        raise DownloadError(f"missing installed World record: {record}")
     return DownloadCache().world(name)
 
 
@@ -267,7 +268,7 @@ def split_manifest(root, version):
 
 
 class DownloadCache:
-    """Use only indexes pinned by this Steward release, including for executable adapters."""
+    """Keep executable adapters pinned while tracking the current World files."""
 
     def __init__(self):
         data = PINS.read_bytes()
@@ -275,6 +276,7 @@ class DownloadCache:
         # Changing only the partition must not invalidate gigabytes of v1 simulator archives.
         if "splitV1" in self.pins:
             assets = self.pins.copy()
+            assets.pop("worldRuntime", None)
             assets.pop("splitV2", None)
             assets["split"] = assets.pop("splitV1")
             data = (json.dumps(assets, indent=2) + "\n").encode()
@@ -304,13 +306,21 @@ class DownloadCache:
         return [_fetch(self.root, *_snapshot(key, digest)) for key, digest in self.pins["catalog"].items()
                 if not split or key != "scenarios/steward-open.toml"]
 
-    def world(self, name):
-        """Materialize only the named World, with server paths rewritten for this cache."""
+    def _world_root(self, name, cancel=None, progress=None):
         if name not in self.pins["worlds"]:
             raise DownloadError(f"no published World for {name}")
-        _unpack(self.root, self.pins["worlds"][name])
-        record = self.root / WORLD / f"data/scenarios/{name}.json"
-        return record, _path(self.root, WORLD + "data/scenes/" + json.loads(record.read_bytes())["scene"] + ".json")
+        if "worldRuntime" in self.pins:
+            from steward.world_download import sync_world
+
+            return sync_world(self.root, name, cancel, progress)
+        _unpack(self.root, self.pins["worlds"][name], cancel)
+        return self.root
+
+    def world(self, name):
+        """Resolve both paths inside the same completed snapshot."""
+        root = self._world_root(name)
+        record = _path(root, WORLD + f"data/scenarios/{name}.json")
+        return record, _path(root, WORLD + "data/scenes/" + json.loads(record.read_bytes())["scene"] + ".json")
 
     def portable(self, name, spec):
         """Use the local simulator Python and never copy the host's ARM interpreters or drivers."""
@@ -345,7 +355,13 @@ class DownloadCache:
                 configure(name, spec)
 
     def prepare(self, name, cancel=None, progress=None):
-        """Install shared simulator resources once per invocation, or just one World."""
+        """Prepare the shared runtime or return a standalone snapshot for a live World."""
+        if "worldRuntime" in self.pins and name in self.pins["worlds"]:
+            snapshot = self._world_root(name, cancel, progress)
+            for path, digest in self.pins["worldRuntime"].items():
+                source = _fetch(self.root, "downloads/" + digest, path, digest, cancel=cancel)
+                _materialize(_path(snapshot, path), source.read_bytes())
+            return snapshot
         if name in self._installed:
             return
         if name not in self.pins["groups"]:

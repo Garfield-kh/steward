@@ -22,6 +22,19 @@ Use the [robot test scenarios](docs/robot-test-scenarios/README.md) to compare p
 
 See [Steward defaults and optional settings](docs/opt-in-flags.md) for perception and manipulation behavior, screw-board scoring, and the simulation settings that affect comparisons.
 
+World reports episode checks for six household tasks and their `-open` variants through `GET /wca/goal`. A published `goal` takes precedence. When a recognized household scenario has an instruction and lacks a goal, Steward adds checks in memory and leaves the SFS record intact. The final state must persist for 0.25 simulated seconds. Editing the world invalidates the episode.
+
+| Scenario | Success conditions |
+| --- | --- |
+| `phase0-kitchen` | Release the upright cup directly onto the table. |
+| `phase0-shuttle` | Complete one cycle of six transfers. Move the bowl to the empty sideboard first, then alternate items into the next empty station. |
+| `phase0-chores` | Arrange the five items by footprint in a row along the table, smallest at either end. Nest the bowls on the sideboard and stand the glass and mug there. Exchange all drawer contents and close both drawers. |
+| `cobot-table` | Use one gripper at a time, place the bowl on the plate and park each arm used. |
+| `cobot-kitchen` | Nest the bowls largest to smallest on the table and leave both drinking vessels there. |
+| `cobot-errand` | Carry the bowl to the counter, raise the lift there and release the upright bowl on the counter. |
+
+Size order uses the horizontal area of each physical bounding box. Areas within 1% count as ties. The arm and lift checks in `cobot-table` and `cobot-errand` require `cobot-magic`. Selecting another body leaves these two tasks unscored.
+
 The shared robot Harness session belongs to the scenario’s first robot; thinking previews and full-text reads use that robot’s actual ID. Other robots do not inherit its session.
 
 The optional [segmentation-assisted CPU localization experiment](docs/localization/README.md) uses RGB-D, semantic masks and an EKF. Add `--localization-experiment` to `steward up` or a compatible pytest motion case to enable cumulative odometry drift and fused-pose feedback together. Use `--odom-drift` or `--apply-localization` to enable one independently. Both default to off.
@@ -78,9 +91,11 @@ Passing `--misnames-config ''` disables name mappings. A switch to `phase0-misna
 
 ## World cameras and appearance
 
-New Worlds use textured meshes for the console, robot cameras, previews and recordings. RGB, depth and instance IDs use the same geometry. Assign a physical Ascend card with `NPU_DEVICE` to use `npu_tex`. Without a card assignment World uses MuJoCo. Use `--appearance flat` for primitive colours. Switching appearance in the console only affects the observer. Older built-ins can load matching meshes in memory while preserving saved files, authored visuals, collisions and tasks.
+New Worlds use textured meshes for the console, robot cameras, previews and recordings. RGB, depth and instance IDs use the same geometry. Assign a physical Ascend card with `NPU_DEVICE` to use `npu_tex`. Without a card assignment World uses MuJoCo. Use `--appearance flat` for primitive colours. Switching appearance in the console only affects the observer. Fitted scans are cached by source path, file contents and fitting parameters.
 
 For the shared gallery, run `export STEWARD_BENCH_ROOT=/mnt/sfs_steward/steward-benchmarks` or set it to your trusted installation. Steward reads scans from `sources/steward/assets/visual/` and scenarios from `sources/steward/data/` under that root. Generated meshes go to `$XDG_CACHE_HOME/steward/meshes/` or `~/.cache/steward/meshes/` outside the installation. From the inner `steward/` directory, run `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --root "$STEWARD_BENCH_ROOT/sources/steward/data" --out previews` to export one JPEG and JSON record per scene. The gallery supports `npu_tex` and `mujoco`. Select experimental backends such as `STEWARD_RENDER_BACKEND=npu_hybrid` only for manual World runs.
+
+Without a mount, run `PYTHONPATH=src:npu/src python scripts/render_world_gallery.py --out previews` from the same directory. The gallery includes all 71 published Worlds and four fixed kitchens. Specify scene names to download a subset. Omit `--resume` after an asset update to regenerate existing images.
 
 ## Doro controller
 
@@ -170,9 +185,11 @@ Both views use the original zero-based ID within each benchmark split and the sa
 
 On Windows, see [Native benchmark setup](#windows). The MetaWorld preview offers four views and shows the scene and wrist images with anonymous MuJoCo masks. Other native simulators offer their own camera list. With the robot-1 Ego profile configured, choose **运行任务** to start a new episode or continue the selected preview. The console displays the robot’s read-only conversation, plan, events and adapter metrics. Select Steward to return to the built-in World controls.
 
-Steward uses `--bench-root`, then `STEWARD_BENCH_ROOT`, then the mounted catalog at `/mnt/sfs_steward/steward-benchmarks`. Only select trusted installations because adapters run with your permissions. Without an installation, the same commands fetch versioned packages from `https://linxlab-research.com/steward_data/`. Listing loads only catalog metadata. A run downloads the requested World or the selected external benchmark's shared resources, which can span several gigabytes. On Linux, external adapters require Bash and the simulator’s native dependencies.
+Steward uses `--bench-root`, then `STEWARD_BENCH_ROOT`, then the mounted catalog at `/mnt/sfs_steward/steward-benchmarks`. Only select trusted installations because adapters run with your permissions. For published Worlds, `steward up` and benchmark runs use the scene, instruction and goal from the same SFS record. An existing built-in copy cannot override it. Give a custom scenario its own name. Python callers can select the same public source with `AuthoringService(root, use_published=True)` or `StewardHost(root, use_published=True)`.
 
-Downloads are checked against SHA-256 values shipped with Steward and cached under `$XDG_CACHE_HOME/steward/benchmarks` (default `~/.cache/steward/benchmarks`). Rerun the command after an interruption to reuse completed packages. A complete cache works offline. The optional open Worlds are available by name outside both split manifests.
+Without a mount, Steward reads the selected World from `https://linxlab-research.com/steward_data/steward-benchmarks/`. Each launch refreshes the two JSON files and checks the referenced meshes and textures against HTTP metadata and local SHA-256 hashes. Unchanged assets are reused. A change to either JSON file during preparation stops the launch. Retry to load the newer pair. If the initial connection fails, Steward warns before using a complete verified local snapshot. The cache lives under `$XDG_CACHE_HOME/steward/benchmarks` (default `~/.cache/steward/benchmarks`).
+
+Steward verifies downloaded adapter code and external benchmark packages against release SHA-256 values. Listing scenarios loads catalog metadata only. External simulators can require several gigabytes of shared resources, Bash and native dependencies on Linux. Resume interrupted downloads by rerunning the command. Open Worlds can be selected by name outside the split manifests.
 
 ```sh
 steward benchmark list
@@ -245,7 +262,7 @@ From this directory after installation:
 .venv/bin/steward --root var/merom-wide-doors up --scenario merom-house --phase phase0 --freeze-idle --wca-port 7460 --robot-port 0 --api-port 0 --no-dispatch-task --segmentation-config '' --world-harness '' --robot-harness ''
 ```
 
-Open the printed console URL. The scene also appears in the console scenario selector and is installed on first load. Meshes are extracted into the selected data root; existing scene edits are retained on subsequent loads. The [asset manifest](src/steward/assets/merom_house/manifest.json) records the source hashes, coordinate convention and geometry counts. The bundle retains the optimized worktable, open space beneath it, separate collision proxies and golden toast colors.
+Open the printed console URL. The published house uses the current SFS files on first and subsequent loads. The [local asset manifest](src/steward/assets/merom_house/manifest.json) records source hashes, coordinate conventions and geometry counts for the local builder. The house retains the optimized worktable, open space beneath it, separate collision proxies and golden toast colours.
 
 Choose Cobot Magic or Steward in the console body selector, select `merom-house`, and click **Load** to start that body at the living-room position. The CLI equivalent is `--body cobot-magic` or `--body steward-bot`. Switching bodies starts a new episode. Existing data roots retain their saved scene, including older robot-free or unlabelled copies; the command above uses a separate root to install the current bundle.
 

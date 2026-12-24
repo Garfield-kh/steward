@@ -8,10 +8,11 @@ from pathlib import Path
 
 import mujoco
 
-from steward.assets.world_files import mounted_variants, read_world_scene
+from steward.assets.world_files import read_world_scene
 from steward.authoring.imported_kitchens import SCENARIOS, kitchen_directory, kitchen_scenario
-from steward.authoring.service import AuthoringService, BUILTIN_SCENARIOS, restore_builtin_visuals
-from steward.benchmark_download import installation, published_world
+from steward.authoring.service import (AuthoringService, BUILTIN_SCENARIOS, is_local_scenario,
+                                       load_published_scenario, published_names, restore_builtin_visuals)
+from steward.benchmark_download import installation
 from steward.glrender import free_camera
 from steward.scene.imported_mjcf import ImportedMjcf
 from steward.world import DEFAULT_WORLD_APPEARANCE
@@ -87,21 +88,24 @@ def build_world(name: str, root: str | Path, *, width: int = 960, height: int = 
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
         raise ValueError("Invalid scenario name")
     record = Path(root) / "scenarios" / f"{name}.json"
+    mount = installation()
+    on_mount = mount and Path(root).resolve().is_relative_to(mount.resolve())
     if name in SCENARIOS:
         scenario = kitchen_scenario(name)
+    elif on_mount and not record.is_file():
+        raise ValueError(f"No installed scenario named {name!r}")
+    elif not on_mount and name in published_names() and not is_local_scenario(name, record):
+        scenario = load_published_scenario(name)
     elif record.is_file():
         scenario = json.loads(record.read_bytes())
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", scenario["scene"]):
             raise ValueError("Invalid scene name")
         scene_path = Path(root) / "scenes" / (scenario["scene"] + ".json")
         scenario["sceneState"] = read_world_scene(scene_path)
-        restore_builtin_visuals(name, scenario["sceneState"])
-    elif name in mounted_variants() and (pair := published_world(name)):
-        record, scene_path = pair
-        scenario = json.loads(record.read_bytes()) | {"sceneState": read_world_scene(scene_path)}
+        if not on_mount:
+            restore_builtin_visuals(name, scenario["sceneState"])
     else:
-        mount = installation()
-        if name not in BUILTIN_SCENARIOS or (mount and Path(root).resolve().is_relative_to(mount.resolve())):
+        if name not in BUILTIN_SCENARIOS:
             raise ValueError(f"No installed scenario named {name!r}")
         service = AuthoringService(root)
         service.ensure_scenario(name)

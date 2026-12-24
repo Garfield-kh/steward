@@ -13,7 +13,7 @@ from .strip import Renderer, camera, dev, pose
 class View:
     """One NPU graph for the cameras assigned to this device."""
 
-    def __init__(self, w, cams, size, ss, segmentation, backend, temporal):
+    def __init__(self, w, cams, size, ss, segmentation, backend, temporal, sites=False):
         self.m, self.cams, self.ss = w.model, cams, ss
         self.body_ids = segmentation == "body"
         self.fusion = backend == "t2"
@@ -41,6 +41,11 @@ class View:
             self.static = self.light.draw(fixed, dev(pose(w.data, fixed)), self.lamp, div=3)[
                 0, ..., 3
             ].contiguous()
+        self.sites = None
+        if sites and self.m.nsite:
+            from .sites import Sites
+
+            self.sites = Sites(cams, size * ss, self.body_ids, self.fusion)
         inputs = self._inputs(w.data)
         self.host = [torch.empty(x.shape, dtype=torch.float32, pin_memory=True) for x in inputs]
         self.device_inputs = [dev(x) for x in inputs]
@@ -54,6 +59,8 @@ class View:
         if self.fusion:
             for render in self.layers.passes:
                 render.bind(self.device_inputs[1])
+        if self.sites and self.fusion and self.sites.scene:
+            self.sites.scene.bind(self.device_inputs[-2][: len(self.sites.scene.ids) + len(self.cams)])
         for _ in range(3):
             self.draw()
         if not self.fusion:
@@ -68,21 +75,24 @@ class View:
 
     def _inputs(self, d):
         cam = camera(self.m, d, self.cams, self.render.size)
+        extra = self.sites.inputs(self.m, d) if self.sites else ()
         if self.fusion:
             return (
                 cam,
                 self.render.matrices(d),
                 pose(d, self.casters),
+                *extra,
             )
         return (
             cam,
             pose(d, self.robot),
             pose(d, self.room),
             pose(d, self.casters),
+            *extra,
         )
 
     def draw(self):
-        cam, casters = self.device_inputs[0], self.device_inputs[-1]
+        cam, casters = self.device_inputs[0], self.device_inputs[-3 if self.sites else -1]
         eye, ray = to_world(cam, self.render.size)
         rays = eye, ray, unit(-ray)
         shading_normal = None
@@ -112,6 +122,8 @@ class View:
                     else resolve(rgb)
                 )
             rgb, depth, label = self.layers.overlay(rgb, depth, label, self.device_inputs[1])
+        if self.sites:
+            rgb, depth, label = self.sites.overlay(rgb, depth, label, cam, *self.device_inputs[-2:])
         if self.ss > 1:
             rgb = F.avg_pool2d(rgb, self.ss, self.ss)
             if label:
@@ -134,13 +146,20 @@ class View:
         geom = torch.where(valid, label[0], -1.0).int()
         if self.body_ids:
             return (*result, geom)
-        return (*result, torch.stack((geom, torch.where(geom >= 0, 5, -1).int()), -1))
+        kind = torch.where(geom >= 0, 5, -1).int()
+        if self.sites:
+            site = geom < -1
+            kind = torch.where(site, 6, kind)
+            geom = torch.where(site, -2 - geom, geom)
+        return (*result, torch.stack((geom, kind), -1))
 
     def submit(self, d):
         inputs = self._inputs(d)
         if self.history is not None:
-            if self.last_time == d.time and all(
-                np.array_equal(h.numpy(), src) for h, src in zip(self.host, inputs)
+            if (
+                self.last_time == d.time
+                and not (self.sites and self.sites.changed)
+                and all(np.array_equal(h.numpy(), src) for h, src in zip(self.host, inputs))
             ):
                 return
             if self.last_time is None or not 0 < d.time - self.last_time <= 0.1:
@@ -149,6 +168,9 @@ class View:
         for host, target, src in zip(self.host, self.device_inputs, inputs):
             host.numpy()[:] = src
             target.copy_(host, non_blocking=True)
+        if self.sites and self.sites.changed:
+            self.graph.reset()
+            self._record()
         self.graph.replay()
 
     def finish(self, balance):
@@ -158,7 +180,10 @@ class View:
                 self.render.rebalance()
             return
         # Capacity checks are valid only after completion. Replay the same inputs on growth.
-        while any(renderer.grow() for renderer in self.layers.passes):
+        passes = self.layers.passes
+        if self.sites and self.sites.scene:
+            passes = [*passes, self.sites.scene]
+        while any(renderer.grow() for renderer in passes):
             self.graph.reset()
             self._record()
             self.graph.replay()
@@ -171,3 +196,5 @@ class View:
         if self.fusion:
             for render in self.layers.passes:
                 render.close()
+            if self.sites and self.sites.scene:
+                self.sites.scene.close()

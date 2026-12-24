@@ -14,14 +14,16 @@ from tasks import ROOT, actions, create
 from views import Cameras
 
 
-def compare(task, backend, ss):
+def compare(task, backend, ss, sites=False):
     w, _ = create(task)
     out = ROOT / "results/checks"
     out.mkdir(parents=True, exist_ok=True)
-    stem = f"{task}-{backend}-ss{ss}"
+    stem = f"{task}-{backend}-ss{ss}" + ("-sites" if sites else "")
     args = "ffmpeg -nostdin -loglevel error -y -f rawvideo -pix_fmt rgb24 -s 768x512 -framerate 20 -i pipe:0 -an -c:v libx264 -threads 4 -crf 14 -pix_fmt yuv420p -movflags +faststart".split()
     depth = []
-    with closing(Stock(w, segmentation=False)) as ref, closing(Cameras(w, ss=ss, backend=backend)) as cams:
+    with closing(Stock(w, segmentation=False)) as ref, closing(
+        Cameras(w, ss=ss, backend=backend, sites=sites)
+    ) as cams:
         with subprocess.Popen([*args, str(out / f"{stem}.mp4")], stdin=subprocess.PIPE) as pipe:
             for i, a in enumerate(actions(w, task)):
                 w.step_pandaomron(a)
@@ -54,6 +56,7 @@ if __name__ == "__main__":
     cli.add_argument("--task", nargs="+", choices=tuple(KEYS), default=list(KEYS))
     cli.add_argument("--backend", choices=("strip", "t2"), default="t2")
     cli.add_argument("--ss", type=int, choices=(1, 2), default=1)
+    cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
     args = cli.parse_args()
     for task in args.task:
-        compare(task, args.backend, args.ss)
+        compare(task, args.backend, args.ss, args.sites)

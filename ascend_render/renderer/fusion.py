@@ -52,9 +52,12 @@ class T2:
         for i, part in enumerate(parts):
             body, v, n, c, f = part
             k = self.ids.index(body)
-            if len(f) > 64:
+            per_face = flat is not None and np.ndim(flat[i]) == 2
+            if len(f) > 64 and not per_face:
                 f = morton(v, f)
-            if flat is not None:
+            if per_face:
+                attrs.append(flat[i])
+            elif flat is not None:
                 attrs.append(np.broadcast_to(np.float32(flat[i]), (len(f), len(flat[i]))))
             else:
                 slot = c[0, 3]
@@ -97,13 +100,14 @@ class T2:
         self.capacity = [131072, 131072, 65536]
         self.batch = None
 
-    def matrices(self, d):
+    def matrices(self, d, *, sites=False):
         b = self.ids
+        rot, pos = (d.site_xmat, d.site_xpos) if sites else (d.xmat, d.xpos)
         p = np.zeros((len(b) + len(self.cams), 4, 4), np.float32)
         p[:, 3, 3] = 1
         flip = np.array([-1, 1, 1])
-        p[: len(b), :3, :3] = d.xmat[b].reshape(-1, 3, 3) * flip[:, None] * flip
-        p[: len(b), :3, 3] = d.xpos[b] * flip * 100
+        p[: len(b), :3, :3] = rot[b].reshape(-1, 3, 3) * flip[:, None] * flip
+        p[: len(b), :3, 3] = pos[b] * flip * 100
         p[len(b) :, :3, :3] = d.cam_xmat[self.cams].reshape(-1, 3, 3) * flip[:, None] * [1, -1, -1]
         p[len(b) :, :3, 3] = d.cam_xpos[self.cams] * flip * 100
         return p.reshape(-1, 16)

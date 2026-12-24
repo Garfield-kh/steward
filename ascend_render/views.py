@@ -13,11 +13,14 @@ class Cameras:
     With segmentation=True returns (rgb, depth_m, [objid,objtype]) per device.
     With segmentation="body" the third tensor contains body IDs only. Background
     is -1. For T2 ss=1, temporal=False disables motion history for independent frames.
+    sites=True includes visible markers as (site_id, 6) or their parent body IDs.
     Graph outputs are reused on the next submit. Clone them for retention.
     """
 
     @torch.no_grad()
-    def __init__(self, w, size=256, ss=2, devices=1, *, segmentation=False, backend="strip", temporal=True):
+    def __init__(
+        self, w, size=256, ss=2, devices=1, *, segmentation=False, backend="strip", temporal=True, sites=False
+    ):
         if segmentation not in (False, True, "body"):
             raise ValueError("segmentation must be False, True or body")
         if backend not in ("strip", "t2"):
@@ -31,7 +34,7 @@ class Cameras:
         cams = [w.model.camera("robot0_" + name).id for name in NAMES]
         for i in range(devices):
             with torch.npu.device(i), torch.npu.stream(torch.npu.Stream()):
-                self.views.append(View(w, cams[i::devices], size, ss, segmentation, backend, temporal))
+                self.views.append(View(w, cams[i::devices], size, ss, segmentation, backend, temporal, sites))
 
     @torch.no_grad()
     def capture(self, d, balance=False):

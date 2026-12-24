@@ -29,8 +29,11 @@ def contacts(m, d):
     return len(fingers), sorted(doors)
 
 
-def measure(task, size, devices, pipeline=False, backend="strip", ss=2, segmentation=False, host=False):
+def measure(
+    task, size, devices, pipeline=False, backend="strip", ss=2, segmentation=False, host=False, sites=False
+):
     if backend == "stock":
+        sites = True
         if pipeline or devices != 1:
             raise ValueError("The npu_tex reference is synchronous and uses one NPU")
         ss, host = 1, True
@@ -42,12 +45,14 @@ def measure(task, size, devices, pipeline=False, backend="strip", ss=2, segmenta
     out = ROOT / "results/benchmarks"
     out.mkdir(parents=True, exist_ok=True)
     tag = output_tag(f"{task}-{size}-{devices}", pipeline, backend, ss, segmentation, host)
+    if sites and backend != "stock":
+        tag += "-sites"
     if backend == "stock":
         from checks.reference import Stock
 
         cameras = Stock(w, size, segmentation)
     else:
-        cameras = Cameras(w, size, ss, devices, backend=backend, segmentation=segmentation)
+        cameras = Cameras(w, size, ss, devices, backend=backend, segmentation=segmentation, sites=sites)
 
     def observe():
         fingers, doors = contacts(m, d)
@@ -69,7 +74,7 @@ def measure(task, size, devices, pipeline=False, backend="strip", ss=2, segmenta
             assert seg.shape == (3, size, size, 2) and seg.dtype == np.int32
             gid, kind = seg[..., 0], seg[..., 1]
             valid = ((kind == 5) & (gid >= 0) & (gid < m.ngeom)) | ((kind == -1) & (gid == -1))
-            if backend == "stock":
+            if sites:
                 # The upstream renderer also labels visible MuJoCo sites.
                 valid |= (kind == 6) & (gid >= 0) & (gid < m.nsite)
             assert valid.all()
@@ -88,6 +93,7 @@ def measure(task, size, devices, pipeline=False, backend="strip", ss=2, segmenta
     result = dict(
         task=task,
         host=host,
+        sites=sites,
         backend=backend,
         ss=ss,
         segmentation=segmentation,
@@ -123,11 +129,20 @@ if __name__ == "__main__":
     cli.add_argument("--ss", type=int, choices=[1, 2], default=2)
     cli.add_argument("--segmentation", action="store_true")
     cli.add_argument("--host", action="store_true", help="Time synchronous readback of every output")
+    cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
     args = cli.parse_args()
     if not all(
         [
             measure(
-                t, args.size, args.devices, args.pipeline, args.backend, args.ss, args.segmentation, args.host
+                t,
+                args.size,
+                args.devices,
+                args.pipeline,
+                args.backend,
+                args.ss,
+                args.segmentation,
+                args.host,
+                args.sites,
             )
             for t in args.task
         ]

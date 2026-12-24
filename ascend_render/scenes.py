@@ -22,9 +22,9 @@ def probe_actions():
         yield action
 
 
-def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False):
+def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False, sites=False):
     w, _ = create("probe", scene)
-    c = Cameras(w, backend=backend, ss=ss, segmentation=segmentation)
+    c = Cameras(w, backend=backend, ss=ss, segmentation=segmentation, sites=sites)
     v = c.views[0]
     path = ROOT / "results/benchmarks"
     path.mkdir(parents=True, exist_ok=True)
@@ -35,7 +35,7 @@ def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False):
         coverage = (z > 0).float().mean((1, 2)).cpu().tolist()
         frame = rgb.cpu().numpy()
         assert min(coverage) > 0.4 and min(frame.std((1, 2, 3))) > 4
-        scene = output_tag(scene, pipeline, backend, ss, segmentation)
+        scene = output_tag(scene, pipeline, backend, ss, segmentation) + ("-sites" if sites else "")
         if segmentation:
             ids = mask[0].cpu().numpy()
             assert ids.shape == (3, 256, 256, 2) and ids.dtype == np.int32
@@ -46,6 +46,7 @@ def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False):
         times = [r["ms"] for r in rows]
         stats = dict(
             pipeline=pipeline,
+            sites=sites,
             scene=scene,
             frames=len(rows),
             seconds=seconds,
@@ -75,6 +76,7 @@ if __name__ == "__main__":
     cli.add_argument("--backend", choices=("strip", "t2"), default="strip")
     cli.add_argument("--ss", type=int, choices=[1, 2], default=2)
     cli.add_argument("--segmentation", action="store_true")
+    cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
     args = cli.parse_args()
     for s in args.scene:
-        check(s, args.pipeline, args.backend, args.ss, args.segmentation)
+        check(s, args.pipeline, args.backend, args.ss, args.segmentation, args.sites)

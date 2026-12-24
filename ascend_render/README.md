@@ -46,12 +46,37 @@ finally:
 | --- | --- | --- |
 | RGB | [3, H, W, 3] | uint8 |
 | 深度 | [3, H, W] | float32，米，背景为 0 |
-| `segmentation=True` | [3, H, W, 2] | int32，(geom_id, 5)，背景为 (-1, -1) |
+| `segmentation=True` | [3, H, W, 2] | int32，(geom_id, 5)，可选 (site_id, 6)，背景为 (-1, -1) |
 | `segmentation="body"` | [3, H, W] | int32，MuJoCo 刚体 ID，背景为 -1 |
 
 默认 `Cameras(w)` 使用 `strip`、`ss=2`，仅返回 RGB 和深度。两个后端都可标注可见 geom。刚体模式按 `geom_bodyid` 合并同一刚体上的几何体，多关节物体仍有多个 ID。
 
 两档均保留相机原始网格。T2 的光照使用插值后的网格法线。`ss=1` 保留原生分辨率，对台阶状边缘做局部平滑，并在低对比度区域恢复纹理细节。`ss=2` 每轴两倍采样，线性 RGB 取均值，深度和 ID 同取最近子样本。静态光源深度预烘焙，动态阴影使用简化投影网格和九点滤波。GGX 材质缺失参数按材质族估计。
+
+### 可选的 MuJoCo site 状态标记
+
+RoboCasa365 的 OpenCabinet（seed 257）用 `burner_on` 圆柱 site 表示红色灶圈。默认 `sites=False` 跳过这层，保留灶台本身的材质。需要与主分支 T2 对齐时，使用原生采样和以下配置。
+
+```python
+from contextlib import closing
+from views import Cameras
+
+with closing(Cameras(w, backend="t2", ss=1, sites=True, segmentation=True)) as cams:
+    rgb, depth_m, seg = cams.capture(w.data)[0]
+    visible_sites = seg[..., 1] == 6
+    site_ids = seg[..., 0][visible_sites]
+```
+
+- 两个后端共用 T2 的 site 网格和材质取色规则。按 MuJoCo 默认组（0–2）和有效 alpha ≥ 0.01 筛选。通过筛选后按不透明表面着色，受前景遮挡。标记不写入时间滤波历史，也不参与反射和投影。
+- 标记与场景比较深度，胜出的样本同时更新 RGB、深度和标签。`segmentation=True` 返回 `(site_id, 6)`，刚体模式取 `site_bodyid`。超采样时深度和标签仍取最近子样本。不同后端的边缘覆盖可能略有差异。
+- 每次提交读取当前颜色和位姿。手动修改位置后先执行 `mj_forward` 更新位姿。可见集合、形状或尺寸改变会重建标记网格并重新录制 NPU 图，该帧可能更慢。
+
+```bash
+run_render -m checks.sites
+run_render benchmark.py --backend t2 --ss 1 --sites --segmentation --host --pipeline
+```
+
+`checks.sites` 在抓取和开双柜门共 15 个姿态上逐帧对照主分支 npu_tex 的标记掩码、ID、颜色和深度，并检查原地换色、隐藏和恢复。对照图位于 `results/sites/`，上排为 npu_tex，下排为开启标记的融合版。`scenes.py` 和 `checks.compare` 同样支持 `--sites`。
 
 ### T2 材质
 

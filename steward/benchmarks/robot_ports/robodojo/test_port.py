@@ -10,12 +10,22 @@ import pytest
 from port import Port, Rig, Unsupported, layout_file
 from isaac import Isaac
 from steward.ego.lite_motion import _atomic
-from steward.ego.lite_port_motion import prepare
+from steward.ego.lite_port_motion import pose, prepare
 
 
 @pytest.fixture
 def rig():
     return Rig("robodojo-arx-x5")
+
+
+@pytest.mark.parametrize("side", "LR")
+def test_wrist_camera_faces_its_own_grasp_center(rig, side):
+    q = rig.arm["home"]
+    cam = next(c for c in rig.profile["cameras"] if c["body"] == side+"_camera")
+    mount = rig.fk(cam["body"], q) @ pose(cam["mount"])
+    center = rig.tip("tcp_"+side, q)[:3, 3]
+    forward, left, up = mount[:3, :3].T @ (center-mount[:3, 3])
+    assert forward > .05 and abs(left) < .001 and abs(up) < forward*.5
 
 
 class Backend:

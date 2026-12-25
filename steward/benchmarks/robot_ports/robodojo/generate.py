@@ -39,7 +39,8 @@ def generate(source, assets):
     def camera(name, parent, config, sensor):
         width, height = sensor["resolution"]
         f = width * sensor["focal_length"] / sensor["horizontal_aperture"]
-        usd = Rotation.from_euler("xyz", config["ori"], degrees=True).as_matrix()
+        # RoboDojo utils.rotations.euler_angles_to_quat defaults to intrinsic XYZ.
+        usd = Rotation.from_euler("XYZ", config["ori"], degrees=True).as_matrix()
         mount = pose(config["pos"], Rotation.from_matrix(usd @ np.diag([1, -1, -1]) @ optical.T))
         cameras.append(dict(id=name, body=parent, mount=mount, width=width, height=height,
                             fovy=math.degrees(2 * math.atan(height / (2 * f))), rateHz=25))

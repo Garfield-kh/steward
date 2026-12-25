@@ -182,7 +182,7 @@ class Port(CalibratedCameras):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("cpu", "isaac"), required=True)
+    parser.add_argument("--backend", choices=("cpu", "cpu-usd", "isaac", "physx", "isaac-cpu"), required=True)
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--source", type=Path)
     parser.add_argument("--task", default="stack_blocks")
@@ -203,6 +203,15 @@ def main():
     if args.backend == "cpu":
         from cpu import Cpu
         backend = Cpu(profile, args.assets, args.task, path)
+    elif args.backend == "cpu-usd":
+        from usd_scene import UsdCpu
+        backend = UsdCpu(profile, args.assets, args.task, path)
+    elif args.backend == "physx":
+        from physx_stack import PhysxStack
+        backend = PhysxStack(profile, args.assets, args.task, path)
+    elif args.backend == "isaac-cpu":
+        from isaac_cpu import IsaacCpu
+        backend = IsaacCpu(profile, args.assets, args.task, path)
     else:
         from isaac import Isaac
         backend = Isaac(args.source, args.task, args.seed, path, out)
@@ -211,7 +220,7 @@ def main():
                    settle_gripper=args.settle_gripper), port=args.port,
               banner=f"RoboDojo {backend.renderer}")
     finally:
-        if backend.official:
+        if args.backend in {"physx", "isaac", "isaac-cpu"}:
             backend.close()
 
 

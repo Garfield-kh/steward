@@ -87,36 +87,48 @@ def metadata(path):
     return json.loads(path.read_bytes())
 
 
-def read_items(assets, layout):
-    items = {}
+def object_records(assets, layout, *, include_stand=False):
+    names = set()
+    count = 0
     for kind in ("Rigid", "Geometry", "Articulation", "Garment", "Dynamic"):
         for category, entries in layout.get(kind, {}).items():
-            if category == "camera_stand":
+            if category == "camera_stand" and not include_stand:
                 continue
             if not re.fullmatch(r"[A-Za-z0-9_-]+", category):
                 raise ValueError(f"Invalid category {category}")
             for obj in entries:
                 clutter = obj.get("type") == "cluttered"
-                name = f"distractor_{len(items)}" if clutter else obj["label"]
-                if not name or name in items:
+                name = f"distractor_{count}" if clutter else obj["label"]
+                if not name or name in names:
                     raise ValueError(f"Invalid or duplicate item {name}")
                 index = int(obj["category_idx"])
                 folder = "Clutter" if clutter else kind
                 path = assets / "Object/RoboDojo" / folder / category / f"{index:05d}" / "metadata.json"
-                m = metadata(path)
-                box = m["geometry"]["aligned_bbox"]
-                scale = np.array(obj["scale"])
-                vertices = np.array(box["vertices"])[:, :3] * scale
-                half = np.maximum(np.ptp(vertices, axis=0) / 2, .00025)
-                color = COLORS[sum(category.encode()) % 7]
-                checkpoint = m.get("active", {}).get("functional", {}).get("checkpoint")
-                front = np.array([-1., 0., 0.])
-                if checkpoint:
-                    front = Rotation.from_quat(np.roll(checkpoint["frame"][0][3:7], -1)).apply(-front)
-                items[name] = Item(name, category, index, np.array(obj["default_pos"]),
-                                   Rotation.from_quat(np.roll(obj["default_ori"], -1)).as_matrix(),
-                                   vertices.mean(axis=0), half, float(obj["physics"].get("mass", .1)),
-                                   m.get("passive", {}), color, clutter, front)
+                names.add(name)
+                count += int(category != "camera_stand")
+                yield name, obj, path.parent
+
+
+def read_items(assets, layout):
+    items = {}
+    for name, obj, folder in object_records(assets, layout):
+        category = folder.parent.name
+        index = int(obj["category_idx"])
+        clutter = obj.get("type") == "cluttered"
+        m = metadata(folder / "metadata.json")
+        box = m["geometry"]["aligned_bbox"]
+        scale = np.array(obj["scale"])
+        vertices = np.array(box["vertices"])[:, :3] * scale
+        half = np.maximum(np.ptp(vertices, axis=0) / 2, .00025)
+        color = COLORS[sum(category.encode()) % 7]
+        checkpoint = m.get("active", {}).get("functional", {}).get("checkpoint")
+        front = np.array([-1., 0., 0.])
+        if checkpoint:
+            front = Rotation.from_quat(np.roll(checkpoint["frame"][0][3:7], -1)).apply(-front)
+        items[name] = Item(name, category, index, np.array(obj["default_pos"]),
+                           Rotation.from_quat(np.roll(obj["default_ori"], -1)).as_matrix(),
+                           vertices.mean(axis=0), half, float(obj["physics"].get("mass", .1)),
+                           m.get("passive", {}), color, clutter, front)
     return items
 
 

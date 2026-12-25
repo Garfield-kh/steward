@@ -7,6 +7,8 @@
 | 后端 | 支持范围 | 结果含义 |
 |---|---|---|
 | `cpu`（默认） | 42 个仿真任务和 12 个 `_random` 变体 | 用 MuJoCo 计算物理和 CPU 射线交点，读取双臂 X5 网格及官方布局。控制器、碰撞体、光照和表面材质是近似实现，用颜色区分纹理块。 |
+| `cpu-usd` | 全部 54 个 CPU 配置 | MuJoCo 动力学，使用 OpenUSD 网格和纹理生成 CPU RGB-D 观测。 |
+| `physx`、`isaac-cpu` | `stack_blocks` | 独立 PhysX CPU 动力学配合同一渲染器，可直接运行或通过修改后的 SimulationApp 启动。 |
 | `isaac`（实验性） | 上游安装中带双臂 X5 布局的任务 | 调用原生任务动作和奖励函数，需要已安装的 Isaac Sim 与 RTX 硬件。尚未在该硬件上实测。 |
 
 ## 启动 CPU 场景
@@ -25,6 +27,39 @@ python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-ro
 `smoke` 检查三路 RGB-D、空等步数、任务指令和左肩实际运动。`serve` 打印端口地址。`ego` 和 `agent` 模式默认使用 Universal Lite，并保留在线 Python 沙箱、分割和三插件的动作门控。正式使用前请配置隔离镜像与分割服务。在 Windows 上调用 SAM 同样需要配置分割服务。`agent` 还需配置机器人智能体。
 
 查看 V0 的 CPU 实验报告与复测步骤（[英文](REPORT.md) | [中文](REPORT.zh.md)）和 [10 局数据](results.csv)。
+
+## CPU 纹理渲染
+
+在 Linux 上使用完整的固定版本资产，包括房间、HDR、材质和物体压缩包。准备 C++17 编译器、Python 头文件和提供 pybind11 头文件的 PyTorch。在前述 CPU 环境的 `steward/` 目录中执行以下命令。
+
+```sh
+port="$PWD/benchmarks/robot_ports/robodojo"
+build=$(mktemp -d)
+python -m pip install usd-core==26.11 opencv-python-headless
+bash "$port/build_raster.sh" "$build"
+export PYTHONPATH="$build:$PWD/src:$PYTHONPATH"
+export ROBODOJO_ASSETS=/path/to/Assets
+python "$port/preview_usd.py" classify_objects_by_language --assets "$ROBODOJO_ASSETS" --out "$build/preview" --wrists
+python -m pytest -q "$port/test_raster.py"
+```
+
+启动已注册的场景时加上 `--bench-set backend=cpu-usd`。预览脚本逐相机记录首次无缓存的 RGB 和毫米深度图，再发送一个动作。头部相机计时包含共用的阴影计算，场景加载和图像编码单独计算。X5 腕部相机已改用上游的内禀 XYZ 旋转约定，V0 报告使用的是旧朝向。
+
+CPU 光栅器读取 USD 基色、面组材质和环境贴图，通过一张阴影图近似照明。程序化 MDL、玻璃和间接光仍有差异。刚体跟随仿真位姿，按钮和盖子跟随关节偏移。衣物跟随根节点移动，暂不显示布料形变，液体粒子尚未渲染成液面。部分视觉线索与使用颜色编码的 CPU 任务不同。图像和奖励仅用于开发验证。
+
+### PhysX 堆叠试验
+
+用 CMake 编译独立的 PhysX SDK 后可选择 `--bench-set backend=physx`。如需 `--bench-set backend=isaac-cpu`，在隔离目录对 [Isaac Sim 5.1 源码](https://github.com/isaac-sim/IsaacSim/tree/v5.1.0) 应用随附补丁。修改后的 SimulationApp 通过自定义生命周期运行 CPU 场景，这条路径未使用原生 Kit、RTX 或 Isaac Lab。各组件遵循各自的上游许可。
+
+```sh
+bash "$port/build_physx.sh" "$build"
+export STEWARD_ISAAC51_SOURCE="$build/isaac51"
+git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
+git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
+python -m pytest -q "$port/test_physx.py"
+```
+
+请在独立进程运行堆叠测试。测试利用已知初始位置发送关节指令，抓取并堆叠三个积木。X5 第三连杆用单个凸包近似，接触材料有所简化。通过只代表这条脚本轨迹可执行，不能据此判断与原生渲染的一致性或基准成功率。
 
 ## 动作与结果
 

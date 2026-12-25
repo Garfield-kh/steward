@@ -7,6 +7,8 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 | Backend | Tasks | What a run measures |
 |---|---|---|
 | `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
+| `cpu-usd` | All 54 CPU configurations | MuJoCo dynamics with OpenUSD meshes, texture sampling and CPU RGB-D rendering. |
+| `physx`, `isaac-cpu` | `stack_blocks` | Standalone PhysX CPU dynamics with the same renderer, directly or via a patched SimulationApp. |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start
@@ -25,6 +27,39 @@ Use the [pinned public assets](https://huggingface.co/datasets/RoboDojo-Benchmar
 `smoke` checks the three RGB-D streams, idle step count, instruction and measured left shoulder motion. `serve` prints the robot URL. `ego` and `agent` use Universal Lite by default for this body. They retain its existing Python sandbox, segmentation and three callback requirements. Configure the perception worker image and segmentation service for live use. RoboDojo requires a configured segmenter for SAM calls on Windows too. Agent mode also requires a configured robot harness.
 
 See the V0 CPU report and reproduction steps ([English](REPORT.md) | [中文](REPORT.zh.md)) and [ten episode records](results.csv).
+
+## Textured CPU views
+
+On Linux, use the complete pinned assets including room layers, HDR, materials and object archives. Install a C++17 compiler, Python headers and PyTorch for its pybind11 headers. Run from `steward/` in the CPU environment above.
+
+```sh
+port="$PWD/benchmarks/robot_ports/robodojo"
+build=$(mktemp -d)
+python -m pip install usd-core==26.11 opencv-python-headless
+bash "$port/build_raster.sh" "$build"
+export PYTHONPATH="$build:$PWD/src:$PYTHONPATH"
+export ROBODOJO_ASSETS=/path/to/Assets
+python "$port/preview_usd.py" classify_objects_by_language --assets "$ROBODOJO_ASSETS" --out "$build/preview" --wrists
+python -m pytest -q "$port/test_raster.py"
+```
+
+Select `--bench-set backend=cpu-usd` on the registered benchmark. The preview records each camera's first uncached RGB and millimeter depth, then sends one action. Head capture includes the shared shadow pass. Image encoding and scene loading are separate. X5 wrist mounts now use the upstream intrinsic XYZ convention. V0 used the earlier orientation.
+
+The CPU rasterizer samples USD base colors, material subsets and a dome map with one shadow map. Procedural MDL, glass and secondary lighting are approximations. The renderer uses body transforms for rigid objects and joint offsets for buttons and lids. The garment follows its root without cloth deformation and simulated liquid beads have no rendered surface. Image cues can differ from the color-coded CPU tasks. These observations and rewards are for development.
+
+### PhysX stacking pilot
+
+Use CMake and the standalone PhysX SDK for `--bench-set backend=physx`. For `--bench-set backend=isaac-cpu`, apply the included [Isaac Sim 5.1 source](https://github.com/isaac-sim/IsaacSim/tree/v5.1.0) patch in an isolated checkout. The patched application runs the CPU scene via a custom SimulationApp lifecycle. Native Kit, RTX and Isaac Lab remain outside this path. Follow the upstream license for each component.
+
+```sh
+bash "$port/build_physx.sh" "$build"
+export STEWARD_ISAAC51_SOURCE="$build/isaac51"
+git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
+git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
+python -m pytest -q "$port/test_physx.py"
+```
+
+Run the pilot test in a separate process. It uses known initial positions to pick and stack three blocks with joint commands. The SDK cooks a single convex hull for X5 link 3 and uses simplified contact materials. Passing the test confirms a scripted trajectory only. No CPU route establishes native image equivalence or benchmark success.
 
 ## Action and result semantics
 

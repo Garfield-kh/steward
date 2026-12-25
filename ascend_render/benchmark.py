@@ -39,11 +39,10 @@ def measure(
     segmentation=False,
     host=False,
     sites=False,
-    shadows=False,
+    shadows=True,
 ):
     if backend == "stock":
-        if shadows:
-            raise ValueError("--shadows only applies to the strip and t2 backends")
+        shadows = False  # The stock renderer does not use the ascend_render shadow pass.
         sites = True
         if pipeline or devices != 1:
             raise ValueError("The npu_tex reference is synchronous and uses one NPU")
@@ -146,7 +145,12 @@ if __name__ == "__main__":
     cli.add_argument("--segmentation", action="store_true")
     cli.add_argument("--host", action="store_true", help="Time synchronous readback of every output")
     cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
-    cli.add_argument("--shadows", action="store_true", help="Enable static and dynamic cast shadows")
+    cli.add_argument(
+        "--shadows",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Cast static and dynamic shadows on strip and t2 (default: on)",
+    )
     args = cli.parse_args()
     if not all(
         [

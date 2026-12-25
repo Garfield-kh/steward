@@ -13,7 +13,7 @@ from .strip import Renderer, camera, dev, pose
 class View:
     """One NPU graph for the cameras assigned to this device."""
 
-    def __init__(self, w, cams, size, ss, segmentation, backend, temporal, sites=False, shadows=False):
+    def __init__(self, w, cams, size, ss, segmentation, backend, temporal, sites=False, shadows=True):
         self.m, self.cams, self.ss = w.model, cams, ss
         self.body_ids = segmentation == "body"
         self.fusion = backend == "t2"
@@ -33,7 +33,7 @@ class View:
         else:
             self.render = Renderer(size * ss)
         self.light = Renderer(256) if shadows else None
-        self.lamp = lamp_cam(self.m, w.data, 256)
+        self.lamp, self.mat.shadow_share, self.mat.light_gain = lamp_cam(self.m, w.data, 256)
         self.mat.sky = unit((self.lamp[0, 3:6] * -0.84 - self.lamp[0, 9:12] * 0.54).view(1, 3, 1, 1))
         self.stream = torch.npu.current_stream()
         self.static = None

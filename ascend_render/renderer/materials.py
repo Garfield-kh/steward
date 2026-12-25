@@ -129,6 +129,7 @@ def ambient(z):
 
 class Materials:
     def __init__(self, pages, texmap, palette, ids=None, mip=False):
+        self.shadow_share = self.light_gain = 1.0
         self.palette = palette
         # One lookup for the visible surface, sharing roughness, metallic and UV mode.
         room = vec(texmap)
@@ -238,6 +239,8 @@ class Materials:
             self.sky,
             z.shape[-1] ** 2,
             z.numel(),
+            self.shadow_share,
+            self.light_gain,
         )
         if self.indexed:
             return rgb, z[:, 0] * 0.01, info[:, 7]
@@ -245,19 +248,32 @@ class Materials:
 
 
 def lamp_cam(m, d, size):
-    ids = [m.camera("robot0_agentview_" + side).id for side in ("left", "right")]
-    eyes = d.cam_xpos[ids] * [-100, 100, 100]
-    side = eyes[1] - eyes[0]
-    side /= np.linalg.norm(side)
-    front = np.cross(side, [0.0, 0.0, 1.0])
-    c = eyes.mean(0) + side * 61 + front * 12
-    c[2] = 216
-    f = eyes.mean(0) + front * 100 - c
-    f[2] = 110 - c[2]
+    # A scene may provide a fixed key light instead of inferring it from a camera pair.
+    key = next((i for i in range(m.nlight) if m.light(i).name == "ascend_key"), None)
+    share = gain = 1.0
+    if key is not None:
+        # The ambient part of the authored light is not occluded by the shadow map.
+        direct = float(m.light_diffuse[key].sum())
+        fill = float(m.light_ambient[key].sum())
+        gain = (direct + fill) / 3.0
+        share = direct / max(direct + fill, 1e-8)
+        c = d.light_xpos[key] * [-100, 100, 100]
+        f = d.light_xdir[key] * [-1, 1, 1]
+    else:
+        ids = [m.camera("robot0_agentview_" + side).id for side in ("left", "right")]
+        eyes = d.cam_xpos[ids] * [-100, 100, 100]
+        side = eyes[1] - eyes[0]
+        side /= np.linalg.norm(side)
+        front = np.cross(side, [0.0, 0.0, 1.0])
+        c = eyes.mean(0) + side * 61 + front * 12
+        c[2] = 216
+        f = eyes.mean(0) + front * 100 - c
+        f[2] = 110 - c[2]
     f /= np.linalg.norm(f)
-    r = np.cross([0, 0, 1], f)
+    up = [0, 0, 1] if abs(f[2]) < 0.99999 else [0, 1, 0]
+    r = np.cross(up, f)
     r /= np.linalg.norm(r)
-    return vec(np.r_[c, r, np.cross(f, r), f, 0.50 * size][None])
+    return vec(np.r_[c, r, np.cross(f, r), f, 0.50 * size][None]), share, gain
 
 
 @triton.jit
@@ -298,7 +314,24 @@ def visibility(P, cam, z):
 
 @triton.jit
 def _brdf(
-    P, N, V, BASE, ROUGH, METAL, VIS, DIST, FX, FY, AO, OUT, CAM, SKY, AREA: tl.constexpr, PIX: tl.constexpr
+    P,
+    N,
+    V,
+    BASE,
+    ROUGH,
+    METAL,
+    VIS,
+    DIST,
+    FX,
+    FY,
+    AO,
+    OUT,
+    CAM,
+    SKY,
+    AREA: tl.constexpr,
+    PIX: tl.constexpr,
+    SHADOW_SHARE: tl.constexpr,
+    LIGHT_GAIN: tl.constexpr,
 ):
     # One contiguous block within a camera. Color planes share geometry and shadow.
     i = tl.program_id(0) * 256 + tl.arange(0, 256)
@@ -343,6 +376,8 @@ def _brdf(
             q = tl.minimum(1.0, tl.maximum(0.0, delta * 0.55 + 0.5))
             v += q * q * (3.0 - 2.0 * q) * wx * wy
         v = tl.where(dist < 0.0, 1.0, v)
+        if SHADOW_SHARE < 1.0:
+            v = 1.0 - SHADOW_SHARE * (1.0 - v)
     k = (r + 1.0) * (r + 1.0) * 0.125
     a2 = r * r * r * r
     d = 1.0 + (a2 - 1.0) * nh * nh
@@ -365,6 +400,8 @@ def _brdf(
         env = (f0 + (1.0 - f0) * grazing * grazing * grazing * grazing * grazing) * reflection
         fill = b * (1.0 - m) * (0.232 + 0.14 * nv + 0.115 * tl.maximum(nz, 0.0))
         light = ao * (cool * (fill + env) + 0.94 * warm * direct)
+        if LIGHT_GAIN != 1.0:
+            light = light * LIGHT_GAIN
         tl.store(
             OUT + j + ch * AREA,
             tl.minimum(1.0, tl.maximum(0.0, light / (1.0 + 0.195 * light + 0.105 * light * light))),

@@ -53,7 +53,7 @@ finally:
 
 两档均保留相机原始网格。T2 的光照使用插值后的网格法线。`ss=1` 保留原生分辨率，对台阶状边缘做局部平滑，并在低对比度区域恢复纹理细节。`ss=2` 每轴两倍采样，线性 RGB 取均值，深度和 ID 同取最近子样本。GGX 材质缺失参数按材质族估计。
 
-`strip` 和 `t2` 默认关闭静态与动态投影，保留 PBR 光照、环境遮蔽和反射。用 `Cameras(w, shadows=True)` 恢复原有阴影，或给 `benchmark.py`、`scenes.py` 和 `checks.compare` 加 `--shadows`。该选项与 `sites` 独立。关闭投影时，以上命令的输出名带 `-no-shadows`，便于与历史结果区分。
+`strip` 和 `t2` 默认开启静态与动态投影。用 `Cameras(w, shadows=False)` 或给 `benchmark.py`、`scenes.py` 和 `checks.compare` 加 `--no-shadows` 关闭。`--shadows` 可显式开启。开关与 `sites` 独立，关闭投影时保留 PBR 光照、环境遮蔽和反射，输出名带 `-no-shadows`。`stock` 沿用主分支配置。
 
 ### 可选的 MuJoCo site 状态标记
 
@@ -79,6 +79,19 @@ run_render benchmark.py --backend t2 --ss 1 --sites --segmentation --host --pipe
 ```
 
 `checks.sites` 在抓取和开双柜门共 15 个姿态上逐帧对照主分支 npu_tex 的标记掩码、ID、颜色和深度，并检查原地换色、隐藏和恢复。对照图位于 `results/sites/`，上排为 npu_tex，下排为开启标记的融合版。`scenes.py` 和 `checks.compare` 同样支持 `--sites`。
+
+### RoboTwin 2.0 三路预览
+
+`checks.robotwin` 只适用于 `blocks_ranking_rgb` 的 `aloha-agilex_clean_50/data/episode0.hdf5`。准备阶段需要 h5py、pycollada、NumPy 和 Pillow。输入为 RoboTwin 源码及其资产目录和原始 HDF5。输出到单独的构建目录，避免与其他场景混用。
+
+```bash
+python -m checks.robotwin --build build/rt --prepare "$ROBOTWIN_ROOT" "$EPISODE0_HDF5"
+bash run_t2.sh -m checks.robotwin --build build/rt --ss 2
+```
+
+预览写入 `results/robotwin/`。相机沿用原始 320×240 焦距和外参。模型保留双臂 DAE 的逐角法线，并设置黑色外壳漫反射下限、桌面反射与主光。仅回放记录的关节指令，按夹持间距限制指爪闭合。三个方块的中心和转角从末端位姿估算，不用于判断实际接触或任务成功。
+
+其他 MJCF 场景也可给固定主光命名 `ascend_key`。相机初始化时读取灯位与方向，用 diffuse 和 ambient 的通道均值之和调节整体亮度，按直射分量占比控制投影深浅。没有该灯时继续从相机位置估计主光。
 
 ### T2 材质
 

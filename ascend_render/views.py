@@ -14,7 +14,7 @@ class Cameras:
     With segmentation="body" the third tensor contains body IDs only. Background
     is -1. For T2 ss=1, temporal=False disables motion history for independent frames.
     sites=True includes visible markers as (site_id, 6) or their parent body IDs.
-    shadows=True enables static and dynamic cast shadows on both backends.
+    Both backends cast shadows by default. Set shadows=False to disable them.
     Graph outputs are reused on the next submit. Clone them for retention.
     """
 
@@ -30,7 +30,7 @@ class Cameras:
         backend="strip",
         temporal=True,
         sites=False,
-        shadows=False,
+        shadows=True,
     ):
         if segmentation not in (False, True, "body"):
             raise ValueError("segmentation must be False, True or body")

@@ -14,7 +14,7 @@ from tasks import ROOT, actions, create
 from views import Cameras
 
 
-def compare(task, backend, ss, sites=False, shadows=False):
+def compare(task, backend, ss, sites=False, shadows=True):
     w, _ = create(task)
     out = ROOT / "results/checks"
     out.mkdir(parents=True, exist_ok=True)
@@ -59,7 +59,12 @@ if __name__ == "__main__":
     cli.add_argument("--backend", choices=("strip", "t2"), default="t2")
     cli.add_argument("--ss", type=int, choices=(1, 2), default=1)
     cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
-    cli.add_argument("--shadows", action="store_true", help="Enable static and dynamic cast shadows")
+    cli.add_argument(
+        "--shadows",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Cast static and dynamic shadows on strip and t2 (default: on)",
+    )
     args = cli.parse_args()
     for task in args.task:
         compare(task, args.backend, args.ss, args.sites, args.shadows)

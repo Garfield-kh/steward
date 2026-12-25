@@ -109,7 +109,7 @@ def caster(body, v, n, c, f):
     return body, v, np.zeros_like(v), attr, f
 
 
-def build(m, indexed=False, fusion=False, lookup=None, *, shadows=False):
+def build(m, indexed=False, fusion=False, lookup=None, *, shadows=True):
     room_ids, arm_ids = [(0, -1)], [(0, -1)]
     textured = []
     robot = []

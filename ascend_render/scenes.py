@@ -22,7 +22,7 @@ def probe_actions():
         yield action
 
 
-def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False, sites=False, shadows=False):
+def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False, sites=False, shadows=True):
     w, _ = create("probe", scene)
     c = Cameras(w, backend=backend, ss=ss, segmentation=segmentation, sites=sites, shadows=shadows)
     v = c.views[0]
@@ -80,7 +80,12 @@ if __name__ == "__main__":
     cli.add_argument("--ss", type=int, choices=[1, 2], default=2)
     cli.add_argument("--segmentation", action="store_true")
     cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
-    cli.add_argument("--shadows", action="store_true", help="Enable static and dynamic cast shadows")
+    cli.add_argument(
+        "--shadows",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Cast static and dynamic shadows on strip and t2 (default: on)",
+    )
     args = cli.parse_args()
     for s in args.scene:
         check(s, args.pipeline, args.backend, args.ss, args.segmentation, args.sites, args.shadows)

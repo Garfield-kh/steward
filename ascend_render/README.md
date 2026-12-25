@@ -80,6 +80,16 @@ run_render benchmark.py --backend t2 --ss 1 --sites --segmentation --host --pipe
 
 `checks.sites` 在抓取和开双柜门共 15 个姿态上逐帧对照主分支 npu_tex 的标记掩码、ID、颜色和深度，并检查原地换色、隐藏和恢复。对照图位于 `results/sites/`，上排为 npu_tex，下排为开启标记的融合版。`scenes.py` 和 `checks.compare` 同样支持 `--sites`。
 
+### 分辨率与视角
+
+`Cameras(size=...)` 以同一边长批量渲染方形画面，默认 256。性能对比固定三路 256×256，不能将该尺寸视为各数据集的录制尺寸。下面仅列出本次使用的样本，宽在前、高在后。
+
+| 输入 | 每路尺寸与来源 | 测试视角 |
+| --- | --- | --- |
+| RoboCasa365 · open-cabinet | 256×256，场景 scene.json 中的相机内参 | 左、右、腕 |
+| LIBERO-Spatial · 黑碗放盘 demo_0 | 128×128，HDF5 中的 agentview_rgb 与 eye_in_hand_rgb | 两路记录视角，另加模型中的 sideview |
+| RoboTwin 2.0 · 方块排序 episode0 | 320×240，HDF5 中的四路 RGB | 头部、左腕、右腕，未用前视 |
+
 ### RoboTwin 2.0 三路预览
 
 `checks.robotwin` 只适用于 `blocks_ranking_rgb` 的 `aloha-agilex_clean_50/data/episode0.hdf5`。准备阶段需要 h5py、pycollada、NumPy 和 Pillow。输入为 RoboTwin 源码及其资产目录和原始 HDF5。输出到单独的构建目录，避免与其他场景混用。
@@ -89,7 +99,7 @@ python -m checks.robotwin --build build/rt --prepare "$ROBOTWIN_ROOT" "$EPISODE0
 bash run_t2.sh -m checks.robotwin --build build/rt --ss 2
 ```
 
-预览写入 `results/robotwin/`。相机沿用原始 320×240 焦距和外参。模型保留双臂 DAE 的逐角法线，并设置黑色外壳漫反射下限、桌面反射与主光。仅回放记录的关节指令，按夹持间距限制指爪闭合。三个方块的中心和转角从末端位姿估算，不用于判断实际接触或任务成功。
+预览写入 `results/robotwin/`。转换时从各路 RGB 读取宽高并写入 `resolution.npy`，旧转换结果需重新生成。预览按内参与原始宽高计算视场，使用覆盖完整画幅的方形画布，按中心取出原尺寸区域。例如 320×240 会从 320×320 上下各裁去 40 行，不拉伸画面。当前要求三路尺寸相同、宽高为偶数、主点居中且横纵焦距相等。模型保留双臂 DAE 的逐角法线，并设置黑色外壳漫反射下限、桌面反射与主光。仅回放记录的关节指令，按夹持间距限制指爪闭合。三个方块的中心和转角从末端位姿估算，不用于判断实际接触或任务成功。
 
 其他 MJCF 场景也可给固定主光命名 `ascend_key`。相机初始化时读取灯位与方向，用 diffuse 和 ambient 的通道均值之和调节整体亮度，按直射分量占比控制投影深浅。没有该灯时继续从相机位置估计主光。
 

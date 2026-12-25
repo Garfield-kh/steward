@@ -4,6 +4,7 @@ Cube positions are approximations from grasp/release events, not PhysX state.
 """
 
 import argparse
+import io
 import pathlib
 import xml.etree.ElementTree as ET
 from xml.etree.ElementTree import SubElement as sub
@@ -13,6 +14,25 @@ from PIL import Image
 
 def vec(x):
     return " ".join(map(str, x))
+
+
+def frame_size(obs):
+    rgb = obs["rgb"]
+    if rgb.ndim == 4:
+        return rgb.shape[2], rgb.shape[1]
+    with Image.open(io.BytesIO(rgb[0])) as image:
+        return image.size
+
+
+def native_window(model, ids, width, height):
+    """Preserve focal length on a tile-aligned square, then take the original sensor window."""
+    size = max(32, (max(width, height) + 15) // 16 * 16)
+    if (size - width) % 2 or (size - height) % 2:
+        raise ValueError("An exact centered crop requires even frame dimensions")
+    x, y = (size - width) // 2, (size - height) // 2
+    fovy = np.deg2rad(model.cam_fovy[ids])
+    model.cam_fovy[ids] = np.rad2deg(2 * np.arctan((size / height) * np.tan(fovy / 2)))
+    return size, slice(y, y + height), slice(x, x + width)
 
 
 def robotwin(root, source, episode):
@@ -138,14 +158,23 @@ def robotwin(root, source, episode):
         yaw = np.arctan2(1 - 2 * (qx * qx + qz * qz), 2 * (qx * qy - qw * qz))
         cols.extend([np.cos(yaw / 2), np.zeros(len(tcp)), np.zeros(len(tcp)), np.sin(yaw / 2)])
     cams = []
+    sizes = set()
     for name, link in zip(
         ["head", "left", "right"], ["robot0_agentview_left", "robot0_agentview_right", "robot0_eye_in_hand"]
     ):
         obs = f["observation/" + name + "_camera"]
-        fy = obs["intrinsic_cv"][0, 1, 1]
-        sub(w, "camera", name=link, fovy=str(np.degrees(2 * np.arctan(120 / fy))))
+        width, height = frame_size(obs)
+        sizes.add((width, height))
+        k = obs["intrinsic_cv"][0]
+        fy = k[1, 1]
+        if not np.allclose([k[0, 0], k[0, 2], k[1, 2]], [fy, width / 2, height / 2]):
+            raise ValueError(f"{name} requires an off-center or asymmetric projection")
+        sub(w, "camera", name=link, fovy=str(np.degrees(2 * np.arctan(height / (2 * fy)))))
         cams.append(obs["cam2world_gl"][:])
     f.close()
+    if len(sizes) != 1:
+        raise ValueError(f"Render cameras of different resolutions in separate batches: {sizes}")
+    np.save(out / "resolution.npy", sizes.pop())
     np.save(out / "cams.npy", np.stack(cams, 1))
     np.save(out / "state.npy", np.stack(cols, 1))
     ET.ElementTree(model).write(out / "scene.xml")
@@ -163,8 +192,8 @@ def preview(path, out, ss):
     state = np.load(path / "state.npy")
     cams = np.load(path / "cams.npy")
     ids = [m.camera("robot0_" + n).id for n in NAMES]
-    # Same focal length in pixels on a square canvas. Strip 40 rows at each end before readback.
-    m.cam_fovy[ids] = np.rad2deg(2 * np.arctan((320 / 240) * np.tan(np.deg2rad(m.cam_fovy[ids] / 2))))
+    width, height = map(int, np.load(path / "resolution.npy"))
+    size, rows, cols = native_window(m, ids, width, height)
 
     def step(i):
         d.time = i * 0.05
@@ -175,15 +204,15 @@ def preview(path, out, ss):
 
     step(0)
     with closing(
-        Cameras(SimpleNamespace(model=m, data=d), size=320, backend="t2", ss=ss, temporal=False)
+        Cameras(SimpleNamespace(model=m, data=d), size=size, backend="t2", ss=ss, temporal=False)
     ) as camera:
         for i in (0, 90, 240, 390, 420, 450):
             step(i)
             rgb, _ = camera.capture(d)[0]
-            a = rgb[:, 40:280].contiguous().cpu().numpy()
+            a = rgb[:, rows, cols].contiguous().cpu().numpy()
             Image.fromarray(np.hstack(a)).save(out / f"rt-{ss}-{i}.png")
             Image.fromarray(a[0]).save(out / f"head-{ss}-{i}.png")
-        print("camera reprojection PASS", ss)
+        print("camera reprojection PASS", width, height, ss)
 
 
 if __name__ == "__main__":

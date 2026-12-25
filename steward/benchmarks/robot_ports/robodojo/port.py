@@ -17,7 +17,7 @@ from steward.ego.lite_port_motion import Rig
 
 
 def layout_file(assets, task, seed, layout):
-    if not re.fullmatch("[a-z][a-z0-9_]*", task) or min(seed, layout) < 0:
+    if not re.fullmatch("[a-z][a-zA-Z0-9_]*", task) or min(seed, layout) < 0:
         raise ValueError("Expected a RoboDojo task and nonnegative seed and layout")
     path = assets / "Eval_Layout/RoboDojo/arx_x5" / str(seed) / f"{task}_{layout}.json"
     return path.resolve(strict=True)

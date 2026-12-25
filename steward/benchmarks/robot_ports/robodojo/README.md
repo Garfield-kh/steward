@@ -6,7 +6,7 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 
 | Backend | Tasks | What a run measures |
 |---|---|---|
-| `cpu` (default) | `stack_blocks`, `stack_blocks_by_language` | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
+| `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start
@@ -17,10 +17,10 @@ Run these commands in `steward/` with Steward's Python dependencies installed. T
 python -m pip install mujoco==4.0.1 numpy scipy Pillow
 python benchmarks/robot_ports/robodojo/install.py --root ./dojo-local --assets /path/to/Assets
 python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-root ./dojo-local --bench-mode smoke
-python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-root ./dojo-local --bench-mode serve --bench-set task=stack_blocks_by_language --bench-set seed=0 --bench-set layout=0
+python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-root ./dojo-local --bench-mode serve --bench-set task=push_T_random --bench-set seed=0 --bench-set layout=0
 ```
 
-Use the [pinned public assets](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/7289160159f99f9a65d3dc56921b053e14676326/Assets). CPU needs `Robots/x5/meshes/*.STL` and the selected `Eval_Layout/RoboDojo/arx_x5/<seed>/<task>_<layout>.json` under `Assets`. The manifest records absolute paths and the interpreter used to register it. Supply `--python` to select another interpreter. Register in a fresh directory after moving the checkout or changing the interpreter.
+Use the [pinned public assets](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/7289160159f99f9a65d3dc56921b053e14676326/Assets). CPU needs `Robots/x5/meshes/*.STL` and the selected `Eval_Layout/RoboDojo/arx_x5/<seed>/<task>_<layout>.json` under `Assets`. Except for `stack_blocks` and `stack_blocks_by_language`, also mount the matching `Object/RoboDojo/<kind>/<category>/<index>/metadata.json` files, including clutter. The manifest records absolute paths and the interpreter used to register it. Supply `--python` to select another interpreter. Register in a fresh directory after moving the checkout or changing the interpreter.
 
 `smoke` checks the three RGB-D streams, idle step count, instruction and measured left shoulder motion. `serve` prints the robot URL. `ego` and `agent` use Universal Lite by default for this body. They retain its existing Python sandbox, segmentation and three callback requirements. Configure the perception worker image and segmentation service for live use. RoboDojo requires a configured segmenter for SAM calls on Windows too. Agent mode also requires a configured robot harness.
 
@@ -38,8 +38,16 @@ Read measured encoders and `openingM` for feedback. A requested closure does not
 
 Each run has a fresh directory under `batches/benchmarks`. `smoke.json` reports interface checks. In CPU mode only `eval.json.development_success` describes task completion. The official success field stays false. Exclude CPU runs from benchmark rates. Native runs use a terminal simulator reward and request metric depth in addition to the default RGB. No video rubric, official leaderboard submission or NPU renderer is included.
 
+## CPU coverage
+
+Run `python benchmarks/robot_ports/robodojo/dojo_tasks.py` to list the 54 case-sensitive names and action limits. Select an existing layout with `--bench-set task=...`, `--bench-set seed=...` and `--bench-set layout=...`. A random variant replays its saved layout, including distractors. These configurations exclude real-robot tasks.
+
+The two original stacking scenes retain the V0 geometry and checks. The other 52 configurations use saved poses, metadata bounds, compound collision shapes and task-specific development checks. Simplified shapes and colors replace USD meshes and textures. Colored cues can make identification easier. Digits, switches, pegs, slots, trays, hinges and moving belts are interactive. A screw turn checks rotation while seated without simulating threads. Beads approximate liquid, hinged panels approximate cloth and scripted object motion substitutes for the support arm in imitation, mahjong and tic-tac-toe. The photo uses a miniature target. These differences affect difficulty and which actions count as completion.
+
+The asset tests exercise one layout per configuration, advance 25 actions, check encoder movement and read three RGB-D frames. They verify startup and motion only. They do not measure a policy's success rate or establish that every task is solvable. The linked V0 report covers only the original two stacking tasks.
+
 ## Isaac and verification
 
 Install [RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo/tree/d419d611ff7c5541be986c43e63420fa70e792c8), its submodules, Isaac dependencies and complete `Assets` following the upstream instructions. Make the same assets accessible under the checkout's `Assets`. Register with `--root ./dojo-isaac --source /path/to/RoboDojo --python /path/to/isaac/python`. Select `--bench-root ./dojo-isaac --bench-set backend=isaac` on a compatible host. Steward drives one environment directly and supplies actions locally. The adapter fails if the requested layout is missing or unstable.
 
-For offline checks set `ROBODOJO_ASSETS` to the Assets path and `ROBODOJO_SOURCE` to the checkout. Install PyYAML and OmegaConf for config checks. Run `python -m pytest benchmarks/robot_ports/robodojo/test_port.py`. Regenerate the committed body with `python benchmarks/robot_ports/robodojo/generate.py /path/to/RoboDojo /path/to/Assets` after reviewing upstream model changes.
+For offline checks set `ROBODOJO_ASSETS` to the Assets path and `ROBODOJO_SOURCE` to the checkout. Install PyYAML and OmegaConf for config checks. Run `python -m pytest benchmarks/robot_ports/robodojo`. Regenerate the committed body with `python benchmarks/robot_ports/robodojo/generate.py /path/to/RoboDojo /path/to/Assets` after reviewing upstream model changes.

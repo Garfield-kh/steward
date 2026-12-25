@@ -120,7 +120,7 @@ def test_cpu_physics_and_calibration(rig, tmp_path):
     assets = Path(os.environ["ROBODOJO_ASSETS"])
     layout = layout_file(assets, "stack_blocks", 0, 0)
     backend = Cpu(rig.profile, assets, "stack_blocks", layout)
-    with pytest.raises(ValueError, match="supports stack_blocks"):
+    with pytest.raises(ValueError, match="Unknown CPU task"):
         Cpu(rig.profile, assets, "other", layout)
     port = Port(backend, rig.profile, tmp_path, "stack_blocks", 0, 0)
     before = port.camera_calibration()
@@ -143,7 +143,8 @@ def test_native_configurations(monkeypatch):
     source = Path(os.environ["ROBODOJO_SOURCE"]).resolve()
     monkeypatch.syspath_prepend(str(source))
     tasks = [p.stem for p in (source / "task/RoboDojo/config").glob("*.yml") if not p.stem.startswith("_")]
-    assert "stack_blocks" in tasks
+    from dojo_tasks import CONFIGS
+    assert CONFIGS == sorted(tasks)
     for task in tasks:
         cfg = configuration(source, task, 0)
         assert cfg.sim.scene.num_envs == 1 and cfg.camera.default_frequency == 25

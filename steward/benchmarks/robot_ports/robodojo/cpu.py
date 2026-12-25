@@ -1,4 +1,4 @@
-"""CPU development backend for RoboDojo block stacking layouts. Never a leaderboard score."""
+"""CPU development backend for RoboDojo simulation layouts. Never a leaderboard score."""
 import json
 import xml.etree.ElementTree as ET
 
@@ -20,7 +20,7 @@ PALETTE = {
 }
 
 
-def scene(profile, assets, layout, ordered):
+def scene(profile, assets, layout, ordered, task=None):
     """Build the fixed dual X5 rig from the generated URDF transforms and manufacturer meshes."""
     root = ET.Element("mujoco")
     ET.SubElement(root, "compiler", angle="radian")
@@ -28,9 +28,10 @@ def scene(profile, assets, layout, ordered):
     meshes = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
     actuators = ET.SubElement(root, "actuator")
-    table = layout["Table"]
-    ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
-                  pos=vector(table["default_pos"]), quat=vector(table["default_ori"]), rgba=".55 .42 .29 1")
+    if "Dynamic" not in layout:
+        table = layout["Table"]
+        ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
+                      pos=vector(table["default_pos"]), quat=vector(table["default_ori"]), rgba=".55 .42 .29 1")
     bodies = {None: world}
     arm = profile["arms"][0]
     for link in profile["links"]:
@@ -61,6 +62,10 @@ def scene(profile, assets, layout, ordered):
         ET.SubElement(contact, "exclude", body1=side+"_base_link", body2=side+"_link1")
         tcp = profile["kinematics"]["tcp"]["tcp_" + side]
         ET.SubElement(bodies[tcp["link"]], "site", name=side, pos=vector(tcp["p"]), size=".001")
+    if task:
+        from dojo_geometry import populate
+        settings = populate(world, assets, layout, task)
+        return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode")), settings
     kind = "cube" if ordered else "block"
     if set(layout["Rigid"]) != {kind}:
         raise ValueError("Expected an uncluttered three-block layout")
@@ -124,9 +129,18 @@ class Cpu:
 
     def __init__(self, profile, assets, task, layout):
         self.ordered = task == "stack_blocks_by_language"
-        if not self.ordered and task != "stack_blocks":
-            raise ValueError("CPU supports stack_blocks and stack_blocks_by_language. Other tasks require Isaac.")
-        self.model, self.xy, colors = scene(profile, assets, json.loads(layout.read_bytes()), self.ordered)
+        from dojo_tasks import CONFIGS
+        if task not in CONFIGS:
+            raise ValueError(f"Unknown CPU task {task}")
+        saved = json.loads(layout.read_bytes())
+        self.goal = None
+        if task in {"stack_blocks", "stack_blocks_by_language"}:
+            self.model, self.xy, colors = scene(profile, assets, saved, self.ordered)
+        else:
+            from dojo_goal import Goal
+            base = task.removesuffix("_random")
+            self.model, (items, self.limit, self.instruction) = scene(profile, assets, saved, False, base)
+            self.goal = Goal(base, items)
         if self.ordered:
             self.limit = 400
             self.instruction = ("Stack the blocks from bottom to top in this order, " + ", ".join(colors)
@@ -173,9 +187,18 @@ class Cpu:
         # 25 Hz actions, 250 Hz physics. Interpolate for eight ticks, then hold for two.
         for tick in range(1, 11):
             self.data.ctrl[:] = start + (target - start) * min(1, tick / 8)
+            if self.goal:
+                self.goal.drive(self)
             mj.mj_step(self.model, self.data)
+            if self.goal:
+                self.goal.observe(self)
         mj.mj_forward(self.model, self.data)
         self.steps += 1
+        if self.goal:
+            if not np.isfinite(self.data.qpos).all() or abs(self.data.time - self.steps*.04) > .001:
+                raise RuntimeError("Unstable CPU scene")
+            self.success = bool(self.goal.complete(self))
+            return
         points = [self.data.body(f"block_{i}").xpos for i in range(3)]
         if not self.ordered:
             points.sort(key=lambda p: p[2])

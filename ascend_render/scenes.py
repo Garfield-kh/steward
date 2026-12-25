@@ -22,9 +22,9 @@ def probe_actions():
         yield action
 
 
-def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False, sites=False):
+def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False, sites=False, shadows=False):
     w, _ = create("probe", scene)
-    c = Cameras(w, backend=backend, ss=ss, segmentation=segmentation, sites=sites)
+    c = Cameras(w, backend=backend, ss=ss, segmentation=segmentation, sites=sites, shadows=shadows)
     v = c.views[0]
     path = ROOT / "results/benchmarks"
     path.mkdir(parents=True, exist_ok=True)
@@ -36,6 +36,8 @@ def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False, site
         frame = rgb.cpu().numpy()
         assert min(coverage) > 0.4 and min(frame.std((1, 2, 3))) > 4
         scene = output_tag(scene, pipeline, backend, ss, segmentation) + ("-sites" if sites else "")
+        if not shadows:
+            scene += "-no-shadows"
         if segmentation:
             ids = mask[0].cpu().numpy()
             assert ids.shape == (3, 256, 256, 2) and ids.dtype == np.int32
@@ -47,6 +49,7 @@ def check(scene, pipeline=False, backend="strip", ss=2, segmentation=False, site
         stats = dict(
             pipeline=pipeline,
             sites=sites,
+            shadows=shadows,
             scene=scene,
             frames=len(rows),
             seconds=seconds,
@@ -77,6 +80,7 @@ if __name__ == "__main__":
     cli.add_argument("--ss", type=int, choices=[1, 2], default=2)
     cli.add_argument("--segmentation", action="store_true")
     cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
+    cli.add_argument("--shadows", action="store_true", help="Enable static and dynamic cast shadows")
     args = cli.parse_args()
     for s in args.scene:
-        check(s, args.pipeline, args.backend, args.ss, args.segmentation, args.sites)
+        check(s, args.pipeline, args.backend, args.ss, args.segmentation, args.sites, args.shadows)

@@ -13,13 +13,13 @@ from .strip import Renderer, camera, dev, pose
 class View:
     """One NPU graph for the cameras assigned to this device."""
 
-    def __init__(self, w, cams, size, ss, segmentation, backend, temporal, sites=False):
+    def __init__(self, w, cams, size, ss, segmentation, backend, temporal, sites=False, shadows=False):
         self.m, self.cams, self.ss = w.model, cams, ss
         self.body_ids = segmentation == "body"
         self.fusion = backend == "t2"
         lookup = {} if self.fusion else None
         self.robot, self.room, palette, pages, slots, self.casters, fixed, ids = build(
-            self.m, segmentation, self.fusion, lookup
+            self.m, segmentation, self.fusion, lookup, shadows=shadows
         )
         self.mat = Materials(pages, slots, palette, ids, mip=self.fusion)
         if self.fusion:
@@ -32,8 +32,8 @@ class View:
             self.robot = self.room = None
         else:
             self.render = Renderer(size * ss)
-        self.light = Renderer(256)
-        self.lamp = lamp_cam(self.m, w.data, self.light.size)
+        self.light = Renderer(256) if shadows else None
+        self.lamp = lamp_cam(self.m, w.data, 256)
         self.mat.sky = unit((self.lamp[0, 3:6] * -0.84 - self.lamp[0, 9:12] * 0.54).view(1, 3, 1, 1))
         self.stream = torch.npu.current_stream()
         self.static = None
@@ -65,7 +65,8 @@ class View:
             self.draw()
         if not self.fusion:
             self.render.rebalance()
-        self.light.rebalance()
+        if self.light:
+            self.light.rebalance()
         self.graph = torch.npu.NPUGraph()
         with torch.npu.graph(self.graph, stream=self.stream):
             self.output = self.draw()
@@ -75,24 +76,15 @@ class View:
 
     def _inputs(self, d):
         cam = camera(self.m, d, self.cams, self.render.size)
-        extra = self.sites.inputs(self.m, d) if self.sites else ()
+        extra = (pose(d, self.casters),) if self.casters else ()
+        if self.sites:
+            extra += self.sites.inputs(self.m, d)
         if self.fusion:
-            return (
-                cam,
-                self.render.matrices(d),
-                pose(d, self.casters),
-                *extra,
-            )
-        return (
-            cam,
-            pose(d, self.robot),
-            pose(d, self.room),
-            pose(d, self.casters),
-            *extra,
-        )
+            return cam, self.render.matrices(d), *extra
+        return cam, pose(d, self.robot), pose(d, self.room), *extra
 
     def draw(self):
-        cam, casters = self.device_inputs[0], self.device_inputs[-3 if self.sites else -1]
+        cam = self.device_inputs[0]
         eye, ray = to_world(cam, self.render.size)
         rays = eye, ray, unit(-ray)
         shading_normal = None
@@ -108,9 +100,11 @@ class View:
                 max(3, (self.render.size // 16 + 23) // 24),
             )
             fg, room = raw.permute(0, 3, 1, 2).chunk(2, 0)
-        shadow = self.light.draw(self.casters, casters, self.lamp, div=5)[0, ..., 3]
-        if self.static is not None:
-            shadow = torch.minimum(shadow, self.static)
+        shadow = self.static
+        if self.casters:
+            casters = self.device_inputs[2 if self.fusion else 3]
+            moving = self.light.draw(self.casters, casters, self.lamp, div=5)[0, ..., 3]
+            shadow = torch.minimum(moving, shadow) if shadow is not None else moving
         rgb, depth, *label = self.mat.shade(fg, room, rays, self.lamp[0], shadow, shading_normal)
         if self.fusion:
             rgb = self.layers.reflect(rgb, depth, self.device_inputs[1], eye, ray, reflectivity)

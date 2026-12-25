@@ -14,15 +14,17 @@ from tasks import ROOT, actions, create
 from views import Cameras
 
 
-def compare(task, backend, ss, sites=False):
+def compare(task, backend, ss, sites=False, shadows=False):
     w, _ = create(task)
     out = ROOT / "results/checks"
     out.mkdir(parents=True, exist_ok=True)
     stem = f"{task}-{backend}-ss{ss}" + ("-sites" if sites else "")
+    if not shadows:
+        stem += "-no-shadows"
     args = "ffmpeg -nostdin -loglevel error -y -f rawvideo -pix_fmt rgb24 -s 768x512 -framerate 20 -i pipe:0 -an -c:v libx264 -threads 4 -crf 14 -pix_fmt yuv420p -movflags +faststart".split()
     depth = []
     with closing(Stock(w, segmentation=False)) as ref, closing(
-        Cameras(w, ss=ss, backend=backend, sites=sites)
+        Cameras(w, ss=ss, backend=backend, sites=sites, shadows=shadows)
     ) as cams:
         with subprocess.Popen([*args, str(out / f"{stem}.mp4")], stdin=subprocess.PIPE) as pipe:
             for i, a in enumerate(actions(w, task)):
@@ -57,6 +59,7 @@ if __name__ == "__main__":
     cli.add_argument("--backend", choices=("strip", "t2"), default="t2")
     cli.add_argument("--ss", type=int, choices=(1, 2), default=1)
     cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
+    cli.add_argument("--shadows", action="store_true", help="Enable static and dynamic cast shadows")
     args = cli.parse_args()
     for task in args.task:
-        compare(task, args.backend, args.ss, args.sites)
+        compare(task, args.backend, args.ss, args.sites, args.shadows)

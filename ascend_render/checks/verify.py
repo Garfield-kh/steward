@@ -122,7 +122,7 @@ def compare(task):
     out = out / "checks"
     out.mkdir(exist_ok=True)
     with path.open("rb") as f:
-        cams = Cameras(w)
+        cams = Cameras(w, shadows=True)
         v = cams.views[0]
         try:
             for i, action in enumerate(actions(w, task)):

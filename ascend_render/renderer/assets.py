@@ -109,7 +109,7 @@ def caster(body, v, n, c, f):
     return body, v, np.zeros_like(v), attr, f
 
 
-def build(m, indexed=False, fusion=False, lookup=None):
+def build(m, indexed=False, fusion=False, lookup=None, *, shadows=False):
     room_ids, arm_ids = [(0, -1)], [(0, -1)]
     textured = []
     robot = []
@@ -188,8 +188,10 @@ def build(m, indexed=False, fusion=False, lookup=None):
             textured.append((body, v, n, c, f))
         if lookup is not None:
             lookup[id(robot[-1] if is_arm else textured[-1])] = i
-    moving = [caster(*part) for part in robot + textured if m.body_treeid[part[0]] >= 0]
-    fixed = [part for part in textured if m.body_treeid[part[0]] < 0]
+    moving = fixed = None
+    if shadows:
+        moving = [caster(*part) for part in robot + textured if m.body_treeid[part[0]] >= 0]
+        fixed = [part for part in textured if m.body_treeid[part[0]] < 0]
     print(
         "original mesh triangles",
         original,
@@ -204,7 +206,7 @@ def build(m, indexed=False, fusion=False, lookup=None):
         dev(np.float32([(0, 0, 0), *surfaces.keys()])),
         pages,
         params,
-        Scene(moving),
+        Scene(moving) if moving else None,
         Scene(fixed) if fixed else None,
         (room_ids, arm_ids) if indexed else None,
     )

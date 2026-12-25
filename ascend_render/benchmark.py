@@ -30,9 +30,20 @@ def contacts(m, d):
 
 
 def measure(
-    task, size, devices, pipeline=False, backend="strip", ss=2, segmentation=False, host=False, sites=False
+    task,
+    size,
+    devices,
+    pipeline=False,
+    backend="strip",
+    ss=2,
+    segmentation=False,
+    host=False,
+    sites=False,
+    shadows=False,
 ):
     if backend == "stock":
+        if shadows:
+            raise ValueError("--shadows only applies to the strip and t2 backends")
         sites = True
         if pipeline or devices != 1:
             raise ValueError("The npu_tex reference is synchronous and uses one NPU")
@@ -47,12 +58,16 @@ def measure(
     tag = output_tag(f"{task}-{size}-{devices}", pipeline, backend, ss, segmentation, host)
     if sites and backend != "stock":
         tag += "-sites"
+    if not shadows and backend != "stock":
+        tag += "-no-shadows"
     if backend == "stock":
         from checks.reference import Stock
 
         cameras = Stock(w, size, segmentation)
     else:
-        cameras = Cameras(w, size, ss, devices, backend=backend, segmentation=segmentation, sites=sites)
+        cameras = Cameras(
+            w, size, ss, devices, backend=backend, segmentation=segmentation, sites=sites, shadows=shadows
+        )
 
     def observe():
         fingers, doors = contacts(m, d)
@@ -94,6 +109,7 @@ def measure(
         task=task,
         host=host,
         sites=sites,
+        shadows=shadows,
         backend=backend,
         ss=ss,
         segmentation=segmentation,
@@ -130,6 +146,7 @@ if __name__ == "__main__":
     cli.add_argument("--segmentation", action="store_true")
     cli.add_argument("--host", action="store_true", help="Time synchronous readback of every output")
     cli.add_argument("--sites", action="store_true", help="Include visible MuJoCo sites as in npu_tex")
+    cli.add_argument("--shadows", action="store_true", help="Enable static and dynamic cast shadows")
     args = cli.parse_args()
     if not all(
         [
@@ -143,6 +160,7 @@ if __name__ == "__main__":
                 args.segmentation,
                 args.host,
                 args.sites,
+                args.shadows,
             )
             for t in args.task
         ]

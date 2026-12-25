@@ -218,7 +218,7 @@ class Materials:
             if shading_normal is None
             else unit(torch.where(dot(shading_normal, V) < 0, -shading_normal, shading_normal))
         )
-        vis, dist, fx, fy = visibility(P, cam, shadow)
+        vis, dist, fx, fy = visibility(P, cam, shadow) if shadow is not None else (None,) * 4
         ao = ambient(z.clamp_max(1600.0))
         rgb = torch.empty_like(P, memory_format=torch.contiguous_format)
         _brdf[(z.numel() // 256,)](
@@ -323,23 +323,26 @@ def _brdf(
     r = tl.load(ROUGH + i)
     m = tl.load(METAL + i)
     ao = tl.load(AO + i)
-    dist = tl.load(DIST + i)
-    bias = 1.25 + dist * (2.85 / 256.0) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(0.18, nl)
-    v = tl.full((256,), 0.0, tl.float32)
-    fx = tl.load(FX + i)
-    fy = tl.load(FY + i)
-    # Separable quadratic B-spline weights give continuous values and first derivatives.
-    left = 0.5 * (1.0 - fx) * (1.0 - fx)
-    right = 0.5 * fx * fx
-    top = 0.5 * (1.0 - fy) * (1.0 - fy)
-    bottom = 0.5 * fy * fy
-    for tap in tl.static_range(9):
-        wx = left if tap % 3 == 0 else right if tap % 3 == 2 else 1.0 - left - right
-        wy = top if tap // 3 == 0 else bottom if tap // 3 == 2 else 1.0 - top - bottom
-        delta = tl.load(VIS + tap * PIX + i) - dist + bias
-        q = tl.minimum(1.0, tl.maximum(0.0, delta * 0.55 + 0.5))
-        v += q * q * (3.0 - 2.0 * q) * wx * wy
-    v = tl.where(dist < 0.0, 1.0, v)
+    if VIS is None:
+        v = 1.0
+    else:
+        dist = tl.load(DIST + i)
+        bias = 1.25 + dist * (2.85 / 256.0) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(0.18, nl)
+        v = tl.full((256,), 0.0, tl.float32)
+        fx = tl.load(FX + i)
+        fy = tl.load(FY + i)
+        # Separable quadratic B-spline weights give continuous values and first derivatives.
+        left = 0.5 * (1.0 - fx) * (1.0 - fx)
+        right = 0.5 * fx * fx
+        top = 0.5 * (1.0 - fy) * (1.0 - fy)
+        bottom = 0.5 * fy * fy
+        for tap in tl.static_range(9):
+            wx = left if tap % 3 == 0 else right if tap % 3 == 2 else 1.0 - left - right
+            wy = top if tap // 3 == 0 else bottom if tap // 3 == 2 else 1.0 - top - bottom
+            delta = tl.load(VIS + tap * PIX + i) - dist + bias
+            q = tl.minimum(1.0, tl.maximum(0.0, delta * 0.55 + 0.5))
+            v += q * q * (3.0 - 2.0 * q) * wx * wy
+        v = tl.where(dist < 0.0, 1.0, v)
     k = (r + 1.0) * (r + 1.0) * 0.125
     a2 = r * r * r * r
     d = 1.0 + (a2 - 1.0) * nh * nh

@@ -15,7 +15,7 @@ def room_texture(path):
     return cv2.resize(image, (512, 512), interpolation=cv2.INTER_AREA)[:, :, ::-1]
 
 
-def read_room(assets, layout):
+def read_room(assets, layout, *, material_inputs=False):
     config = layout["Room"]
     directory = assets / "Room" / config["default"]
     stage = stage_for(directory / ("simple_room_nolight.usd" if config["default"] == "Simple_Room_nolight"
@@ -36,7 +36,11 @@ def read_room(assets, layout):
                 color = shader.GetAttribute("inputs:diffuse_color_constant").Get()
                 textures[material] = np.uint8(np.clip(np.array(color), 0, 1)*255).reshape(1, 1, 3)
             else:
-                textures[material] = room_texture(Path(value.resolvedPath))
+                texture = room_texture(Path(value.resolvedPath))
+                brightness = shader.GetAttribute("inputs:albedo_brightness").Get()
+                if material_inputs and brightness is not None:
+                    texture = np.uint8(np.clip(texture * brightness**(1/2.2), 0, 255))
+                textures[material] = texture
         geo = UsdGeom.Mesh(prim)
         if not np.all(np.asarray(geo.GetFaceVertexCountsAttr().Get()) == 3):
             raise ValueError("Expected triangulated room geometry")
@@ -45,7 +49,13 @@ def read_room(assets, layout):
         xyz = v @ transform[:3, :3].T + transform[:3, 3]
         indices = np.asarray(geo.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)
         st = np.asarray(UsdGeom.PrimvarsAPI(prim).GetPrimvar("st").ComputeFlattened())[indices]
-        result[f"room_{len(result)}"] = Mesh(xyz, indices, (1., 1., 1.), st, textures[material])
+        texture = textures[material]
+        if material_inputs:
+            shader = material.GetChild("Shader")
+            scale = shader.GetAttribute("inputs:texture_scale").Get()
+            if scale is not None:
+                st = st*np.asarray(scale)
+        result[f"room_{len(result)}"] = Mesh(xyz, indices, (1., 1., 1.), st, texture, finish=material.GetName())
     return result
 
 

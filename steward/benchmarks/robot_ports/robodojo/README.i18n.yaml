@@ -3,17 +3,17 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write steward/benchmarks/robot_ports/robodojo/README.md
 /robodojo-in-steward:
-  en: 0fa253f1685b0ad9
-  zh: 98bc4b87491d5acf
+  en: 8f05c8758ad1a729
+  zh: 6c826800a7143328
 /robodojo-in-steward/cpu-quick-start:
   en: 2f57ce0c0fe58a46
   zh: ed14092d2ed594b8
 /robodojo-in-steward/textured-cpu-views:
-  en: b4ff425b5441161f
-  zh: ea39a668adf9e7d0
+  en: 9751336b60d4a9b1
+  zh: 6507da19a91db500
 /robodojo-in-steward/textured-cpu-views/physx-stacking-pilot:
-  en: 9c450d267a444166
-  zh: 7e15444c958e7df6
+  en: 05d7225702de466b
+  zh: 8bf5763bb669e7c6
 /robodojo-in-steward/action-and-result-semantics:
   en: 655f3d955203ee54
   zh: 9e794aac346e3ba5

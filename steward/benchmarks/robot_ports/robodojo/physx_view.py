@@ -52,7 +52,7 @@ def sample(mesh, indices, points):
 
 
 class View:
-    def __init__(self, meshes, assets, layout):
+    def __init__(self, meshes, assets, layout, *, material_inputs=False):
         from _dojo_raster import raster
         self.raster = raster
         self.light = Lighting(assets, layout)
@@ -64,7 +64,7 @@ class View:
             if mesh.texture is not None:
                 edge = 768 if name == "table" else 256
                 mesh.texture = cv2.resize(mesh.texture, (edge, edge), interpolation=cv2.INTER_AREA)
-        self.meshes.update(read_room(assets, layout))
+        self.meshes.update(read_room(assets, layout, material_inputs=material_inputs))
         self.last_frames = None
         self.offsets = {}
         vertices, faces, ends = [], [], []
@@ -139,7 +139,9 @@ class View:
             points = (xyz[y, x]-local[:3, 3]) @ local[:3, :3]
             texels = sample(mesh, triangles[y, x]-self.offsets[name], points)
             rgb[y, x] = np.rint(texels).astype(np.uint8)
-        rgb = self.light.shade(rgb, normals, rays,
-                               self.visibility(xyz, ids), ids, self.gloss[ids, None])
+        rgb = self.shade(rgb, normals, rays, xyz, ids, poses)
         millimeters = np.where((depth > 0) & (depth < 65.535), np.rint(depth*1000), 0)
         return rgb, millimeters.astype(np.uint16)
+
+    def shade(self, rgb, normals, rays, xyz, ids, poses):
+        return self.light.shade(rgb, normals, rays, self.visibility(xyz, ids), ids, self.gloss[ids, None])

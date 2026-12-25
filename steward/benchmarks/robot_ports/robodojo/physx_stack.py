@@ -40,6 +40,9 @@ class Mesh:
     color: tuple
     uv: np.ndarray | None = None
     texture: np.ndarray | None = None
+    metallic: float = 0.
+    roughness: float = .5
+    finish: str = ""
 
 
 def mesh_in(prim, root, color):
@@ -114,6 +117,10 @@ def robot(stage):
     return links, meshes
 
 
+def stand_path(assets, stand):
+    return assets / "Object/RoboDojo/Geometry/camera_stand" / f"{stand['category_idx']:05d}" / "object.usd"
+
+
 def load_scene(world, profile, assets, layout):
     blocks = sorted(layout["Rigid"]["block"], key=lambda b: b["label"])
     if set(layout["Rigid"]) != {"block"} or [b["label"] for b in blocks] != [f"block_{i}" for i in range(3)]:
@@ -134,7 +141,12 @@ def load_scene(world, profile, assets, layout):
         meshes[key] = mesh
         if key == "block_0":
             threshold = float(size[0])
-    chain, visuals = robot(stage_for(assets / "Robots/x5/ARX.usd"))
+    from physx_surface import add_housings, stand_meshes
+    stand, = layout["Geometry"]["camera_stand"]
+    meshes.update(stand_meshes(stand_path(assets, stand), stand["scale"]))
+    stage = stage_for(assets / "Robots/x5/ARX.usd")
+    chain, visuals = robot(stage)
+    add_housings(stage.GetDefaultPrim(), visuals)
     mounts = {link["body"]: pose(link["origin"]) for link in profile["links"]}
     for side in "LR":
         transforms = {"base_link": mounts[side+"_base_link"]}
@@ -146,7 +158,7 @@ def load_scene(world, profile, assets, layout):
                                     @ np.linalg.inv(matrix(link["child_frame"])))
             home = profile["arms"][0]["home"].get(f"{side}_joint{i}", 0.)
             records.append(dict(link, pose=values(transforms[name]), home=home))
-            meshes[side+"_"+name] = visuals[name]
+        meshes.update({side+"_"+key: mesh for key, mesh in visuals.items()})
         world.arm(side+"_", records)
     return meshes, threshold
 
@@ -172,10 +184,12 @@ class PhysxStack:
         try:
             saved = json.loads(layout.read_bytes())
             meshes, self.xy = load_scene(self.world, profile, assets, saved)
+            stand = saved["Geometry"]["camera_stand"][0]
+            self.stand = matrix(stand["default_pos"] + stand["default_ori"])
             self.refresh()
             self.home = {s: self.frames[s+"_link6"] for s in "LR"}
-            from physx_view import View
-            self.view = View(meshes, assets, saved)
+            from physx_surface import StudioView
+            self.view = StudioView(meshes, assets, saved)
         except BaseException:
             self.close()
             raise
@@ -183,6 +197,7 @@ class PhysxStack:
     def refresh(self):
         self.frames = {k: matrix(v) for k, v in self.world.poses().items()}
         self.frames["footprint"] = np.eye(4)
+        self.frames["camera_stand"] = self.stand
         for link in self.fixed:
             self.frames[link["body"]] = self.frames[link["parent"]] @ pose(link["origin"])
 

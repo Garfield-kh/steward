@@ -36,3 +36,17 @@ def test_polygon_corners_preserve_uv_seams():
     assert corners.tolist() == [[0, 1, 2], [3, 4, 5], [3, 5, 6], [7, 8, 9], [7, 9, 10], [7, 10, 11]]
     with pytest.raises(ValueError, match="three corners"):
         triangulate(np.array([2]))
+
+
+def test_table_contact_fades_when_the_object_is_lifted():
+    pytest.importorskip("pxr")
+    pytest.importorskip("cv2")
+    from physx_surface import contact_map
+
+    depth = np.zeros((81, 81), dtype="f")
+    assert np.all(contact_map(depth, 128) == 1)
+    strength = []
+    for distance in (4., 4.03, 4.12, 4.4):
+        depth[35:46, 35:46] = distance
+        strength.append(contact_map(depth, 128)[40, 40])
+    assert 0 < strength[0] < strength[1] < strength[2] < strength[3] == 1

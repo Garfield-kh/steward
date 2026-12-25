@@ -8,7 +8,7 @@
 |---|---|---|
 | `cpu`（默认） | 42 个仿真任务和 12 个 `_random` 变体 | 用 MuJoCo 计算物理和 CPU 射线交点，读取双臂 X5 网格及官方布局。控制器、碰撞体、光照和表面材质是近似实现，用颜色区分纹理块。 |
 | `cpu-usd` | 全部 54 个 CPU 配置 | MuJoCo 动力学，使用 OpenUSD 网格和纹理生成 CPU RGB-D 观测。 |
-| `physx`、`isaac-cpu` | `stack_blocks` | 独立 PhysX CPU 动力学配合同一渲染器，可直接运行或通过修改后的 SimulationApp 启动。 |
+| `physx`、`isaac-cpu` | `stack_blocks` | 独立 PhysX CPU 动力学配合 X5 摄影棚光照，可直接运行或通过修改后的 SimulationApp 启动。 |
 | `isaac`（实验性） | 上游安装中带双臂 X5 布局的任务 | 调用原生任务动作和奖励函数，需要已安装的 Isaac Sim 与 RTX 硬件。尚未在该硬件上实测。 |
 
 ## 启动 CPU 场景
@@ -66,9 +66,11 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo --bench-
 
 预览脚本逐相机记录首次无缓存的 RGB 和毫米深度图，再发送一个动作。头部相机计时包含共用的阴影计算，场景加载和图像编码单独计算。X5 腕部相机已改用上游的内禀 XYZ 旋转约定，V0 报告使用的是旧朝向。
 
-CPU 光栅器读取 USD 基色、面组材质和环境贴图，通过一张阴影图近似照明。程序化 MDL、玻璃和间接光仍有差异。刚体跟随仿真位姿，按钮和盖子跟随关节偏移。衣物跟随根节点移动，暂不显示布料形变，液体粒子尚未渲染成液面。部分视觉线索与使用颜色编码的 CPU 任务不同。图像和奖励仅用于开发验证。
+`cpu-usd` 光栅器读取 USD 基色、面组材质和环境贴图，通过一张阴影图近似照明。程序化 MDL、玻璃和间接光仍有差异。刚体跟随仿真位姿，按钮和盖子跟随关节偏移。衣物跟随根节点移动，暂不显示布料形变，液体粒子尚未渲染成液面。部分视觉线索与使用颜色编码的 CPU 任务不同。图像和奖励仅用于开发验证。
 
 ### PhysX 堆叠试验
+
+两个 PhysX 后端都读取 X5 表面材质、相机外壳和支架。请保留完整的 `material_0122` 目录，包括 MDL、基色、法线和 ORM 贴图。渲染器通过 HDR 环境反射、接触阴影和边缘平滑近似摄影棚光照。深度取自 RGB 滤波前的可见几何。54 个配置的图册使用 `cpu-usd`。
 
 用 CMake 编译独立的 PhysX SDK 后可选择 `--bench-set backend=physx`。如需 `--bench-set backend=isaac-cpu`，在隔离目录对 [Isaac Sim 5.1 源码](https://github.com/isaac-sim/IsaacSim/tree/v5.1.0) 应用随附补丁。修改后的 SimulationApp 通过自定义生命周期运行 CPU 场景，这条路径未使用原生 Kit、RTX 或 Isaac Lab。各组件遵循各自的上游许可。
 
@@ -77,7 +79,7 @@ bash "$port/build_physx.sh" "$build"
 export STEWARD_ISAAC51_SOURCE="$build/isaac51"
 GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
 git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
-python -m pytest -q "$port/test_physx.py"
+python -m pytest -q "$port/test_physx.py" --basetemp="$(mktemp -d "$build/stack-XXXXXX")"
 ```
 
 通过 CLI 运行 `isaac-cpu` 时，注册新清单并同时指定 `--extensions "$build" --isaac-source "$STEWARD_ISAAC51_SOURCE"`，选择 `--bench-set backend=isaac-cpu`。请在独立进程运行堆叠测试。测试利用已知初始位置发送关节指令，抓取并堆叠三个积木。X5 第三连杆用单个凸包近似，接触材料有所简化。通过只代表这条脚本轨迹可执行，不能据此判断与原生渲染的一致性或基准成功率。

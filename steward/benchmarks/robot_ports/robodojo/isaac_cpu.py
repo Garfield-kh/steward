@@ -8,7 +8,7 @@ import sys
 import numpy as np
 from pxr import Gf, Usd, UsdGeom
 
-from physx_stack import PhysxStack, matrix
+from physx_stack import PhysxStack, matrix, stand_path
 
 
 def load_application():
@@ -56,6 +56,10 @@ class Scene:
                 key = block["label"]
                 file = assets / "Object/RoboDojo/Rigid/block" / f"{block['category_idx']:05d}" / "object.usdz"
                 self.ops[key] = UsdGeom.Xformable(self.reference(key, file)).MakeMatrixXform()
+            stand = layout["Geometry"]["camera_stand"][0]
+            mount = UsdGeom.Xformable(self.reference("camera_stand", stand_path(assets, stand)))
+            self.ops["camera_stand"] = mount.MakeMatrixXform()
+            mount.AddScaleOp().Set(Gf.Vec3f(*stand["scale"]))
             table = UsdGeom.Cube.Define(self.stage, "/World/table")
             table.GetSizeAttr().Set(1.)
             self.ops["table"] = table.MakeMatrixXform()

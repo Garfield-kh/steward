@@ -8,7 +8,7 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 |---|---|---|
 | `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
 | `cpu-usd` | All 54 CPU configurations | MuJoCo dynamics with OpenUSD meshes, texture sampling and CPU RGB-D rendering. |
-| `physx`, `isaac-cpu` | `stack_blocks` | Standalone PhysX CPU dynamics with the same renderer, directly or via a patched SimulationApp. |
+| `physx`, `isaac-cpu` | `stack_blocks` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start
@@ -66,9 +66,11 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo --bench-
 
 The preview records each camera's first uncached RGB and millimeter depth, then sends one action. Head capture includes the shared shadow pass. Image encoding and scene loading are separate. X5 wrist mounts now use the upstream intrinsic XYZ convention. V0 used the earlier orientation.
 
-The CPU rasterizer samples USD base colors, material subsets and a dome map with one shadow map. Procedural MDL, glass and secondary lighting are approximations. The renderer uses body transforms for rigid objects and joint offsets for buttons and lids. The garment follows its root without cloth deformation and simulated liquid beads have no rendered surface. Image cues can differ from the color-coded CPU tasks. These observations and rewards are for development.
+The `cpu-usd` rasterizer samples USD base colors, material subsets and a dome map with one shadow map. Procedural MDL, glass and secondary lighting are approximations. The renderer uses body transforms for rigid objects and joint offsets for buttons and lids. The garment follows its root without cloth deformation and simulated liquid beads have no rendered surface. Image cues can differ from the color-coded CPU tasks. These observations and rewards are for development.
 
 ### PhysX stacking pilot
+
+Both PhysX backends read the X5 surface materials, camera housings and stand. Keep the full `material_0122` directory with its MDL, base color, normal and ORM textures. Filtered HDR reflections, contact shadows and edge smoothing approximate the studio lighting. Depth uses the visible geometry before RGB filtering. The 54-configuration gallery uses `cpu-usd`.
 
 Use CMake and the standalone PhysX SDK for `--bench-set backend=physx`. For `--bench-set backend=isaac-cpu`, apply the included [Isaac Sim 5.1 source](https://github.com/isaac-sim/IsaacSim/tree/v5.1.0) patch in an isolated checkout. The patched application runs the CPU scene via a custom SimulationApp lifecycle. Native Kit, RTX and Isaac Lab remain outside this path. Follow the upstream license for each component.
 
@@ -77,7 +79,7 @@ bash "$port/build_physx.sh" "$build"
 export STEWARD_ISAAC51_SOURCE="$build/isaac51"
 GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
 git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
-python -m pytest -q "$port/test_physx.py"
+python -m pytest -q "$port/test_physx.py" --basetemp="$(mktemp -d "$build/stack-XXXXXX")"
 ```
 
 For CLI use with `isaac-cpu`, register a new manifest with both `--extensions "$build" --isaac-source "$STEWARD_ISAAC51_SOURCE"` and select `--bench-set backend=isaac-cpu`. Run the pilot test in a separate process. It uses known initial positions to pick and stack three blocks with joint commands. The SDK cooks a single convex hull for X5 link 3 and uses simplified contact materials. Passing the test confirms a scripted trajectory only. No CPU route establishes native image equivalence or benchmark success.

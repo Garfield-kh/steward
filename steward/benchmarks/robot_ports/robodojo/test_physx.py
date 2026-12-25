@@ -41,6 +41,13 @@ def exercise(backend, rig, positions, out):
     assert app.is_running()
     stage = app.context.get_stage()
     assert stage.GetPrimAtPath("/World/block_0/visual").GetTypeName() == "Mesh"
+    assert stage.GetPrimAtPath("/World/camera_stand").IsDefined()
+    meshes = backend.engine.view.meshes
+    assert any(key.startswith("camera_stand#") for key in meshes)
+    for side in "LR":
+        assert meshes[side+"_link5"].metallic > .7
+        assert max(meshes[side+"_link5"].color) < .25
+        assert min(meshes[side+"_camera"].color) > .85
     port = Port(backend, rig.profile, out, "stack_blocks", 0, 0)
     q = rig.arm["home"].copy()
     orientation = np.array([[0, -1, 0], [0, 0, 1], [-1, 0, 0]])
@@ -61,6 +68,10 @@ def exercise(backend, rig, positions, out):
             rgb, depth = port.frame(key)
             assert depth.shape == (480, 640) and rgb.shape == (480, 640, 3)
             assert rgb.std() > 0 and depth.any()
+            if label == "start":
+                # The camera casing must not obstruct its own optical center.
+                assert depth[240, 320] > 50
+                assert (rgb >= 252).mean() < .01
             record["cameras"][key] = dict(seconds=time.monotonic()-start, valid=float((depth > 0).mean()))
             Image.fromarray(rgb).save(out/f"{label}_{key}.png")
             Image.fromarray(depth).save(out/f"{label}_{key}_mm.png")

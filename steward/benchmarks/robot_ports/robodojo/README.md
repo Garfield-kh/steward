@@ -57,7 +57,14 @@ Open `index.html` in each output directory for full-size views and depth maps. S
 |---|---|---|
 | ![classify_objects_by_language](examples/classify_objects_by_language.png) | ![pick_from_conveyor_by_image](examples/pick_from_conveyor_by_image.png) | ![stack_bowls_random](examples/stack_bowls_random.png) |
 
-Select `--bench-set backend=cpu-usd` on the registered benchmark. The preview records each camera's first uncached RGB and millimeter depth, then sends one action. Head capture includes the shared shadow pass. Image encoding and scene loading are separate. X5 wrist mounts now use the upstream intrinsic XYZ convention. V0 used the earlier orientation.
+To launch through Steward, register the compiled directory with `--extensions` in a fresh manifest. The port runs in an isolated environment. Keep both the registered virtual environment and build directory.
+
+```sh
+python "$port/install.py" --root "$build/bench" --assets "$ROBODOJO_ASSETS" --extensions "$build"
+python -m steward.cli --root "$build/runs" up --scenario bench:robodojo --bench-root "$build/bench" --bench-mode smoke --bench-set backend=cpu-usd
+```
+
+The preview records each camera's first uncached RGB and millimeter depth, then sends one action. Head capture includes the shared shadow pass. Image encoding and scene loading are separate. X5 wrist mounts now use the upstream intrinsic XYZ convention. V0 used the earlier orientation.
 
 The CPU rasterizer samples USD base colors, material subsets and a dome map with one shadow map. Procedural MDL, glass and secondary lighting are approximations. The renderer uses body transforms for rigid objects and joint offsets for buttons and lids. The garment follows its root without cloth deformation and simulated liquid beads have no rendered surface. Image cues can differ from the color-coded CPU tasks. These observations and rewards are for development.
 
@@ -73,7 +80,7 @@ git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
 python -m pytest -q "$port/test_physx.py"
 ```
 
-Run the pilot test in a separate process. It uses known initial positions to pick and stack three blocks with joint commands. The SDK cooks a single convex hull for X5 link 3 and uses simplified contact materials. Passing the test confirms a scripted trajectory only. No CPU route establishes native image equivalence or benchmark success.
+For CLI use with `isaac-cpu`, register a new manifest with both `--extensions "$build" --isaac-source "$STEWARD_ISAAC51_SOURCE"` and select `--bench-set backend=isaac-cpu`. Run the pilot test in a separate process. It uses known initial positions to pick and stack three blocks with joint commands. The SDK cooks a single convex hull for X5 link 3 and uses simplified contact materials. Passing the test confirms a scripted trajectory only. No CPU route establishes native image equivalence or benchmark success.
 
 ## Action and result semantics
 

@@ -57,7 +57,14 @@ python "$port/preview_usd.py" all --assets "$ROBODOJO_ASSETS" --out "$build/gall
 |---|---|---|
 | ![classify_objects_by_language](examples/classify_objects_by_language.png) | ![pick_from_conveyor_by_image](examples/pick_from_conveyor_by_image.png) | ![stack_bowls_random](examples/stack_bowls_random.png) |
 
-启动已注册的场景时加上 `--bench-set backend=cpu-usd`。预览脚本逐相机记录首次无缓存的 RGB 和毫米深度图，再发送一个动作。头部相机计时包含共用的阴影计算，场景加载和图像编码单独计算。X5 腕部相机已改用上游的内禀 XYZ 旋转约定，V0 报告使用的是旧朝向。
+通过 Steward 启动时，用 `--extensions` 将编译目录写入新的场景清单。端口在独立环境运行，保留注册时的虚拟环境和编译目录。
+
+```sh
+python "$port/install.py" --root "$build/bench" --assets "$ROBODOJO_ASSETS" --extensions "$build"
+python -m steward.cli --root "$build/runs" up --scenario bench:robodojo --bench-root "$build/bench" --bench-mode smoke --bench-set backend=cpu-usd
+```
+
+预览脚本逐相机记录首次无缓存的 RGB 和毫米深度图，再发送一个动作。头部相机计时包含共用的阴影计算，场景加载和图像编码单独计算。X5 腕部相机已改用上游的内禀 XYZ 旋转约定，V0 报告使用的是旧朝向。
 
 CPU 光栅器读取 USD 基色、面组材质和环境贴图，通过一张阴影图近似照明。程序化 MDL、玻璃和间接光仍有差异。刚体跟随仿真位姿，按钮和盖子跟随关节偏移。衣物跟随根节点移动，暂不显示布料形变，液体粒子尚未渲染成液面。部分视觉线索与使用颜色编码的 CPU 任务不同。图像和奖励仅用于开发验证。
 
@@ -73,7 +80,7 @@ git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
 python -m pytest -q "$port/test_physx.py"
 ```
 
-请在独立进程运行堆叠测试。测试利用已知初始位置发送关节指令，抓取并堆叠三个积木。X5 第三连杆用单个凸包近似，接触材料有所简化。通过只代表这条脚本轨迹可执行，不能据此判断与原生渲染的一致性或基准成功率。
+通过 CLI 运行 `isaac-cpu` 时，注册新清单并同时指定 `--extensions "$build" --isaac-source "$STEWARD_ISAAC51_SOURCE"`，选择 `--bench-set backend=isaac-cpu`。请在独立进程运行堆叠测试。测试利用已知初始位置发送关节指令，抓取并堆叠三个积木。X5 第三连杆用单个凸包近似，接触材料有所简化。通过只代表这条脚本轨迹可执行，不能据此判断与原生渲染的一致性或基准成功率。
 
 ## 动作与结果
 

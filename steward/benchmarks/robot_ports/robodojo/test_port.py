@@ -206,3 +206,38 @@ def test_x5_profile_matches_upstream_inputs():
 
     profile = Path(__file__).resolve().parents[3] / "embodiments/generated/robodojo-arx-x5.yaml"
     assert generate(Path(os.environ["ROBODOJO_SOURCE"]), Path(os.environ["ROBODOJO_ASSETS"])) == json.loads(profile.read_bytes())
+
+
+@pytest.mark.parametrize(("backend", "renderer"), [
+    ("cpu", "mujoco-cpu"),
+    ("cpu-usd", "mujoco-cpu-usd-tex-lit"),
+    ("physx", "physx-cpu-steward-tex-lit"),
+    ("isaac-cpu", "physx-cpu-steward-tex-lit"),
+    ("isaac", "isaac-rtx"),
+])
+def test_benchmark_launches_with_registered_extensions_and_matching_renderer(tmp_path, monkeypatch, backend, renderer):
+    from install import install
+    from steward import benchmark
+
+    extensions = tmp_path / "cpu {build}"
+    extensions.mkdir()
+    install(tmp_path, assets=extensions, extensions=extensions, isaac_source=tmp_path)
+    root, scenes, _ = benchmark._catalog(SimpleNamespace(bench_root=tmp_path, split=None))
+    spec = scenes["robodojo"]
+    result = {"mode": "smoke", "params": dict(spec["params"], backend=backend)}
+
+    class LaunchRecorded(Exception):
+        pass
+
+    def record(command, cwd, env, log):
+        assert command[command.index("--backend")+1] == backend
+        assert command[command.index("--assets")+1] == str(extensions.resolve())
+        assert env["PYTHONPATH"] == str(extensions.resolve())
+        assert env["STEWARD_ISAAC51_SOURCE"] == str(tmp_path.resolve())
+        assert result["renderer"] == env["STEWARD_BENCH_RENDERER"] == renderer
+        raise LaunchRecorded
+
+    monkeypatch.setattr(benchmark, "_adapter", record)
+    monkeypatch.setattr(benchmark, "_free_port", lambda: 12345)
+    with pytest.raises(LaunchRecorded):
+        benchmark._episode(SimpleNamespace(bench_timeout=30), root, spec, tmp_path, result)

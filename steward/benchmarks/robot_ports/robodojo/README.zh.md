@@ -30,18 +30,32 @@ python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-ro
 
 ## CPU 纹理渲染
 
-在 Linux 上使用完整的固定版本资产，包括房间、HDR、材质和物体压缩包。准备 C++17 编译器、Python 头文件和提供 pybind11 头文件的 PyTorch。在前述 CPU 环境的 `steward/` 目录中执行以下命令。
+从仓库的 `steward/` 目录运行。Linux 需要 Python 3.11、开发头文件、venv 和支持 C++17 的 g++。直接挂载上文的官方 `Assets`，或用 Hugging Face CLI 单独下载资产目录，保留文件结构。以下预览无需安装 Isaac Sim、PyTorch 或 RTX 驱动。把示例路径换成实际资产根目录。
+
+```sh
+hf download RoboDojo-Benchmark/RoboDojo --repo-type dataset --revision 7289160159f99f9a65d3dc56921b053e14676326 --include 'Assets/*' --local-dir ./dojo-data
+```
 
 ```sh
 port="$PWD/benchmarks/robot_ports/robodojo"
 build=$(mktemp -d)
-python -m pip install usd-core==26.11 opencv-python-headless
+python3.11 -m venv "$build/venv"
+. "$build/venv/bin/activate"
+python -m pip install -r "$port/requirements-cpu-usd.txt"
 bash "$port/build_raster.sh" "$build"
-export PYTHONPATH="$build:$PWD/src:$PYTHONPATH"
-export ROBODOJO_ASSETS=/path/to/Assets
-python "$port/preview_usd.py" classify_objects_by_language --assets "$ROBODOJO_ASSETS" --out "$build/preview" --wrists
+export PYTHONPATH="$build:$PWD/src"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PXR_WORK_THREAD_LIMIT=2
+export ROBODOJO_ASSETS="$PWD/dojo-data/Assets"
 python -m pytest -q "$port/test_raster.py"
+python "$port/preview_usd.py" classify_objects_by_language --assets "$ROBODOJO_ASSETS" --out "$build/preview" --wrists
+python "$port/preview_usd.py" all --assets "$ROBODOJO_ASSETS" --out "$build/gallery" --wrists --jobs 4
 ```
+
+打开输出目录的 `index.html` 查看图册、原图和深度图，查看 `timings.csv` 对比加载与渲染耗时。每次选择空目录。默认只采集头部，`--wrists` 增加两路腕部。内存有限时省略 `--jobs 4` 串行运行。以下是 910B 的实测样例，种子和布局均为 0。[54 个配置的计时记录](cpu-render-times.csv)每项只采集一次三路首帧，不衡量任务成功率。
+
+| [`classify_objects_by_language`](examples/classify_objects_by_language.png) | [`pick_from_conveyor_by_image`](examples/pick_from_conveyor_by_image.png) | [`stack_bowls_random`](examples/stack_bowls_random.png) |
+|---|---|---|
+| ![classify_objects_by_language](examples/classify_objects_by_language.png) | ![pick_from_conveyor_by_image](examples/pick_from_conveyor_by_image.png) | ![stack_bowls_random](examples/stack_bowls_random.png) |
 
 启动已注册的场景时加上 `--bench-set backend=cpu-usd`。预览脚本逐相机记录首次无缓存的 RGB 和毫米深度图，再发送一个动作。头部相机计时包含共用的阴影计算，场景加载和图像编码单独计算。X5 腕部相机已改用上游的内禀 XYZ 旋转约定，V0 报告使用的是旧朝向。
 
@@ -54,7 +68,7 @@ CPU 光栅器读取 USD 基色、面组材质和环境贴图，通过一张阴�
 ```sh
 bash "$port/build_physx.sh" "$build"
 export STEWARD_ISAAC51_SOURCE="$build/isaac51"
-git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
+GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
 git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
 python -m pytest -q "$port/test_physx.py"
 ```

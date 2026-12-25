@@ -14,7 +14,7 @@ cmake -S physx/compiler/public -B build -DPHYSX_ROOT_DIR="$PWD/physx" -DTARGET_B
     -DCMAKE_BUILD_TYPE=release -DPX_GENERATE_STATIC_LIBRARIES=ON -DPX_OUTPUT_LIB_DIR="$PWD/out" \
     -DPX_OUTPUT_BIN_DIR="$PWD/out" -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_CXX_FLAGS="-Wno-error"
 cmake --build build --parallel "${JOBS:-4}" --target PhysX PhysXExtensions PhysXCooking
-headers=$(python -c 'import torch, pathlib; print(pathlib.Path(torch.__file__).parent / "include")')
+headers=$(python -c 'import pybind11; print(pybind11.get_include())')
 inc=$(python -c 'import sysconfig; print(sysconfig.get_paths()["include"])')
 ext=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
 g++ -std=c++17 -shared -O2 -fvisibility=hidden -fPIC -DNDEBUG -DPX_PHYSX_STATIC_LIB \

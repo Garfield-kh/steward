@@ -30,18 +30,32 @@ See the V0 CPU report and reproduction steps ([English](REPORT.md) | [中文](RE
 
 ## Textured CPU views
 
-On Linux, use the complete pinned assets including room layers, HDR, materials and object archives. Install a C++17 compiler, Python headers and PyTorch for its pybind11 headers. Run from `steward/` in the CPU environment above.
+Run from `steward/` on Linux with Python 3.11, development headers, venv and g++ supporting C++17. Mount the pinned `Assets` directory above or fetch just that tree using the Hugging Face CLI. Keep its directory structure. The preview runs without Isaac Sim, PyTorch or an RTX driver. Replace the example asset root with your path.
+
+```sh
+hf download RoboDojo-Benchmark/RoboDojo --repo-type dataset --revision 7289160159f99f9a65d3dc56921b053e14676326 --include 'Assets/*' --local-dir ./dojo-data
+```
 
 ```sh
 port="$PWD/benchmarks/robot_ports/robodojo"
 build=$(mktemp -d)
-python -m pip install usd-core==26.11 opencv-python-headless
+python3.11 -m venv "$build/venv"
+. "$build/venv/bin/activate"
+python -m pip install -r "$port/requirements-cpu-usd.txt"
 bash "$port/build_raster.sh" "$build"
-export PYTHONPATH="$build:$PWD/src:$PYTHONPATH"
-export ROBODOJO_ASSETS=/path/to/Assets
-python "$port/preview_usd.py" classify_objects_by_language --assets "$ROBODOJO_ASSETS" --out "$build/preview" --wrists
+export PYTHONPATH="$build:$PWD/src"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PXR_WORK_THREAD_LIMIT=2
+export ROBODOJO_ASSETS="$PWD/dojo-data/Assets"
 python -m pytest -q "$port/test_raster.py"
+python "$port/preview_usd.py" classify_objects_by_language --assets "$ROBODOJO_ASSETS" --out "$build/preview" --wrists
+python "$port/preview_usd.py" all --assets "$ROBODOJO_ASSETS" --out "$build/gallery" --wrists --jobs 4
 ```
+
+Open `index.html` in each output directory for full-size views and depth maps. See `timings.csv` for loading and render latency. Use a new or empty output directory each time. Capture defaults to the head camera. Add `--wrists` for both wrists. Omit `--jobs 4` to reduce memory use by running serially. The examples below use seed 0 and layout 0 on a 910B host. [Timings for 54 configurations](cpu-render-times.csv) measure one set of three initial views per configuration. They do not measure task success.
+
+| [`classify_objects_by_language`](examples/classify_objects_by_language.png) | [`pick_from_conveyor_by_image`](examples/pick_from_conveyor_by_image.png) | [`stack_bowls_random`](examples/stack_bowls_random.png) |
+|---|---|---|
+| ![classify_objects_by_language](examples/classify_objects_by_language.png) | ![pick_from_conveyor_by_image](examples/pick_from_conveyor_by_image.png) | ![stack_bowls_random](examples/stack_bowls_random.png) |
 
 Select `--bench-set backend=cpu-usd` on the registered benchmark. The preview records each camera's first uncached RGB and millimeter depth, then sends one action. Head capture includes the shared shadow pass. Image encoding and scene loading are separate. X5 wrist mounts now use the upstream intrinsic XYZ convention. V0 used the earlier orientation.
 
@@ -54,7 +68,7 @@ Use CMake and the standalone PhysX SDK for `--bench-set backend=physx`. For `--b
 ```sh
 bash "$port/build_physx.sh" "$build"
 export STEWARD_ISAAC51_SOURCE="$build/isaac51"
-git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
+GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch v5.1.0 https://github.com/isaac-sim/IsaacSim.git "$STEWARD_ISAAC51_SOURCE"
 git -C "$STEWARD_ISAAC51_SOURCE" apply "$port/isaac51_cpu.patch"
 python -m pytest -q "$port/test_physx.py"
 ```

@@ -22,18 +22,25 @@ class View:
             self.m, segmentation, self.fusion, lookup, shadows=shadows
         )
         self.mat = Materials(pages, slots, palette, ids, mip=self.fusion)
+        self.lamp, self.mat.shadow_share, self.mat.light_gain, self.mat.fills = lamp_cam(self.m, w.data, 256)
         if self.fusion:
             from .layers import Layers
 
             self.layers = Layers(
-                self.m, w.data, self.robot + self.room, lookup, cams, size * ss, segmentation
+                self.m,
+                w.data,
+                self.robot + self.room,
+                lookup,
+                cams,
+                size * ss,
+                segmentation,
+                studio=self.mat.fills is not None,
             )
             self.render = self.layers.main
             self.robot = self.room = None
         else:
             self.render = Renderer(size * ss)
         self.light = Renderer(256) if shadows else None
-        self.lamp, self.mat.shadow_share, self.mat.light_gain = lamp_cam(self.m, w.data, 256)
         self.mat.sky = unit((self.lamp[0, 3:6] * -0.84 - self.lamp[0, 9:12] * 0.54).view(1, 3, 1, 1))
         self.stream = torch.npu.current_stream()
         self.static = None

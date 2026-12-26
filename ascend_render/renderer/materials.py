@@ -129,6 +129,7 @@ def ambient(z):
 
 class Materials:
     def __init__(self, pages, texmap, palette, ids=None, mip=False):
+        self.fills = None
         self.shadow_share = self.light_gain = 1.0
         self.palette = palette
         # One lookup for the visible surface, sharing roughness, metallic and UV mode.
@@ -237,6 +238,7 @@ class Materials:
             rgb,
             cam,
             self.sky,
+            self.fills,
             z.shape[-1] ** 2,
             z.numel(),
             self.shadow_share,
@@ -251,12 +253,26 @@ def lamp_cam(m, d, size):
     # A scene may provide a fixed key light instead of inferring it from a camera pair.
     key = next((i for i in range(m.nlight) if m.light(i).name == "ascend_key"), None)
     share = gain = 1.0
+    fills = None
     if key is not None:
         # The ambient part of the authored light is not occluded by the shadow map.
         direct = float(m.light_diffuse[key].sum())
         fill = float(m.light_ambient[key].sum())
         gain = (direct + fill) / 3.0
         share = direct / max(direct + fill, 1e-8)
+        # Only explicitly paired, fixed fill lights and a horizontal, world-aligned
+        # worktop opt in. Pack two (xyz, gain) lights, top center and half-extents in cm.
+        lights = {m.light(i).name: i for i in range(m.nlight)}
+        pair = [lights.get("ascend_fill_" + s) for s in ("left", "right")]
+        table = next((g for g in range(m.ngeom) if m.geom(g).name == "ascend_worktop"), None)
+        if None not in pair and table is not None:
+            target = d.geom_xpos[table] * [-100, 100, 100]
+            target[2] += 100 * m.geom_size[table, 2]
+            width = 200 * max(m.geom_size[table, :2]) + 20
+            pos = d.light_xpos[pair] * [-100, 100, 100]
+            fills = vec(
+                np.r_[np.c_[pos, m.light_diffuse[pair].mean(1)].ravel(), target, 100 * m.geom_size[table, :2]]
+            )
         c = d.light_xpos[key] * [-100, 100, 100]
         f = d.light_xdir[key] * [-1, 1, 1]
     else:
@@ -273,7 +289,9 @@ def lamp_cam(m, d, size):
     up = [0, 0, 1] if abs(f[2]) < 0.99999 else [0, 1, 0]
     r = np.cross(up, f)
     r /= np.linalg.norm(r)
-    return vec(np.r_[c, r, np.cross(f, r), f, 0.50 * size][None]), share, gain
+    # Narrow the distant key's field to the worktop plus a 10 cm margin.
+    focal = size * np.linalg.norm(c - target) / width if fills is not None else size * 0.50
+    return vec(np.r_[c, r, np.cross(f, r), f, focal][None]), share, gain, fills
 
 
 @triton.jit
@@ -328,6 +346,7 @@ def _brdf(
     OUT,
     CAM,
     SKY,
+    FILLS,
     AREA: tl.constexpr,
     PIX: tl.constexpr,
     SHADOW_SHARE: tl.constexpr,
@@ -349,6 +368,24 @@ def _brdf(
     vx = tl.load(V + j)
     vy = tl.load(V + j + AREA)
     vz = tl.load(V + j + 2 * AREA)
+    if FILLS is not None:
+        x = -tl.load(CAM + 9)
+        y = -tl.load(CAM + 10)
+        z = -tl.load(CAM + 11)
+        bounce = tl.full((256,), 0.0, tl.float32)
+        for offset in tl.static_range(0, 8, 4):
+            dx = tl.load(FILLS + offset) - tl.load(P + j)
+            dy = tl.load(FILLS + offset + 1) - tl.load(P + j + AREA)
+            dz = tl.load(FILLS + offset + 2) - tl.load(P + j + 2 * AREA)
+            d2 = tl.maximum(100.0, dx * dx + dy * dy + dz * dz)
+            cos = tl.maximum(0.0, nx * dx + ny * dy + nz * dz) / tl.sqrt(d2)
+            bounce += tl.load(FILLS + offset + 3) * cos * (4300.0 / d2)
+        # White work surfaces return light to nearby upright faces.
+        edge_x = tl.load(FILLS + 11) - tl.abs(tl.load(P + j) - tl.load(FILLS + 8))
+        edge_y = tl.load(FILLS + 12) - tl.abs(tl.load(P + j + AREA) - tl.load(FILLS + 9))
+        cover = tl.minimum(1.0, tl.maximum(0.0, tl.minimum(edge_x, edge_y) / 8.0))
+        height = tl.abs(tl.load(P + j + 2 * AREA) - tl.load(FILLS + 10))
+        bounce += 0.20 * cover * (1.0 - tl.abs(nz)) * tl.maximum(0.0, 1.0 - height / 24.0)
     nv = tl.minimum(1.0, tl.maximum(0.01, nx * vx + ny * vy + nz * vz))
     nl = tl.minimum(1.0, tl.maximum(0.0, nx * x + ny * y + nz * z))
     vh = tl.sqrt(tl.maximum(0.00001, 0.5 + 0.5 * (vx * x + vy * y + vz * z)))
@@ -361,6 +398,10 @@ def _brdf(
     else:
         dist = tl.load(DIST + i)
         bias = 1.25 + dist * (2.85 / 256.0) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(0.18, nl)
+        if FILLS is not None:
+            bias = 0.38 + dist / tl.load(CAM + 12) * tl.sqrt(tl.maximum(0.0, 1.0 - nl * nl)) / tl.maximum(
+                0.18, nl
+            )
         v = tl.full((256,), 0.0, tl.float32)
         fx = tl.load(FX + i)
         fy = tl.load(FY + i)
@@ -376,7 +417,7 @@ def _brdf(
             q = tl.minimum(1.0, tl.maximum(0.0, delta * 0.55 + 0.5))
             v += q * q * (3.0 - 2.0 * q) * wx * wy
         v = tl.where(dist < 0.0, 1.0, v)
-        if SHADOW_SHARE < 1.0:
+        if SHADOW_SHARE < 1.0 and FILLS is None:
             v = 1.0 - SHADOW_SHARE * (1.0 - v)
     k = (r + 1.0) * (r + 1.0) * 0.125
     a2 = r * r * r * r
@@ -399,10 +440,17 @@ def _brdf(
         direct = ((1.0 - m) * (1.0 - f) * b + ggx * f) * nl * v
         env = (f0 + (1.0 - f0) * grazing * grazing * grazing * grazing * grazing) * reflection
         fill = b * (1.0 - m) * (0.232 + 0.14 * nv + 0.115 * tl.maximum(nz, 0.0))
-        light = ao * (cool * (fill + env) + 0.94 * warm * direct)
-        if LIGHT_GAIN != 1.0:
-            light = light * LIGHT_GAIN
-        tl.store(
-            OUT + j + ch * AREA,
-            tl.minimum(1.0, tl.maximum(0.0, light / (1.0 + 0.195 * light + 0.105 * light * light))),
-        )
+        if FILLS is not None:
+            diffuse = b * (1.0 - m) * ((1.0 - SHADOW_SHARE) * LIGHT_GAIN + bounce)
+            key = ((1.0 - m) * b + 0.18 * ggx * f) * nl * v * SHADOW_SHARE * LIGHT_GAIN
+            light = ao * (diffuse + key + 0.22 * env)
+            light *= 1.035 if ch == 2 else 1.0
+            # Soft shoulder preserves detail on white plastic and the tabletop.
+            excess = tl.maximum(light - 0.84, 0.0)
+            mapped = tl.minimum(light, 0.84) + 0.16 * excess / (excess + 0.085)
+        else:
+            light = ao * (cool * (fill + env) + 0.94 * warm * direct)
+            if LIGHT_GAIN != 1.0:
+                light = light * LIGHT_GAIN
+            mapped = light / (1.0 + 0.195 * light + 0.105 * light * light)
+        tl.store(OUT + j + ch * AREA, tl.minimum(1.0, tl.maximum(0.0, mapped)))

@@ -49,16 +49,32 @@ def robotwin(root, source, episode):
     asset = sub(model, "asset")
     w = sub(model, "worldbody")
     sub(
-        w, "light", name="ascend_key", pos="0 -0.73 2.04", dir="0 0.5 -1", diffuse=".5 .5 .5", ambient="1 1 1"
+        w, "light", name="ascend_key", pos="0 -3 6.74", dir="0 0.5 -1", diffuse=".5 .5 .5", ambient=".5 .5 .5"
     )
-    sub(asset, "material", name="worktop", rgba="1 1 1 1", reflectance="0.24", roughness="0.52")
+    # Clean recording: neutral ambient, a directional key and two point lights.
+    for side, x in (("left", -1), ("right", 1)):
+        sub(w, "light", name="ascend_fill_" + side, pos=vec([x, 0, 1.8]), diffuse="1 1 1")
+    sub(asset, "material", name="worktop", rgba="1 1 1 1", reflectance="0.068", roughness="0.16")
 
     def box(parent, pos, size, color):
         sub(parent, "geom", type="box", pos=vec(pos), size=vec(size), rgba=vec([*color, 1]), group="1")
 
-    sub(w, "geom", type="box", pos="0 0 .715", size=".6 .35 .025", material="worktop", group="1")
-    box(w, [0, 1, 1.5], [3, 0.6, 1.5], [0.97, 0.97, 1])
+    sub(
+        w,
+        "geom",
+        name="ascend_worktop",
+        type="box",
+        pos="0 0 .715",
+        size=".6 .35 .025",
+        material="worktop",
+        group="1",
+    )
+    box(w, [0, 1, 1.5], [3, 0.6, 1.5], [0.945, 0.945, 0.977])
     box(w, [0, 0, -0.02], [3, 3, 0.02], [0.65, 0.65, 0.65])
+    # Housing and post of the overhead sensor. They cast a shadow onto the worktop.
+    box(w, [0, -0.418, 1.406], [0.046, 0.019, 0.013], [0.24, 0.24, 0.26])
+    box(w, [0, -0.447, 1.387], [0.032, 0.024, 0.009], [0.25, 0.25, 0.26])
+    box(w, [0, -0.459, 1.135], [0.010, 0.010, 0.253], [0.34, 0.34, 0.36])
     # Share the source visual meshes between the two working arms.
     shapes = {}
 
@@ -88,6 +104,9 @@ def robotwin(root, source, episode):
                 # Keep some diffuse return under the renderer's square transfer function.
                 if max(color[:3]) < 0.03:
                     color = [0.115, 0.116, 0.13] if max(color[:3]) else [0.045, 0.046, 0.06]
+                # Match the stored JPEG channel order for painted parts.
+                if max(color[:3]) - min(color[:3]) > 0.1:
+                    color = color[2::-1]
                 sub(asset, "mesh", name=name, file=name + ".obj", inertia="shell")
                 sub(
                     asset,
@@ -105,6 +124,7 @@ def robotwin(root, source, episode):
     if controls.shape != (479, 14):
         f.close()
         raise ValueError("Expected blocks_ranking_rgb, aloha-agilex_clean_50, episode0 (479 steps)")
+    half = 0.017
     cols = []
     base = sub(w, "body", name="footprint", pos="0 -0.65 0", quat=".70710678 0 0 .70710678")
     for side, off in [("fl", 0), ("fr", 7)]:
@@ -127,22 +147,34 @@ def robotwin(root, source, episode):
                 cols.append(
                     controls[:, off + k - 1]
                     if k <= 6
-                    else np.maximum(0.018, controls[:, off + 6] * 0.055 - 0.01)
+                    else np.maximum(half, controls[:, off + 6] * 0.055 - 0.01)
                 )
             visual = u.find("link[@name='" + link + "']/visual")
             key = visual.find("geometry/mesh").get("filename").split("/")[-1]
             for name in meshes(key):
                 sub(b, "geom", type="mesh", mesh=name, group="1", material=name)
-    # Table and wall follow _base_task.py. The clean recording supplies no object poses.
-    # Approximate a carried block by the end effector displacement between gripper events.
-    for name, side, a, b, color in [
-        ("red", "left", 376, 450, [1, 0, 0]),
-        ("green", "right", 222, 290, [0, 1, 0]),
-        ("blue", "left", 60, 130, [0, 0, 1]),
+        # Wrist camera housing, behind the calibrated optical center.
+        sub(
+            bodies[side + "_link6"],
+            "geom",
+            type="box",
+            pos=".055 0 .071",
+            euler="0 .4 0",
+            size=".012 .045 .012",
+            rgba=".34 .34 .36 1",
+            group="1",
+        )
+    # Episode 0 has no object poses. Estimate the grip offsets along the fingers
+    # from the three wrist views during transport, in the tool frame (metres).
+    rest = 0.74 + half
+    for name, side, a, b, grip, color in [
+        ("red", "left", 376, 450, -0.002, [1, 0, 0]),
+        ("green", "right", 222, 290, 0.001, [0, 1, 0]),
+        ("blue", "left", 60, 130, 0.008, [0, 0, 1]),
     ]:
         obj = sub(w, "body", name=name)
         sub(obj, "freejoint")
-        box(obj, [0] * 3, [0.018] * 3, color)
+        box(obj, [0] * 3, [half] * 3, color)
         tcp = f["endpose/" + side + "_endpose"][:]
         # Offset the tool origin to the middle of the fingers along local X.
         pose = tcp[np.clip(np.arange(len(tcp)), a, b)]
@@ -150,13 +182,22 @@ def robotwin(root, source, episode):
         axis = np.column_stack(
             (1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy + qw * qz), 2 * (qx * qz - qw * qy))
         )
-        xyz = pose[:, :3] + axis * 0.143
-        xyz[:, 2] = np.maximum(0.758, xyz[:, 2])
-        xyz[: a + 1, 2] = xyz[b:, 2] = 0.758
+        lateral = np.column_stack(
+            (2 * (qx * qz + qw * qy), 2 * (qy * qz - qw * qx), 1 - 2 * (qx * qx + qy * qy))
+        )
+        xyz = pose[:, :3] + axis * 0.139 + lateral * grip
+        xyz[:, 2] = np.maximum(rest, xyz[:, 2])
+        xyz[: a + 1, 2] = rest
+        # Allow two frames for the jaws to open before the block drops.
+        t = np.maximum(0, np.arange(len(xyz) - b) - 2) * 0.05
+        xyz[b:, 2] = np.maximum(rest, xyz[b, 2] - 4.905 * t**2)
         cols.extend(xyz.T)
-        # The two horizontal axes are interchangeable on a cube.
+        # Keep the rigid grasp in flight and level the resting faces.
+        quat = pose[:, 3:].copy()
         yaw = np.arctan2(1 - 2 * (qx * qx + qz * qz), 2 * (qx * qy - qw * qz))
-        cols.extend([np.cos(yaw / 2), np.zeros(len(tcp)), np.zeros(len(tcp)), np.sin(yaw / 2)])
+        flat = xyz[:, 2] <= rest
+        quat[flat] = np.column_stack([np.cos(yaw / 2), np.zeros((len(yaw), 2)), np.sin(yaw / 2)])[flat]
+        cols.extend(quat.T)
     cams = []
     sizes = set()
     for name, link in zip(

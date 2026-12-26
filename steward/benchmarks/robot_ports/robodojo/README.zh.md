@@ -86,7 +86,7 @@ python -m pytest -q "$port/test_physx.py" --basetemp="$(mktemp -d "$build/stack-
 
 ## 动作与结果
 
-固定坐标系的 +X 向右，+Y 向前，+Z 向上。每个路点对应一次 25 Hz 动作，双臂各有六个关节目标（弧度）和一个归一化夹爪开度。未指定的目标保持不变。路点支持 `tcp_left`、`tcp_right`、`gripper_left`、`gripper_right` 和关节映射。以下 HTTP 命令移动左肩并闭合右夹爪。
+固定坐标系的 +X 向右，+Y 向前，+Z 向上。每个路点对应一次 25 Hz 动作，双臂各有六个关节目标（弧度）和一个归一化夹爪开度。未指定的目标保持不变。同步双臂命令请省略 `ticks`。Bridge 和 Lite 由端口推进仿真时钟。路点支持 `tcp_left`、`tcp_right`、`gripper_left`、`gripper_right` 和关节映射。以下 HTTP 命令移动左肩并闭合右夹爪。
 
 ```json
 {"joints":{"L_joint1":0.15},"gripper":{"R":"close"}}

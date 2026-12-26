@@ -86,7 +86,7 @@ For CLI use with `isaac-cpu`, register a new manifest with both `--extensions "$
 
 ## Action and result semantics
 
-The fixed frame has +X right, +Y forward, +Z up. Each waypoint issues one 25 Hz action with six joint targets in radians per arm and a normalized opening per gripper. Targets remain latched when omitted. Use `tcp_left`, `tcp_right`, `gripper_left`, `gripper_right`, or a joint map. The HTTP command below closes the right gripper while moving the left shoulder.
+The fixed frame has +X right, +Y forward, +Z up. Each waypoint issues one 25 Hz action with six joint targets in radians per arm and a normalized opening per gripper. Targets remain latched when omitted. Omit `ticks` for synchronous dual-arm commands. Bridge and Lite let the port advance the simulation. Use `tcp_left`, `tcp_right`, `gripper_left`, `gripper_right`, or a joint map. The HTTP command below closes the right gripper while moving the left shoulder.
 
 ```json
 {"joints":{"L_joint1":0.15},"gripper":{"R":"close"}}

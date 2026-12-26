@@ -211,6 +211,8 @@ class LiteMotion:
                 for offset in range(0, total, 4):
                     if rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
+                    remaining = total - offset
+                    count = min(4, remaining)
                     ev = dict(job=job["id"], skill=job["skill"], phase=job["skill"], waypoint=i,
                               stage="tracking" if offset else "before_command",
                               base_motion="possible" if rt.robot.group == "robocasa" else "fixed",
@@ -227,7 +229,6 @@ class LiteMotion:
                             raise ValueError("Robot port declined command")
                         intended = cmd
                         sent += 1
-                    count = min(4, total-offset)
                     if rt.robot.group not in DUAL_ARM:
                         call("POST", rt.link.url + "/clock/wait", dict(seconds=.05*count,timeoutS=70),timeout=90)
                     ticks += count

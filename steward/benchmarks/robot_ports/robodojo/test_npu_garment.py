@@ -209,3 +209,33 @@ def test_finger_reflections_use_nearby_fabric_and_leave_other_surfaces_alone():
     assert (near[:, 1:3, 2] > far[:, 1:3, 2]).all()
     with pytest.raises(ValueError, match="FP32"):
         light.update(torch.zeros(3, 3, dtype=torch.float16))
+
+
+def test_arm_housing_reflects_table_and_moving_fabric_without_relighting_fingers():
+    mesh = SimpleNamespace(texture=np.full((1, 1, 3), [125, 190, 254], np.uint8),
+                           vertices=np.array([[0., 0., .77]]))
+    dark = SimpleNamespace(color=(.168,)*3)
+    white = SimpleNamespace(color=(.8,)*3)
+    light = GarmentReflection(dict(target=mesh, R_link6=dark, L_link7=dark, R_link3=white, table=dark), "cpu")
+    table = torch.eye(4)
+    table[:3, 3] = torch.tensor([0., -.05, .74])
+    wood = torch.tensor([.2, .09, .07])
+    owner = torch.tensor([[1, 1, 1, 1, 2, 3, 4, 0]], dtype=torch.int32)
+    pos = torch.zeros((1, 8, 3))
+    pos[..., 2] = 1.
+    pos[0, 1, 0], pos[0, 2, 0] = .5, .8
+    ray = torch.zeros_like(pos)
+    ray[..., 2] = -1.
+    ray[0, 3, 2] = 1.
+    base = torch.full_like(pos, .005)
+    args = (owner, pos, ray, base, torch.full_like(pos, .024), torch.full_like(pos[..., :1], .8),
+            table, torch.tensor([.7, .55, .025]), wood)
+    result = light.shade_arms(*args)
+    torch.testing.assert_close(result[:, 4:], base[:, 4:])
+    torch.testing.assert_close(result[:, 2:4], 2*base[:, 2:4])
+    torch.testing.assert_close(result[:, 1], 2*wood*base[:, 1])
+    assert result[0, 0, 2] > result[0, 0, 0]
+    light.update(torch.tensor([[.5, 0., .77]]))
+    shifted = light.shade_arms(*args)
+    torch.testing.assert_close(shifted[:, 0], 2*wood*base[:, 0])
+    torch.testing.assert_close(shifted[:, 1], result[:, 0])

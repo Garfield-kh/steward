@@ -75,6 +75,22 @@ def inputs():
                 Table=dict(default_ori=[1., 0., 0., 0.], default_pos=[0., 0., .715], scale=[1., 1., .1]))
 
 
+def test_spring_damping_scales_with_compliance_and_preserves_bulk_drag():
+    layout = inputs()
+    physics = layout["Garment"]["Top_Long"][0]["physics"]
+    garment = physics["garment_config"]
+    params = coefficients(layout)
+    assert params[3] == pytest.approx(np.exp(-.002*.05))
+    np.testing.assert_allclose(params[23:25], [.00005, 1.])
+    garment["spring_damping"] = 0.
+    undamped = coefficients(layout)
+    np.testing.assert_array_equal(undamped[:23], params[:23])
+    np.testing.assert_array_equal(undamped[23:25], [0., 0.])
+    garment["spring_damping"] = -1.
+    with pytest.raises(ValueError, match="damping"):
+        coefficients(layout)
+
+
 def test_layout_sets_contact_gap_gravity_and_compliance():
     layout = inputs()
     params = coefficients(layout)
@@ -124,7 +140,7 @@ def test_x5_rejects_a_half_precision_trace_before_launch():
     world.model = torch.zeros(1408, dtype=torch.float32)
     world.state = torch.zeros(416, dtype=torch.float32)
     world.trace = torch.zeros((4, 2, 16), dtype=torch.float16)
-    world.cloth = SimpleNamespace(feedback=torch.zeros(40, 16), params=torch.zeros(23))
+    world.cloth = SimpleNamespace(feedback=torch.zeros(40, 16), params=torch.zeros(25))
     with pytest.raises(RuntimeError, match="float32 dynamics buffers"):
         world.step(np.zeros(16))
 
@@ -167,7 +183,7 @@ def test_free_fall_uses_gravity_and_a_missed_grasp_stays_empty():
         for _ in range(20):
             v -= 19.62*.002
             z += v*.002
-            v *= np.exp(-.002*2.55)
+            v *= np.exp(-.002*.05)
         np.testing.assert_allclose(cloth.vertices[:, 2], z, atol=1.e-5)
         cloth.settle()
         np.testing.assert_allclose(cloth.vertices[:, 2], .769, atol=1.e-5)

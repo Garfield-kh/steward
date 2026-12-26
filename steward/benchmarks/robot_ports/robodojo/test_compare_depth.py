@@ -93,3 +93,46 @@ def test_stack_scores_only_archived_transforms_even_when_extra_joints_are_presen
         augmented = tmp_path/"poses.npz"
         np.savez(augmented, **data, joints=np.ones((stack.STEPS, 16)))
     assert set(stack_motion(augmented)) == {"frames", "names", "cameras"}
+
+
+def test_surface_uses_pixel_centers_and_table_relative_vertical_distances(tmp_path):
+    import hashlib
+    import json
+    from compare_depth import head_projection, surface_row
+
+    pytest.importorskip("cv2")
+    table = dict(default_pos=[0., 0., .73], scale=[1., 1., .04], default_ori=[1., 0., 0., 0.])
+    path = tmp_path/"layout.json"
+    path.write_text(json.dumps({"Table": table}))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    recorded = np.eye(4)
+    recorded[2, 3] = 1.5
+    poses = (recorded @ np.diag([1., -1., -1., 1.]))[None]
+    stream = dict(extrinsic_matrix=recorded[None], intrinsic_matrix=np.array(
+        [[288., 0., 320.], [0., 288., 240.], [0., 0., 1.]]))
+    projection = head_projection(stream, poses, path, digest)
+    # A tilted sensor distinguishes pixel centres from integer corners.
+    tilt = np.array([[1., 0., 0.], [0., .8, -.6], [0., .6, .8]])
+    tilted = poses.copy()
+    tilted[0, :3, :3] = tilt @ tilted[0, :3, :3]
+    second = dict(stream, extrinsic_matrix=tilted @ np.diag([1., -1., -1., 1.]))
+    _, rays = head_projection(second, tilted, path, digest)
+    assert rays[240, 320] == pytest.approx(-.8-.6*.5/288)
+    ref = np.full((480, 640), 700, np.uint16)
+    actual = np.full_like(ref, 710)
+    mask = np.zeros_like(ref, bool)
+    mask[100:120, 110:130] = True
+    actual[100] = 300
+    actual[102, 120] = 65535
+    ref[106, 111] = 0
+    row = surface_row(projection, ref, actual, mask, np.roll(mask, 2, axis=1))
+    assert row["pixels"] == 18*16-1
+    assert row["reference_p95_mm"] == 50 and row["simulated_p95_mm"] == 40
+    assert row["height_mae_mm"] == 10 and row["height_bias_mm"] == -10
+    with pytest.raises(ValueError, match="Insufficient"):
+        surface_row(projection, ref, actual, mask, ~mask)
+    with pytest.raises(ValueError, match="layout"):
+        head_projection(stream, poses, path, "stale")
+    poses[0, 0, 3] = .001
+    with pytest.raises(ValueError, match="aligned"):
+        head_projection(stream, poses, path, digest)

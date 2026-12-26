@@ -99,7 +99,9 @@ def coefficients(layout, pads=None):
         raise ValueError("Expected X5 cloth self-contact, 32 position iterations and a horizontal table")
     mass = garment["particle_mass"]
     floor = table["default_pos"][2] + table["scale"][2] / 2 + system["rest_offset"]
-    damping = np.exp(-DT * (material["damping"] + .25 * garment["spring_damping"]))
+    if garment["spring_damping"] < 0 or material["damping"] < 0:
+        raise ValueError("Expected nonnegative spring and particle damping")
+    damping = np.exp(-DT * material["damping"])
     # Equal masses, distance springs across adjacent triangles for bending and shear.
     force = 25.
     diameter = 2 * system["solid_rest_offset"]
@@ -121,6 +123,8 @@ def coefficients(layout, pads=None):
         material["friction"] * material["particle_friction_scale"], force * DT**2 / mass / (32 // SPLIT),
         mass / (garment["stretch_stiffness"] * DT**2), mass / (garment["bend_stiffness"] * DT**2),
         1.95, .48, system["rest_offset"], thickness_per_area, *pads, garment["bend_stiffness"],
+        garment["spring_damping"] / (DT * garment["stretch_stiffness"]),
+        garment["spring_damping"] / (DT * garment["bend_stiffness"]),
     ], dtype=np.float32)
     if not np.isfinite(values).all() or min(values[[4, 6, 8, 9, 10, 13]]) <= 0:
         raise ValueError("Invalid garment simulation parameters")
@@ -138,7 +142,7 @@ class NpuCloth:
             raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
         self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
         try:
-            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v5
+            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v6
         except AttributeError as exc:
             raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3

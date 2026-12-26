@@ -111,6 +111,9 @@ class GarmentReflection:
         mesh = meshes["target"]
         self.is_pad = torch.tensor([k in {'L_link7', 'L_link8', 'R_link7', 'R_link8'} for k in meshes],
                                    device=device, dtype=torch.float32)
+        arm = {"base_link", *(f"link{i}" for i in range(1, 7))}
+        dark = [k[:2] in ("L_", "R_") and k[2:] in arm and max(m.color) < .5 for k, m in meshes.items()]
+        self.dark_arm = torch.tensor(dark, dtype=torch.float32, device=device)
         # Rough interreflection uses the average albedo of the two-sided material.
         color = np.mean((mesh.texture.astype(np.float32) / 255.) ** 2.2, axis=(0, 1), dtype=np.float64)
         self.bounce = torch.as_tensor(color**2, dtype=torch.float32, device=device)
@@ -142,11 +145,36 @@ class GarmentReflection:
         index = (torch.minimum(pos.clamp_min(0.), self.upper) * self.strides).sum(-1).long()
         filled = vertices.new_zeros((1, *self.size))
         filled.view(-1).scatter_(0, index, 1.)
+        # Distant links see the garment on the work surface. Retain the
+        # projected silhouette between the sparse finger probes.
+        cells = F.max_pool2d(filled.amax(-1)[:, None], 3, 1, 1)
+        self.cover = F.avg_pool2d(cells, 3, 1, 1).reshape(-1, 1)
         first = self._dilate(filled)
         second = self._dilate(first)
         # Squared distances are 0, 1 or 4 grid units. Unreached cells never reflect.
         steps2 = (1 - filled) + 3 * (1 - first)
         self.distance2 = (steps2 * self.pitch.square() + (1 - second)).reshape(-1)
+
+    def shade_arms(self, owner, xyz, reflection, linear, f0, metal, table, half, return_color):
+        """Resolve the sky or tabletop return on the X5 dark link housings."""
+        local = _local(xyz, table)
+        direction = (reflection.unsqueeze(-1) * table[:3, :3]).sum(-2)
+        travel = (local[..., 2:] - half[2]) / (-direction[..., 2:]).clamp_min(.001)
+        xy = local[..., :2] + travel * direction[..., :2]
+        within = (xy.abs() < half[:2]).all(-1, keepdim=True)
+        on_table = within & (travel > 0) & (direction[..., 2:] < -.001)
+        # Particle rows use X-major indexing. Never wrap an off-grid reflection.
+        cell = (xyz[..., :2] + travel * reflection[..., :2] - self.origin[:2]) / self.pitch
+        covered = ((cell >= 0) & (cell <= self.upper[:2])).all(-1, keepdim=True)
+        cell = torch.minimum(cell.clamp_min(0.), self.upper[:2])
+        cloth = _sample(self.cover, cell[..., 1], cell[..., 0], self.size[1], self.size[0])
+        # The unoccluded housing sees both hemispheres. Use the average
+        # diffuse return of the wood for the rays blocked by the tabletop.
+        open_light = 2 * linear
+        work = open_light * return_color + .5 * cloth * covered * self.bounce * f0 * metal
+        surface = torch.where(on_table, work, open_light)
+        active = self.dark_arm.index_select(0, owner.flatten()).reshape(owner.shape)
+        return torch.where(active[..., None] > 0, surface, linear)
 
     def shade(self, owner, xyz, reflection, linear, f0, metal, fresnel):
         # A broad metal lobe needs only a half-resolution visibility estimate.
@@ -248,6 +276,11 @@ class StudioShader:
         self.scale = upload([1., -1.] / finish.scale)
         self.micro = upload([.39, .39, 1.])
         self.tint = upload(finish.tint * [1., .71, .69])
+        if self.fabric is not None:
+            self.half = upload(np.asarray(table["scale"]) * .5)
+            wood = meshes["table"].texture.astype(np.float32) / 255
+            mean = np.mean(wood ** 2.2, axis=(0, 1), dtype=np.float64)
+            self.table_return = (2.72 * self.tint * upload(mean)).clamp(0., 1.)
         self.polish = upload([1., .95, .87])
         sky = light.sky[:, ::-1].copy()
         self.sky = upload(sky.reshape(-1, 3))
@@ -431,6 +464,8 @@ class StudioShader:
         diffuse = torch.where(metal > .7, diffuse * .18, diffuse)
         linear = base * (1 - metal) * diffuse + spec
         if self.fabric is not None:
+            linear = self.fabric_light.shade_arms(
+                owner, xyz, reflection, linear, f0, metal, table, self.half, self.table_return)
             linear = self.fabric_light.shade(owner, xyz, reflection, linear, f0, metal, fresnel)
         bright = (linear - .46).clamp_min(0.)
         linear = linear + bright / (1 + bright / .54) - bright
@@ -441,7 +476,11 @@ class StudioShader:
             cloth = base * cloth_light + fibre + spec
             excess = (cloth - .74).clamp_min(0.)
             cloth = cloth - excess + excess / (1 + excess / .26)
-            cloth = cloth * self.hand.visibility(poses, xyz)
+            # A tilted fold receives more of its indirect light through
+            # neighbouring fabric. Retain the dye colour under the hands.
+            visible = self.hand.visibility(poses, xyz)
+            tilt = 1 - normals[..., 2:].clamp(0., 1.).square()
+            cloth = cloth * visible * (1 - (1 - base) * (1 - visible) * tilt)
             linear = torch.where((owner == 0)[..., None], cloth, linear)
         x, y = ((points[..., :2] + 1) * 384 - .5).unbind(-1)
         occlusion = _sample(self.contact, x, y, 768, 768)

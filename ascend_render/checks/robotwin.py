@@ -54,7 +54,7 @@ def robotwin(root, source, episode):
     # Clean recording: neutral ambient, a directional key and two point lights.
     for side, x in (("left", -1), ("right", 1)):
         sub(w, "light", name="ascend_fill_" + side, pos=vec([x, 0, 1.8]), diffuse="1 1 1")
-    sub(asset, "material", name="worktop", rgba="1 1 1 1", reflectance="0.068", roughness="0.16")
+    sub(asset, "material", name="worktop", rgba="1 1 1 1", reflectance="0", roughness="0.78")
 
     def box(parent, pos, size, color):
         sub(parent, "geom", type="box", pos=vec(pos), size=vec(size), rgba=vec([*color, 1]), group="1")

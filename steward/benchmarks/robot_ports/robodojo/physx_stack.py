@@ -242,10 +242,11 @@ class StackScene:
 class PhysxStack(StackScene):
     renderer = "physx-cpu-steward-tex-lit"
 
-    def __init__(self, profile, assets, task, layout):
+    def __init__(self, profile, assets, task, layout, *, match_x5=False):
         import _dojo_physx as sdk
         from physx_surface import StudioView
-        super().__init__(profile, assets, task, layout, sdk.World, StudioView)
+        factory = (lambda: sdk.World(match_x5=True)) if match_x5 else sdk.World
+        super().__init__(profile, assets, task, layout, factory, StudioView)
 
     def body_frames(self):
         return {k: matrix(v) for k, v in self.world.poses().items()}

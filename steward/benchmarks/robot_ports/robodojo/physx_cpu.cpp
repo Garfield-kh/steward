@@ -4,6 +4,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <map>
@@ -45,12 +46,15 @@ class World {
     PxDefaultCpuDispatcher* dispatcher = nullptr;
     PxScene* scene = nullptr;
     PxMaterial* material = nullptr;
+    PxMaterial* tableMaterial = nullptr;
+    const bool matchX5;
     std::map<std::string, PxRigidActor*> actors;
     std::vector<PxArticulationReducedCoordinate*> arms;
     std::vector<Motor> motors;
 
     void shape(PxRigidActor& actor, const PxGeometry& geometry, const PxTransform& offset) {
-        auto* s = PxRigidActorExt::createExclusiveShape(actor, geometry, *material);
+        auto* surface = tableMaterial && actor.getType() == PxActorType::eRIGID_STATIC ? tableMaterial : material;
+        auto* s = PxRigidActorExt::createExclusiveShape(actor, geometry, *surface);
         require(s, "PhysX shape creation failed");
         s->setLocalPose(offset);
         s->setContactOffset(.001f);
@@ -72,7 +76,7 @@ class World {
     }
 
 public:
-    World() {
+    explicit World(bool match) : matchX5(match) {
         try {
             foundation = PxCreateFoundation(PX_PHYSICS_VERSION, allocator, errors);
             require(foundation, "Use one live PhysX world per process");
@@ -85,10 +89,19 @@ public:
             desc.solverType = PxSolverType::eTGS;
             desc.cpuDispatcher = dispatcher;
             desc.filterShader = PxDefaultSimulationFilterShader;
+            if (matchX5) {
+                desc.bounceThresholdVelocity = .5f;
+                desc.frictionOffsetThreshold = .04f;
+                desc.frictionCorrelationDistance = .025f;
+            }
             scene = physics->createScene(desc);
             require(scene, "PhysX CPU scene creation failed");
-            material = physics->createMaterial(.8f, .65f, 0.f);
+            material = matchX5 ? physics->createMaterial(.5f, .5f, 0.f) : physics->createMaterial(.8f, .65f, 0.f);
             require(material, "PhysX material creation failed");
+            if (matchX5) {
+                tableMaterial = physics->createMaterial(.8f, .8f, 0.f);
+                require(tableMaterial, "PhysX table material creation failed");
+            }
         } catch (...) {
             close();
             throw;
@@ -109,6 +122,7 @@ public:
         for (auto* arm : arms) arm->release();
         arms.clear();
         motors.clear();
+        PX_RELEASE(tableMaterial);
         PX_RELEASE(material);
         PX_RELEASE(dispatcher);
         PX_RELEASE(physics);
@@ -124,7 +138,7 @@ public:
             auto* body = physics->createRigidDynamic(transform(pose));
             require(body, "Dynamic box creation failed");
             actor = body;
-            body->setSolverIterationCounts(8, 1);
+            if (!matchX5) body->setSolverIterationCounts(8, 1);
         } else {
             actor = physics->createRigidStatic(transform(pose));
             require(actor, "Static box creation failed");
@@ -143,7 +157,11 @@ public:
         require(arm, "Articulation creation failed");
         arms.push_back(arm);
         arm->setArticulationFlag(PxArticulationFlag::eFIX_BASE, true);
-        arm->setSolverIterationCounts(8, 1);
+        arm->setSolverIterationCounts(8, matchX5 ? 0 : 1);
+        if (matchX5) {
+            arm->setArticulationFlag(PxArticulationFlag::eDRIVE_LIMITS_ARE_FORCES, true);
+            arm->setArticulationFlag(PxArticulationFlag::eDISABLE_SELF_COLLISION, false);
+        }
         std::map<std::string, PxArticulationLink*> chain;
         for (const auto& l : links) {
             auto key = l["name"].cast<std::string>();
@@ -204,13 +222,28 @@ public:
     }
 
     void step(const std::array<float, 16>& target) {
-        const auto start = positions();
+        auto start = positions();
         for (float v : target) require(std::isfinite(v), "Invalid drive target");
+        if (matchX5) {
+            // RoboDojo interpolates the gripper from the last committed command, even during contact.
+            for (size_t i : {6, 14}) start[i] = motors[i].joint->getDriveTarget(motors[i].axis);
+        }
+        const int ramp = matchX5 ? 9 : 8;
         for (int tick = 1; tick <= 10; ++tick) {
-            const float s = tick < 8 ? tick / 8.f : 1.f;
+            const float s = tick < ramp ? float(tick) / ramp : 1.f;
             for (size_t i = 0; i < motors.size(); ++i) {
                 auto& m = motors[i];
-                m.joint->setDriveTarget(m.axis, start[i] + (target[i] - start[i])*s);
+                float value = start[i] + (target[i] - start[i])*s;
+                if (matchX5 && i%8 == 6) {
+                    // MetaControl limits joint7's target to 20% of the 54 mm range. Joint8 mimics it.
+                    const float q7 = m.joint->getJointPosition(m.axis);
+                    value = std::clamp(value, q7-.0108f, q7+.0108f);
+                    m.joint->setDriveTarget(m.axis, value);
+                    auto& mimic = motors[++i];
+                    mimic.joint->setDriveTarget(mimic.axis, value);
+                } else {
+                    m.joint->setDriveTarget(m.axis, value);
+                }
             }
             scene->simulate(.004f);
             PxU32 error = 0;
@@ -222,7 +255,7 @@ public:
 PYBIND11_MODULE(_dojo_physx, m) {
     m.attr("version") = PX_PHYSICS_VERSION;
     py::class_<World>(m, "World")
-        .def(py::init<>())
+        .def(py::init<bool>(), py::kw_only(), py::arg("match_x5") = false)
         .def("arm", &World::arm)
         .def("box", &World::box)
         .def("poses", &World::poses)

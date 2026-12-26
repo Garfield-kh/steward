@@ -1,11 +1,57 @@
 """Small offline checks for paired open-loop dynamics recording."""
 import json
+import os
+from pathlib import Path
+import sys
 
 import numpy as np
 import pytest
 
 from check_dynamics import FIELDS, STEPS, action_dict, compare, replay
 from replay_demo import BLOCKS, demonstration, estimate_layout, rgb_errors
+
+
+@pytest.mark.parametrize("args,enabled", [([], False), (["--match-x5"], True)])
+def test_x5_diagnostic_requires_explicit_capture_option(monkeypatch, tmp_path, args, enabled):
+    import check_dynamics
+
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["check_dynamics.py", "capture", "--out", str(tmp_path), *args])
+    monkeypatch.setattr(check_dynamics, "capture", lambda out, *, match_x5: calls.append((out, match_x5)))
+    check_dynamics.main()
+    assert calls == [(tmp_path, enabled)]
+
+
+@pytest.mark.skipif(not os.getenv("ROBODOJO_ASSETS"), reason="requires the X5 assets and CPU extensions")
+def test_physx_x5_ramp_and_gripper_slew_across_controls():
+    pytest.importorskip("_dojo_physx")
+    pytest.importorskip("_dojo_raster")
+    from physx_stack import PhysxStack
+    from port import Rig, layout_file
+
+    assets = Path(os.environ["ROBODOJO_ASSETS"])
+    layout = layout_file(assets, "stack_blocks", 0, 0)
+    rig = Rig("robodojo-arx-x5")
+    row = np.zeros(14)
+    row[[6, 7, 13]] = [1., .01, .39]
+
+    def measure(**options):
+        scene = PhysxStack(rig.profile, assets, "stack_blocks", layout, **options)
+        try:
+            values = []
+            for _ in range(2):
+                scene.step(action_dict(row))
+                q = scene.state()
+                values.append([q["R_joint1"], q["R_joint7"], q["R_joint8"]])
+            return values
+        finally:
+            scene.close()
+
+    # PhysX 5.6.1 free motion. The second step distinguishes starting at the prior
+    # limited drive target from starting at either the measured gap or the raw command.
+    np.testing.assert_allclose(measure(), [[.009216, .029782, .029768], [.009940, .021582, .021565]], atol=2e-5)
+    np.testing.assert_allclose(measure(match_x5=True),
+                               [[.008789, .035697, .035704], [.009855, .026270, .026257]], atol=2e-5)
 
 
 def stationary():

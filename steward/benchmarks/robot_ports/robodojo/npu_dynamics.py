@@ -31,6 +31,33 @@ def packed_link(link, index):
             *((lo+hi)/2), *((hi-lo)/2), *link["inertia"], link["mass"], link["axis"], link["low"], link["high"]]
 
 
+def link_spheres(link):
+    """Fit inscribed spheres for link contacts. Keep the bend in the third link."""
+    from scipy.spatial import ConvexHull
+
+    hull = link["hull"].astype(float)
+    pieces = 4 if link["name"] == "link3" else 1
+    axis = np.ptp(hull, axis=0).argmax()
+    cuts = np.linspace(hull[:, axis].min(), hull[:, axis].max(), pieces+1)
+    spheres = []
+    for start, stop in zip(cuts[:-1], cuts[1:], strict=True):
+        points = hull[(hull[:, axis] >= start) & (hull[:, axis] <= stop)]
+        planes = ConvexHull(points).equations
+        grid = [np.linspace(lo, hi, 25 if i == axis else 7)[1:-1]
+                for i, (lo, hi) in enumerate(zip(points.min(0), points.max(0), strict=True))]
+        centers = np.stack(np.meshgrid(*grid), axis=-1).reshape(-1, 3)
+        radii = -(centers @ planes[:, :3].T + planes[:, 3]).max(1)
+        score = radii.copy()
+        for _ in range(12//pieces):
+            i = score.argmax()
+            if radii[i] <= 0:
+                raise ValueError("Empty X5 collision hull")
+            spheres.extend([*centers[i], radii[i]])
+            distance = np.linalg.norm(centers-centers[i], axis=1)
+            score = np.minimum(score, (distance+radii-radii[i])/2)
+    return spheres
+
+
 class NpuWorld:
     """Run exactly ten 4 ms substeps per call. Host reads serve USD, sensors and the evaluator."""
     def __init__(self, device=0):
@@ -44,14 +71,17 @@ class NpuWorld:
             raise ValueError("Set STEWARD_NPU_DYNAMICS to the compiled x5_dynamics.asc library")
         path = Path(lib).resolve(strict=True)
         self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.kernel = ctypes.CDLL(str(path)).advance_x5
+        try:
+            self.kernel = ctypes.CDLL(str(path)).advance_x5_v2
+        except AttributeError as exc:
+            raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*4
         self.kernel.restype = None
         self.device = torch.device("npu:0")
         torch.npu.set_device(self.device)
         self.names = []
         self.boxes, self.masses, self.inertias = [], [], []
-        self.host = np.zeros(388, np.float32)
+        self.host = np.zeros(392, np.float32)
         self.transforms = self.host[34:298].reshape(22, 4, 3)
         self.state = self.model = None
 
@@ -90,16 +120,17 @@ class NpuWorld:
                     self.transforms[len(self.names)-1, 0] += (
                         self.transforms[len(self.names)-1, 1+link["axis"]] * link["home"] * (1 if i == 7 else -1))
         if prefix == "L_":
+            self.spheres = [value for link in links for value in link_spheres(link)]
             self.params = params
             return
         if params != self.params:
             raise ValueError("The two X5 arms must use the same mass properties and colliders")
-        model = np.array(self.boxes+self.masses+self.inertias+params, dtype=np.float32)
-        if model.shape != (328,) or not np.isfinite(model).all() or not np.isfinite(self.host).all():
+        model = np.array(self.boxes+self.masses+self.inertias+params+self.spheres, dtype=np.float32)
+        if model.shape != (760,) or not np.isfinite(model).all() or not np.isfinite(self.host).all():
             raise ValueError("Invalid Ascend dynamics buffers")
         self.model = torch.from_numpy(model).to(self.device)
+        self.host[388:390] = self.host[[8, 16]]
         self.state = torch.from_numpy(self.host).to(self.device)
-        self.previous = self.host[2:18].copy()
 
     def step(self, target):
         import torch
@@ -107,7 +138,7 @@ class NpuWorld:
         values = np.asarray(target, dtype=np.float32)
         if values.shape != (16,) or not np.isfinite(values).all():
             raise ValueError("Expected sixteen finite drive targets")
-        action = torch.from_numpy(np.concatenate((values, self.previous))).to(self.device)
+        action = torch.from_numpy(values).to(self.device)
         args = (self.model, self.state, action)
         if any(t is None or t.device != self.device or not t.is_contiguous() for t in args):
             raise RuntimeError("Expected contiguous dynamics buffers on the active NPU")
@@ -118,7 +149,6 @@ class NpuWorld:
             self.close()
             raise RuntimeError(f"Invalid X5 solver result at {updated[0]} ticks, status {updated[1]}")
         self.host[:] = updated
-        self.previous = values
 
     def frames(self):
         result = {}
@@ -133,7 +163,7 @@ class NpuWorld:
         return self.host[2:18].tolist()
 
     def contacts(self):
-        pairs = np.argwhere(self.host[322:].reshape(3, 22) > 0)
+        pairs = np.argwhere(self.host[322:388].reshape(3, 22) > 0)
         return sorted(sorted([self.names[a+1], self.names[b]]) for a, b in pairs)
 
     def close(self):

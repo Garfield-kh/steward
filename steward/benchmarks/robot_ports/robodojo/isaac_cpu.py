@@ -1,4 +1,5 @@
 """Manage the Kit-free SimulationApp lifecycle and the standalone PhysX CPU backend."""
+from functools import partial
 import importlib.util
 import json
 import os
@@ -155,5 +156,6 @@ class KitFree:
 class IsaacCpu(KitFree):
     renderer = PhysxStack.renderer
 
-    def __init__(self, profile, assets, task, path):
-        super().__init__(profile, assets, task, path, "StewardCPU", PhysxStack)
+    def __init__(self, profile, assets, task, path, *, match_x5=False):
+        factory = partial(PhysxStack, match_x5=match_x5)
+        super().__init__(profile, assets, task, path, "StewardCPU", factory)

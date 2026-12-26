@@ -141,7 +141,7 @@ def compare(reference, candidate):
     return dict(steps=STEPS, errors=errors, reference=events(a), candidate=events(b))
 
 
-def capture(out):
+def capture(out, *, match_x5=False):
     """Run the existing CPU regression once, preserving its RGB-D and checkpoint evidence."""
     if not __debug__:
         raise RuntimeError("CPU capture requires enabled test assertions")
@@ -155,7 +155,7 @@ def capture(out):
     saved = json.loads(path.read_bytes())
     positions = {o["label"]: np.array(o["default_pos"]) for o in saved["Rigid"]["block"]}
     out.mkdir(parents=True, exist_ok=False)
-    backend = IsaacCpu(rig.profile, assets, "stack_blocks", path)
+    backend = IsaacCpu(rig.profile, assets, "stack_blocks", path, match_x5=match_x5)
     try:
         recorder = _Recorder(backend)
         exercise(recorder, rig, positions, out)
@@ -164,7 +164,7 @@ def capture(out):
             raise RuntimeError("The known-pose control schedule changed")
         reference = recorder.arrays()
         np.savez_compressed(out/"reference.npz", **reference)
-        return dict(backend="isaac-cpu", steps=STEPS, events=events(reference))
+        return dict(backend="isaac-cpu", match_x5=match_x5, steps=STEPS, events=events(reference))
     finally:
         backend.close()
 
@@ -203,6 +203,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     record = commands.add_parser("capture")
     record.add_argument("--out", type=Path, required=True)
+    record.add_argument("--match-x5", action="store_true",
+                        help="Use RoboDojo X5 interpolation, finger limits, drive and contact settings for diagnostics")
     run = commands.add_parser("replay-npu")
     run.add_argument("--reference", type=Path, required=True)
     run.add_argument("--out", type=Path, required=True)
@@ -211,7 +213,7 @@ def main():
     paired.add_argument("--candidate", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "capture":
-        report = capture(args.out)
+        report = capture(args.out, match_x5=args.match_x5)
     elif args.command == "replay-npu":
         report = replay_npu(args.reference, args.out)
     else:

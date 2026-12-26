@@ -71,30 +71,34 @@ The image comparison holds the CPU poses fixed. The Ascend shader applies the pa
 
 The host decodes the USD joint frames, mass properties and collider dimensions, submits the 16 joint targets, and copies results back to the stage. The AscendC kernel advances ten 4 ms substeps per 25 Hz action. The first eight use fractions 1/9 through 8/9. Interpolation starts at the measured arm positions and previous commanded gripper opening, as in [RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/eval_env.py#L579-L640). The kernel computes articulated mass matrices, implicit drives, contact manifolds, friction impulses and rigid transforms. A device counter must advance by ten before the port accepts a state.
 
-This solver uses oriented boxes for the table, three cubic blocks, arm links and distal finger pads. It resolves block contacts and arm contact with the table. It omits arm self-collisions, collisions between arms, full hull geometry, velocity-dependent inertial forces and the native GPU PhysX temporal solver. The CPU reference uses a different interpolation schedule and contact materials. Avoid using these measurements as evidence of identical GPU physics.
+The [RoboDojo controller](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/robot_manager/control_manager.py#L22-L48) limits both fingers to within 10.8 mm of the measured seventh joint at every tick. The next action starts from the last limited command. Each 4 ms tick uses eight 0.5 ms temporal iterations with coupled joint impulses, velocity-dependent inertial forces and patch friction. The [PhysX drive equations](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/lowleveldynamics/shared/DyCpuGpuArticulation.h#L74-L89) guide the implementation. The NPU holds the mass matrix and contact Jacobians fixed during a tick.
 
-Install `pytest` for the hardware tests. Run the first command in the NPU environment, the second in the separate CPU environment with the two CPU extensions from the previous section, then the third in the NPU environment. Share the reference file across environments. The 434-action regression uses known initial positions. The hardware tests also perturb a block's release height and command an open hand through the tabletop.
+The table, blocks, arm links and fingertip pads use oriented boxes for object and table contact. For contacts within and between arms the kernel tests twelve inscribed spheres per link from the USD meshes, excluding direct parent-child pairs. It uses one closest sphere pair per link pair and the relative Jacobian for a shared arm. Gaps between spheres, camera housings and convex decomposition can cause differences from native PhysX. Rebuild `dynamics.so` for the new model and state buffers. Loading the old library fails before simulation.
+
+Use `--match-x5` for the standalone CPU diagnostic. It aligns interpolation and finger limits, configures force limits, table friction and solver iterations, and leaves the normal CPU mode unchanged. Rebuild the CPU extension before running the diagnostic. The 434-action test uses known initial positions. Hardware tests include unconstrained finger motion, dropping a block, driving an open hand through the table, both elbow directions and commanding both wrists to the same pose.
+
+Install `pytest` in both environments. Run the tests on Ascend, capture the reference in the CPU environment with both extensions, then replay it on Ascend.
 
 ```bash
 STEWARD_TEST_ISAAC_NPU=1 python -m pytest -q "$port/test_isaac_npu.py"
-PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/check_dynamics.py" capture --out "$build/cpu"
+PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/check_dynamics.py" capture --match-x5 --out "$build/cpu"
 python "$port/check_dynamics.py" replay-npu --reference "$build/cpu/reference.npz" --out "$build/npu"
 ```
 
 ## Validation
 
-On Ascend 910B3 the official demonstration replay reached the development stop condition after 261 of 266 available actions. It recorded 2,610 physics substeps and 786 RGB-D images across 262 states including reset. The final centres were 782.50, 817.50 and 852.50 mm high. The last five actions were excluded. The arm tracking RMS was 0.00617 rad and the flange RMS was 2.56 mm and 0.397°. The maximum flange position error was 8.27 mm. This is one scripted replay, with no policy success rate.
+On Ascend 910B3 the official demonstration replay reached the development stop condition after 261 of 266 available actions. It recorded 2,610 physics substeps and 786 RGB-D images across 262 states including reset. The final centres were 782.50, 817.50 and 852.50 mm high. The last five actions were excluded. The arm tracking RMS was 0.00439 rad and the flange RMS was 1.74 mm and 0.293°. The maximum flange position error was 5.67 mm. This is one scripted replay, with no policy success rate.
 
 | Matched RGB | Frames | MAE (0–255) | PSNR (dB) |
 |---|---:|---:|---:|
-| Head | 262 | 12.98 | 22.29 |
-| Left wrist | 262 | 14.64 | 22.38 |
-| Right wrist | 262 | 13.30 | 23.47 |
-| All | 786 | 13.64 | 22.68 |
+| Head | 262 | 12.88 | 22.42 |
+| Left wrist | 262 | 14.62 | 22.40 |
+| Right wrist | 262 | 13.28 | 23.49 |
+| All | 786 | 13.59 | 22.74 |
 
 [Per-frame results](isaac-npu-rgb.csv) include frames used to adjust the lighting. The previous lighting pass on this replay gave MAE 15.54 and PSNR 21.16 dB. Differences remain in reflections, contact shadows, highlights and small texture details.
 
-For the [matched views](isaac-matched.csv), both renderers used the exact same NPU scene transforms and camera calibration at ten checkpoints. Across 30 pairs the RGB MAE between renderers was 4.37. Depth differed by more than 1 mm at 0.00104% of pixels. Against the demonstration at those checkpoints RGB MAE was 15.39 for CPU and 13.54 for NPU.
+For the earlier [matched views](isaac-matched.csv) with the single-step drive solver, both renderers used the exact same NPU scene transforms and camera calibration at ten checkpoints. Across 30 pairs the RGB MAE between renderers was 4.37. Depth differed by more than 1 mm at 0.00104% of pixels. Against the demonstration at those checkpoints RGB MAE was 15.39 for CPU and 13.54 for NPU.
 
 | View | `isaac-cpu` | `isaac-npu` |
 |---|---|---|
@@ -102,7 +106,7 @@ For the [matched views](isaac-matched.csv), both renderers used the exact same N
 | Right wrist, 35 | ![CPU grasp](examples/isaac-cpu-wrist.png) | ![NPU grasp](examples/isaac-npu-wrist.png) |
 | Head, 261 | ![CPU stack](examples/isaac-cpu-stack.png) | ![NPU stack](examples/isaac-npu-stack.png) |
 
-On the independent 434-action sequence at seed 0, layout 0, both the standalone CPU SDK and Ascend reached a three-block stack. Comparing all 435 states gave RMS errors of 0.00113 rad for arm joints, 0.241 mm for fingers, 0.465 mm for flanges and 1.135 mm for block centres. Maximum block displacement between runs was 4.794 mm. The NPU replay took 1.82 seconds including stage synchronization and state recording, excluding initialization and rendering.
+On the independent 434-action sequence at seed 0, layout 0, both the standalone CPU SDK with `--match-x5` and Ascend reached a three-block stack. Across 435 states the RMS errors were 0.0000103 rad for arm joints, 0.052 mm for fingers, 0.0041 mm for flanges and 0.134 mm for block centres. Maximum block centre error was 0.313 mm. Against the same reference, the single-step drive solver had flange and block centre RMS errors of 0.209 and 0.237 mm. The NPU replay took 2.84 seconds including stage synchronization and state recording, excluding initialization and rendering.
 
 Use `h5py` and the [official X5 demonstration](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000000.hdf5) for the RGB and state checks. Only the exact HDF5 revision below is accepted. Omit `--all-frames` for ten checkpoints. Each output directory must be new.
 
@@ -114,6 +118,29 @@ python "$port/replay_demo.py" --backend isaac-npu --assets "$ROBODOJO_ASSETS" \
 ```
 
 The recording stores measured states as subsequent action targets, three JPEG streams, camera calibration and flange poses. It has no original evaluation layout, drive substeps, independent finger encoders, object poses, depth or device telemetry. The replay estimates block positions by projecting three annotated top-face centres onto the plane 35 mm above the table. The recorded wrist views at steps 35, 120 and 197 match the projected 35 mm silhouettes. Full-frame RGB metrics compare equal frame indices including camera tracking and layout errors. Replaying measured targets measures tracking error.
+
+## Independent lighting check
+
+[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) did not inform lighting changes. Both renderers used the recording's camera matrices and the same [frozen transforms](examples/episode_0000001-poses.npz). The arm transforms come from recorded joints. Block transforms use a replay with the single-step drive solver. We estimated the 35 mm blocks from the head view at reset and the silhouettes in wrist frames 35, 118 and 197. The recording lacks block poses and depth. Excluding those four timestamps leaves 792 views with RGB MAE of 15.92 for CPU and 13.98 for NPU.
+
+| View | CPU MAE | NPU MAE | CPU PSNR (dB) | NPU PSNR (dB) |
+|---|---:|---:|---:|---:|
+| Head | 18.09 | 12.93 | 19.08 | 22.48 |
+| Left wrist | 12.31 | 12.09 | 23.37 | 23.35 |
+| Right wrist | 17.34 | 16.90 | 19.98 | 20.06 |
+| All | 15.92 | 13.97 | 20.46 | 21.73 |
+
+NPU had lower RGB MAE against the official JPEGs in 713 of [804 views](isaac-views-0000001.csv). CPU and NPU differed by 4.51 RGB levels and 0.00106 mm of depth on average. Use the NPU environment with the CPU raster extension and `h5py`. Add `--frames 0 35 145 267` for a short run. Neither solver runs during the comparison.
+
+```bash
+demo1=data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5
+hf download RoboDojo-Benchmark/RoboDojo "$demo1" --repo-type dataset --revision 7289160159f99f9a65d3dc56921b053e14676326 --local-dir "$build/data"
+PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/compare_demo_views.py" \
+  --assets "$ROBODOJO_ASSETS" --demo "$build/data/$demo1" \
+  --poses "$port/examples/episode_0000001-poses.npz" --out "$build/views"
+```
+
+## Native comparison
 
 For an exact comparison, capture the same layout and action file separately on Ascend and on a native RTX installation with the [official simulator](README.md). Copy both capture directories to one machine for the final command. The native probe requires GPU physics, three synchronized CUDA render products and a 4 ms timestep. Use the same `--every N` on both capture commands to sample images. All physics states are retained.
 

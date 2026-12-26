@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -213,6 +214,7 @@ def test_x5_profile_matches_upstream_inputs():
     ("cpu-usd", "mujoco-cpu-usd-tex-lit"),
     ("physx", "physx-cpu-steward-tex-lit"),
     ("isaac-cpu", "physx-cpu-steward-tex-lit"),
+    ("isaac-npu", "ascend-t2-isaac-npu"),
     ("isaac", "isaac-rtx"),
 ])
 def test_benchmark_launches_with_registered_extensions_and_matching_renderer(tmp_path, monkeypatch, backend, renderer):
@@ -221,7 +223,20 @@ def test_benchmark_launches_with_registered_extensions_and_matching_renderer(tmp
 
     extensions = tmp_path / "cpu {build}"
     extensions.mkdir()
-    install(tmp_path, assets=extensions, extensions=extensions, isaac_source=tmp_path)
+    cann = tmp_path / "cann"
+    cann_python = cann / "python" / "site-packages"
+    dynamics = extensions / "dynamics.so"
+    dynamics.touch()
+    monkeypatch.setenv("ASCEND_TOOLKIT_HOME", str(cann))
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "9")
+    monkeypatch.setenv("STEWARD_NPU_TEX_VENDOR", str(tmp_path / "vendor"))
+    monkeypatch.setenv("STEWARD_NPU_DYNAMICS", "unregistered.so")
+    monkeypatch.setenv("STEWARD_ISAAC51_SOURCE", str(tmp_path / "other"))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path / "unrelated"), str(cann_python)]))
+    monkeypatch.setenv("ASCEND_TEST_TOKEN", "private")
+    npu = backend == "isaac-npu"
+    install(tmp_path, assets=extensions, extensions=extensions, isaac_source=tmp_path,
+            npu_dynamics=dynamics if npu else None)
     root, scenes, _ = benchmark._catalog(SimpleNamespace(bench_root=tmp_path, split=None))
     spec = scenes["robodojo"]
     result = {"mode": "smoke", "params": dict(spec["params"], backend=backend)}
@@ -232,7 +247,15 @@ def test_benchmark_launches_with_registered_extensions_and_matching_renderer(tmp
     def record(command, cwd, env, log):
         assert command[command.index("--backend")+1] == backend
         assert command[command.index("--assets")+1] == str(extensions.resolve())
-        assert env["PYTHONPATH"] == str(extensions.resolve())
+        assert "ASCEND_TEST_TOKEN" not in env
+        if npu:
+            assert env["PYTHONPATH"].split(os.pathsep) == [str(extensions.resolve()), str(cann_python)]
+            assert env["ASCEND_RT_VISIBLE_DEVICES"] == "9"
+            assert env["STEWARD_NPU_TEX_VENDOR"] == str(tmp_path / "vendor")
+            assert env["STEWARD_NPU_DYNAMICS"] == str(dynamics.resolve())
+        else:
+            assert env["PYTHONPATH"] == str(extensions.resolve())
+            assert {"ASCEND_RT_VISIBLE_DEVICES", "STEWARD_NPU_TEX_VENDOR", "STEWARD_NPU_DYNAMICS"}.isdisjoint(env)
         assert env["STEWARD_ISAAC51_SOURCE"] == str(tmp_path.resolve())
         assert result["renderer"] == env["STEWARD_BENCH_RENDERER"] == renderer
         raise LaunchRecorded
@@ -241,3 +264,64 @@ def test_benchmark_launches_with_registered_extensions_and_matching_renderer(tmp
     monkeypatch.setattr(benchmark, "_free_port", lambda: 12345)
     with pytest.raises(LaunchRecorded):
         benchmark._episode(SimpleNamespace(bench_timeout=30), root, spec, tmp_path, result)
+
+
+def test_isaac_npu_uses_visible_card_and_closes_on_serve_error(tmp_path, monkeypatch, rig):
+    import port
+
+    layout = tmp_path / "Eval_Layout/RoboDojo/arx_x5/0/stack_blocks_0.json"
+    layout.parent.mkdir(parents=True)
+    layout.write_text("{}")
+    out = tmp_path / "episode"
+    backend = Backend(rig)
+    backend.renderer = "ascend-t2-isaac-npu"
+    backend.closed = False
+    backend.renders = 0
+    backend.close = lambda: setattr(backend, "closed", True)
+    backend.evidence = lambda: dict(physics_steps=backend.steps*10, render_frames=backend.renders)
+
+    def capture(name, spec):
+        backend.renders += 1
+        return name, spec["width"]
+
+    def constructor(profile, assets, task, path, *, device):
+        assert profile == rig.profile and device == 0
+        assert assets == tmp_path and task == "stack_blocks" and path == layout.resolve()
+        return backend
+
+    def serve(adapter, **kwargs):
+        assert kwargs["banner"] == "RoboDojo ascend-t2-isaac-npu"
+        assert adapter.frame("cam_head") == adapter.frame("cam_head") == ("cam_head", 640)
+        assert json.loads((out/"eval.json").read_bytes())["evidence"]["render_frames"] == 1
+        adapter.command({"joints": {"L_joint1": .15}})
+        result = json.loads((out/"eval.json").read_bytes())
+        assert not result["official"] and not result["leaderboard_eligible"]
+        assert result["evidence"] == dict(physics_steps=10, render_frames=1)
+        assert result["renderer"] == backend.renderer
+        raise RuntimeError("server stopped")
+
+    backend.capture = capture
+    monkeypatch.setitem(sys.modules, "isaac_npu", SimpleNamespace(IsaacNpu=constructor))
+    monkeypatch.setattr(port, "serve", serve)
+    monkeypatch.setattr(sys, "argv", ["port.py", "--assets", str(tmp_path), "--backend", "isaac-npu",
+                                      "--out", str(out), "--port", "12345"])
+    with pytest.raises(RuntimeError, match="server stopped"):
+        port.main()
+    assert backend.closed
+
+
+def test_isaac_npu_allows_runtime_paths_but_rejects_missing_registered_library(tmp_path, monkeypatch):
+    from install import install
+    from steward import benchmark
+
+    with pytest.raises(FileNotFoundError):
+        install(tmp_path, assets=tmp_path, npu_dynamics=tmp_path/"missing.so")
+    install(tmp_path, assets=tmp_path)
+    root, scenes, _ = benchmark._catalog(SimpleNamespace(bench_root=tmp_path, split=None))
+    spec = scenes["robodojo"]
+    monkeypatch.setenv("STEWARD_NPU_DYNAMICS", str(tmp_path/"runtime.so"))
+    monkeypatch.setenv("STEWARD_ISAAC51_SOURCE", str(tmp_path))
+    _, env = benchmark._command(root, spec, dict(spec["params"], backend="isaac-npu"), spec["body"],
+                                12345, tmp_path, "ascend-t2-isaac-npu")
+    assert env["STEWARD_NPU_DYNAMICS"] == str(tmp_path/"runtime.so")
+    assert env["STEWARD_ISAAC51_SOURCE"] == str(tmp_path)

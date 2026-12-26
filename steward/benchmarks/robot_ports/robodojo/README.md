@@ -9,6 +9,7 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 | `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
 | `cpu-usd` | All 54 CPU configurations | MuJoCo dynamics with OpenUSD meshes, texture sampling and CPU RGB-D rendering. |
 | `physx`, `isaac-cpu` | `stack_blocks` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
+| `isaac-npu` | `stack_blocks` | AscendC X5 dynamics and three T2 RGB-D views on a single Ascend card. See the setup and measurements in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start
@@ -94,7 +95,7 @@ The fixed frame has +X right, +Y forward, +Z up. Each waypoint issues one 25 Hz 
 
 Read measured encoders and `openingM` for feedback. A requested closure does not establish a grasp. RGB-D uses optical-axis depth in millimetres, zero for a miss, and OpenCV camera axes. Observation and idle clock calls consume no actions. An uncertain simulator step invalidates the episode and blocks further commands.
 
-Each run has a fresh directory under `batches/benchmarks`. `smoke.json` reports interface checks. In CPU mode only `eval.json.development_success` describes task completion. The official success field stays false. Exclude CPU runs from benchmark rates. Native runs use a terminal simulator reward and request metric depth in addition to the default RGB. No video rubric, official leaderboard submission or NPU renderer is included.
+Each run has a fresh directory under `batches/benchmarks`. `smoke.json` reports interface checks. For CPU and `isaac-npu`, only `eval.json.development_success` describes task completion. The official success field stays false. Exclude these runs from benchmark rates. Native runs use a terminal simulator reward and request metric depth in addition to the default RGB. The adapter excludes video grading and leaderboard submission.
 
 ## CPU coverage
 

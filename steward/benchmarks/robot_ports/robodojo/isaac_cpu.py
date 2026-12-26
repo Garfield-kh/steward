@@ -1,4 +1,4 @@
-"""Bridge a patched Isaac Sim 5.1 SimulationApp to the single-scene PhysX CPU pilot."""
+"""Manage the Kit-free SimulationApp lifecycle and the standalone PhysX CPU backend."""
 import importlib.util
 import json
 import os
@@ -11,16 +11,19 @@ from pxr import Gf, Usd, UsdGeom
 from physx_stack import PhysxStack, matrix, stand_path
 
 
-def load_application():
+def load_application(renderer):
     checkout = os.environ.get("STEWARD_ISAAC51_SOURCE")
     if not checkout:
         raise ValueError("Set STEWARD_ISAAC51_SOURCE to the patched Isaac Sim 5.1 checkout")
     source = Path(checkout).resolve(strict=True) / "source"
     package = source / "python_packages/isaacsim"
     if 'STEWARD_ISAAC51_CPU' not in (package / "__init__.py").read_text(encoding="utf8"):
-        raise ValueError("Apply isaac51_cpu.patch before selecting the CPU entry point")
+        raise ValueError("Apply isaac51_cpu.patch before selecting the Kit-free entry point")
+    app = source / "extensions/isaacsim.simulation_app/isaacsim/simulation_app/simulation_app.py"
+    if renderer not in app.read_text(encoding="utf8"):
+        raise ValueError(f"Apply the current isaac51_cpu.patch to a clean checkout for {renderer}")
     if "isaacsim" in sys.modules and not getattr(sys.modules["isaacsim"], "_steward_cpu", False):
-        raise RuntimeError("Start the CPU port in its own interpreter")
+        raise RuntimeError("Start the Kit-free port in its own interpreter")
     os.environ["STEWARD_ISAAC51_CPU"] = "1"
     sys.path.insert(0, str(package.parent))
     from isaacsim import SimulationApp
@@ -34,8 +37,8 @@ def load_application():
 
 class Scene:
     """A live USD stage, never written back to the referenced SFS assets."""
-    def __init__(self, profile, assets, task, path, rotations):
-        self.engine = PhysxStack(profile, assets, task, path)
+    def __init__(self, profile, assets, task, path, rotations, factory):
+        self.engine = factory(profile, assets, task, path)
         self.context = self
         self.pending = None
         self.rotations = rotations
@@ -105,19 +108,18 @@ class Scene:
         self.engine.close()
 
 
-class IsaacCpu:
+class KitFree:
     """Kit-free SimulationApp lifecycle, with no native RTX or Isaac Lab reward claims."""
-    renderer = PhysxStack.renderer
     official = False
     limit = PhysxStack.limit
     instruction = PhysxStack.instruction
 
-    def __init__(self, profile, assets, task, path):
-        application, rotations = load_application()
+    def __init__(self, profile, assets, task, path, renderer, factory):
+        application, rotations = load_application(renderer)
         self.application = application({
             "headless": True,
-            "renderer": "StewardCPU",
-            "scene_factory": lambda: Scene(profile, assets, task, path, rotations),
+            "renderer": renderer,
+            "scene_factory": lambda: Scene(profile, assets, task, path, rotations, factory),
         })
         self.engine = self.application.app.engine
 
@@ -148,3 +150,10 @@ class IsaacCpu:
 
     def close(self):
         self.application.close()
+
+
+class IsaacCpu(KitFree):
+    renderer = PhysxStack.renderer
+
+    def __init__(self, profile, assets, task, path):
+        super().__init__(profile, assets, task, path, "StewardCPU", PhysxStack)

@@ -10,7 +10,8 @@ def literal(path):
     return str(path.resolve(strict=True)).replace("{", "{{").replace("}", "}}")
 
 
-def install(root, python=sys.executable, source=None, assets=None, *, extensions=None, isaac_source=None):
+def install(root, python=sys.executable, source=None, assets=None, *, extensions=None, isaac_source=None,
+            npu_dynamics=None):
     directory = root / "scenarios"
     directory.mkdir(parents=True, exist_ok=True)
     assets = assets or (source / "Assets" if source else root / "Assets")
@@ -29,6 +30,10 @@ def install(root, python=sys.executable, source=None, assets=None, *, extensions
             if not folder.is_dir():
                 raise NotADirectoryError(folder)
             env[key] = literal(folder)
+    if npu_dynamics is not None:
+        if not npu_dynamics.is_file():
+            raise FileNotFoundError(npu_dynamics)
+        env["STEWARD_NPU_DYNAMICS"] = literal(npu_dynamics)
     environment = "\n".join(f"{key} = {json.dumps(value)}" for key, value in env.items())
     path = directory / "robodojo.toml"
     text = f'''version = 1
@@ -60,7 +65,8 @@ if __name__ == "__main__":
     parser.add_argument("--assets", type=Path, help="Shared read-only Assets directory")
     parser.add_argument("--source", type=Path, help="Official RoboDojo checkout for the Isaac backend")
     parser.add_argument("--extensions", type=Path, help="Directory containing the compiled CPU extensions")
-    parser.add_argument("--isaac-source", type=Path, help="Patched Isaac Sim 5.1 checkout for isaac-cpu")
+    parser.add_argument("--isaac-source", type=Path, help="Patched Isaac Sim 5.1 checkout for isaac-cpu or isaac-npu")
+    parser.add_argument("--npu-dynamics", type=Path, help="Compiled dynamics shared library for isaac-npu")
     args = parser.parse_args()
     print(install(args.root, args.python, args.source, args.assets,
-                  extensions=args.extensions, isaac_source=args.isaac_source))
+                  extensions=args.extensions, isaac_source=args.isaac_source, npu_dynamics=args.npu_dynamics))

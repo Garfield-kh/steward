@@ -29,6 +29,17 @@ def bounded(x, lo, hi):
     return float(x)
 
 
+def camera_specs(profile):
+    """Use the same optical intrinsics for the HTTP port and offline captures."""
+    specs = {}
+    for c in profile["cameras"]:
+        w, h = c["width"], c["height"]
+        f = h / (2 * math.tan(math.radians(c["fovy"]) / 2))
+        k = np.array([[f, 0, w/2], [0, f, h/2], [0, 0, 1]])
+        specs[c["id"]] = dict(width=w, height=h, fovy=c["fovy"], K=k)
+    return specs
+
+
 class Port(CalibratedCameras):
     def __init__(self, backend, profile, out, task, seed, layout, layout_sha256=None, *, settle_gripper=False):
         self.backend = backend
@@ -45,12 +56,7 @@ class Port(CalibratedCameras):
         self.failed = False
         self.offset = 0.
         self.cams = self
-        self.specs = {}
-        for c in profile["cameras"]:
-            w, h = c["width"], c["height"]
-            f = h / (2 * math.tan(math.radians(c["fovy"]) / 2))
-            k = np.array([[f, 0, w/2], [0, f, h/2], [0, 0, 1]])
-            self.specs[c["id"]] = dict(width=w, height=h, fovy=c["fovy"], K=k)
+        self.specs = camera_specs(profile)
         self.camera_ids = list(self.specs)
         self.frames = {}
         self.dump()
@@ -67,6 +73,8 @@ class Port(CalibratedCameras):
             record["development_success"] = b.success
         if self.failed:
             record.update(success=None, done=True, invalid=True, infra_error=True)
+        elif hasattr(b, "evidence"):
+            record["evidence"] = b.evidence()
         tmp = self.out / "eval.tmp"
         tmp.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf8")
         tmp.replace(self.out / "eval.json")
@@ -105,6 +113,8 @@ class Port(CalibratedCameras):
     def frame(self, cid):
         if cid not in self.frames:
             self.frames[cid] = self.backend.capture(cid, self.specs[cid])
+            if hasattr(self.backend, "evidence"):
+                self.dump()
         return self.frames[cid]
 
     def capture(self):
@@ -182,7 +192,8 @@ class Port(CalibratedCameras):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("cpu", "cpu-usd", "isaac", "physx", "isaac-cpu"), required=True)
+    parser.add_argument("--backend", choices=("cpu", "cpu-usd", "isaac", "physx", "isaac-cpu", "isaac-npu"),
+                        required=True)
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--source", type=Path)
     parser.add_argument("--task", default="stack_blocks")
@@ -212,6 +223,9 @@ def main():
     elif args.backend == "isaac-cpu":
         from isaac_cpu import IsaacCpu
         backend = IsaacCpu(profile, args.assets, args.task, path)
+    elif args.backend == "isaac-npu":
+        from isaac_npu import IsaacNpu
+        backend = IsaacNpu(profile, args.assets, args.task, path, device=0)
     else:
         from isaac import Isaac
         backend = Isaac(args.source, args.task, args.seed, path, out)
@@ -220,7 +234,7 @@ def main():
                    settle_gripper=args.settle_gripper), port=args.port,
               banner=f"RoboDojo {backend.renderer}")
     finally:
-        if args.backend in {"physx", "isaac", "isaac-cpu"}:
+        if args.backend in {"physx", "isaac", "isaac-cpu", "isaac-npu"}:
             backend.close()
 
 

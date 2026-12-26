@@ -506,6 +506,23 @@ def episode_body(root, spec, entry):
     return body
 
 
+def _robodojo_npu_runtime(env):
+    """Preserve activated Ascend paths and card visibility. Registered paths take priority."""
+    keys = ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH",
+            "ASCEND_CUSTOM_OPP_PATH", "ASCEND_AICPU_PATH", "ASCEND_CACHE_PATH", "ASCEND_WORK_PATH",
+            "TOOLCHAIN_HOME", "TORCH_DEVICE_BACKEND_AUTOLOAD", "STEWARD_ISAAC51_SOURCE",
+            "STEWARD_NPU_DYNAMICS", "STEWARD_NPU_TEX_VENDOR", "STEWARD_ASCENDSIM_DIR", "STEWARD_NPU_TEX_CACHE")
+    for key in keys:
+        if key in os.environ:
+            env.setdefault(key, os.environ[key])
+    roots = [Path(env[k]).resolve() for k in ("ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH")
+             if env.get(k)]
+    cann = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+            if p and Path(p).is_absolute() and any(Path(p).resolve().is_relative_to(r) for r in roots)]
+    if cann:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [env.get("PYTHONPATH"), *cann]))
+
+
 def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     """Resolve a port or a POSIX smoke script using the same isolated environment on both entry points."""
     interpreter = str(root / spec["python"])
@@ -520,6 +537,8 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
         command = [arg.format_map(values) for arg in spec["smoke" if smoke else "port"]]
     except (KeyError, IndexError, AttributeError) as exc:
         raise BenchmarkError(f"invalid manifest placeholder {exc}") from exc
+    if body == "robodojo-arx-x5" and params.get("backend") == "isaac-npu":
+        _robodojo_npu_runtime(env)
     if body in _LIBERO_ROOMS.values() and not Path(env.get("STEWARD_PROFILE_PATH", "")).is_file():
         from steward.assets.generated import GENERATED_DIR
 
@@ -559,7 +578,8 @@ def _episode(args, root, spec, out, result):
         native = "robodojo"
         backend = params.get("backend", "cpu")
         renderers = {"cpu": "mujoco-cpu", "cpu-usd": "mujoco-cpu-usd-tex-lit", "isaac": "isaac-rtx",
-                     "physx": "physx-cpu-steward-tex-lit", "isaac-cpu": "physx-cpu-steward-tex-lit"}
+                     "physx": "physx-cpu-steward-tex-lit", "isaac-cpu": "physx-cpu-steward-tex-lit",
+                     "isaac-npu": "ascend-t2-isaac-npu"}
         if backend not in renderers:
             raise BenchmarkError(f"Unknown RoboDojo backend {backend}")
         result["renderer"] = renderers[backend]

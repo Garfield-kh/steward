@@ -163,24 +163,22 @@ def load_scene(world, profile, assets, layout):
     return meshes, threshold
 
 
-class PhysxStack:
+class StackScene:
     official = False
-    renderer = "physx-cpu-steward-tex-lit"
     steps = 0
     success = False
     limit = 550
     instruction = "Stack all three blocks in one tower, release them and return both arms to their initial poses."
 
-    def __init__(self, profile, assets, task, layout):
+    def __init__(self, profile, assets, task, layout, world_factory, view_factory):
         if task != "stack_blocks":
-            raise ValueError("The PhysX pilot supports only stack_blocks")
+            raise ValueError("The X5 dynamics pilot supports only stack_blocks")
         self.arm = profile["arms"][0]
         self.scale = profile["gripper"]["scale"]
         self.joints = [f"{s}_joint{i}" for s in "LR" for i in range(1, 9)]
         self.cameras = {c["id"]: c for c in profile["cameras"]}
         self.fixed = [link for link in profile["links"] if "camera" in link["body"]]
-        import _dojo_physx as sdk
-        self.world = sdk.World()
+        self.world = world_factory()
         try:
             saved = json.loads(layout.read_bytes())
             meshes, self.xy = load_scene(self.world, profile, assets, saved)
@@ -188,14 +186,13 @@ class PhysxStack:
             self.stand = matrix(stand["default_pos"] + stand["default_ori"])
             self.refresh()
             self.home = {s: self.frames[s+"_link6"] for s in "LR"}
-            from physx_surface import StudioView
-            self.view = StudioView(meshes, assets, saved)
+            self.view = view_factory(meshes, assets, saved)
         except BaseException:
             self.close()
             raise
 
     def refresh(self):
-        self.frames = {k: matrix(v) for k, v in self.world.poses().items()}
+        self.frames = self.body_frames()
         self.frames["footprint"] = np.eye(4)
         self.frames["camera_stand"] = self.stand
         for link in self.fixed:
@@ -204,7 +201,7 @@ class PhysxStack:
     def state(self):
         positions = self.world.positions()
         if not np.isfinite(positions).all():
-            raise RuntimeError("Invalid PhysX encoder state")
+            raise RuntimeError("Invalid X5 encoder state")
         return dict(zip(self.joints, positions, strict=True))
 
     def camera(self, name):
@@ -240,3 +237,15 @@ class PhysxStack:
 
     def close(self):
         self.world.close()
+
+
+class PhysxStack(StackScene):
+    renderer = "physx-cpu-steward-tex-lit"
+
+    def __init__(self, profile, assets, task, layout):
+        import _dojo_physx as sdk
+        from physx_surface import StudioView
+        super().__init__(profile, assets, task, layout, sdk.World, StudioView)
+
+    def body_frames(self):
+        return {k: matrix(v) for k, v in self.world.poses().items()}

@@ -9,6 +9,7 @@
 | `cpu`（默认） | 42 个仿真任务和 12 个 `_random` 变体 | 用 MuJoCo 计算物理和 CPU 射线交点，读取双臂 X5 网格及官方布局。控制器、碰撞体、光照和表面材质是近似实现，用颜色区分纹理块。 |
 | `cpu-usd` | 全部 54 个 CPU 配置 | MuJoCo 动力学，使用 OpenUSD 网格和纹理生成 CPU RGB-D 观测。 |
 | `physx`、`isaac-cpu` | `stack_blocks` | 独立 PhysX CPU 动力学配合 X5 摄影棚光照，可直接运行或通过修改后的 SimulationApp 启动。 |
+| `isaac-npu` | `stack_blocks` | 单卡运行 AscendC 双臂动力学和三路 T2 RGB-D 渲染。查看构建步骤和实测报告（[英文](ISAAC-NPU.md)、[中文](ISAAC-NPU.zh.md)）。 |
 | `isaac`（实验性） | 上游安装中带双臂 X5 布局的任务 | 调用原生任务动作和奖励函数，需要已安装的 Isaac Sim 与 RTX 硬件。尚未在该硬件上实测。 |
 
 ## 启动 CPU 场景
@@ -94,7 +95,7 @@ python -m pytest -q "$port/test_physx.py" --basetemp="$(mktemp -d "$build/stack-
 
 请读取实际编码器和 `openingM` 确认执行效果，不能仅凭闭合指令推断抓取成功。RGB-D 使用 OpenCV 相机轴，深度为沿光轴的毫米距离，0 表示未命中。观察和等待均不消耗动作步。仿真动作结果不确定时，本局作废并拒绝继续执行。
 
-每次运行的日志保存在 `batches/benchmarks` 下的独立目录。`smoke.json` 表示接口测试结果。CPU 任务是否完成只看 `eval.json` 的 `development_success`，`success` 固定为假。统计正式成功率时应排除所有 CPU 局。原生模式读取终局仿真奖励，在默认 RGB 之外额外请求深度。本适配器不含视频评分、排行榜提交或 NPU 渲染。
+每次运行的日志保存在 `batches/benchmarks` 下的独立目录。`smoke.json` 表示接口测试结果。CPU 和 `isaac-npu` 任务是否完成只看 `eval.json` 的 `development_success`，`success` 固定为假。统计正式成功率时应排除这些开发局。原生模式读取终局仿真奖励，在默认 RGB 之外额外请求深度。本适配器不含视频评分或排行榜提交。
 
 ## CPU 覆盖范围
 

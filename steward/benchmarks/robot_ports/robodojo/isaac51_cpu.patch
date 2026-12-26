@@ -187,11 +187,11 @@
 +        if _steward_cpu:
 +            self._exiting = True
 +            if experience or not isinstance(launch_config, dict):
-+                raise ValueError("Expected a headless Steward CPU scene configuration")
-+            if launch_config.get("renderer") != "StewardCPU" or not launch_config.get("headless", True):
-+                raise ValueError("Only headless StewardCPU is available without Kit")
++                raise ValueError("Expected a headless Steward scene configuration")
++            if launch_config.get("renderer") not in ("StewardCPU", "StewardNPU") or not launch_config.get("headless", True):
++                raise ValueError("Only headless StewardCPU or StewardNPU is available without Kit")
 +            if launch_config.keys() - {"headless", "renderer", "scene_factory"}:
-+                raise ValueError("Unsupported CPU launch option")
++                raise ValueError("Unsupported headless launch option")
 +            self.config = {**self.DEFAULT_LAUNCHER_CONFIG, **launch_config, "multi_gpu": False}
 +            self._app = self.config["scene_factory"]()
 +            self._exiting = False

@@ -78,7 +78,7 @@ def _project(source, work, changes):
             text = _text(src)
             if name.startswith("embodiments/generated/"):
                 raw = json.loads(text)
-                # The provenance metadata lists build-host file paths. FK only needs the robot.
+                # Forward kinematics needs the robot definition. Keep build-host paths private.
                 data = {
                     k: raw[k]
                     for k in (

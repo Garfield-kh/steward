@@ -13,6 +13,8 @@ On synchronous dual-arm ports, Bridge and Lite send one command per waypoint. Om
 
 ## Run a validation episode
 
+The training and validation selectors stay pinned to v2. Both reviewed v2 and v2.1 scene taxonomies provide the same labels and indices for these three benchmarks.
+
 Use an isolated Linux checkout. Follow the [tool instructions](TOOLS.md) to build DSH and run `install_dsh.py` after each build. Follow [NPU and SAM setup](NPU.md) for the image, models, data, virtual environments, `profile/` and local `agentic.local.sh`. Supply `DEEPSEEK_API_KEY` through a trusted environment.
 
 Run these examples here with device 0 allocated and ports 37220 and 37221 available. Validation uses the [18 pinned v2 selectors](validation_cases.py) from PR #96. Leave engine selection out of the local configuration so each command can choose its own engine.

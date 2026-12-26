@@ -1,6 +1,6 @@
 """Build the public v2 train catalog without opening any episode or evaluation data.
 
-Inputs are the local PR96 taxonomy and scenario defaults plus the pinned RSI panel
+Inputs are reviewed task labels and scenario defaults plus the pinned RSI panel
 and exclusion selectors. The instruction is a public label, never an episode goal
 measurement. Strip it with case_for_port before putting a case into the queue.
 The worker must still verify every selector against the actual split manifest.
@@ -17,6 +17,13 @@ import tomllib
 ROOT = Path(__file__).resolve().parent
 STEWARD = Path(os.environ.get("STEWARD_SOURCE", ROOT.parents[1])).expanduser().resolve()
 REVISION = "ee05797f17a333e95d53bdb9098a9567e33ee1fd11dd229ebb48395da41d5107"
+# The v2.1 revision changes LIBERO-Plus test instances only. Both taxonomies
+# have the same labels and train/validation indices for the three RSI groups.
+TAXONOMY_DIGESTS = {
+    REVISION: "c47394893243a036b885e468250269fd4e333d024251bf421352a855c37e273a",
+    "207782ef6dfea93a21e2c78d451bb62110ade1214b9616d07e786af872f916b4":
+        "26a5fcff6e826e9d640dbbdab8942ef1d80133365ce41c9cebf84460d63459eb",
+}
 SIZES = {"libero": 104, "robotwin": 32, "robocasa": 213}
 FIELDS = ("benchmark", "index", "params", "body", "fixed")
 
@@ -71,22 +78,25 @@ def selectors(group, template, default):
     return fixed
 
 
+def load_taxonomy(tree=STEWARD):
+    """Read the pinned task labels without changing the v2 episode selectors."""
+    path = tree / "src/steward/world/scene_taxonomy.json"
+    raw = path.read_bytes().replace(b"\r\n", b"\n")
+    taxonomy = json.loads(raw)
+    if hashlib.sha256(raw).hexdigest() != TAXONOMY_DIGESTS.get(taxonomy["revision"]):
+        raise ValueError(f"Unexpected source revision in {path.name}")
+    return taxonomy
+
+
 def build(tree=STEWARD, manifest=None):
     folder = ROOT
-    taxonomy = json.loads(
-        checked(
-            tree / "src/steward/world/scene_taxonomy.json",
-            "c47394893243a036b885e468250269fd4e333d024251bf421352a855c37e273a",
-        )
-    )
+    taxonomy = load_taxonomy(tree)
     scenes = tomllib.loads(
         checked(
             tree / "config/examples/benchmark-scenes.toml",
             "c54777be431577b70c9b5f6dcb4ce66e974e6b997916be2df56bcde5846b5d4d",
         ).decode()
     )["scene"]
-    if taxonomy["revision"] != REVISION:
-        raise ValueError("Unexpected v2 taxonomy")
     train = panel(folder, "train", 48, "34bf436a7a4630c73cc7f010c76b5e48d5ae5483e5e1f53aa9c355586d73c422")
     reserved = panel(
         folder, "verifier_only", 12, "f58ce9b4c8dc23f8f10cad30bb1b1f1877a7c5d21e8d87752250675c131475ca"

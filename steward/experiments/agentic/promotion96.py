@@ -5,7 +5,7 @@ import json
 from collections import Counter
 from functools import lru_cache
 
-from catalog96 import STEWARD, checked, identity
+from catalog96 import identity, load_taxonomy
 from telemetry import reference_id
 
 RULESET = "transfer-v3"
@@ -14,11 +14,7 @@ RULESET = "transfer-v3"
 @lru_cache(maxsize=1)
 def _skills():
     # Public task labels, not labels invented by the policy under review.
-    raw = checked(
-        STEWARD / "src/steward/world/scene_taxonomy.json",
-        "c47394893243a036b885e468250269fd4e333d024251bf421352a855c37e273a",
-    )
-    return {row["template"]: row["task"] for row in json.loads(raw)["labels"]}
+    return {row["template"]: row["task"] for row in load_taxonomy()["labels"]}
 
 
 def skill(row):

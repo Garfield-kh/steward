@@ -21,6 +21,7 @@ import rpc96
 import rsi_worker as worker
 import telemetry
 import promotion96
+import validation_cases
 
 
 def preflight(checks, decision="trial"):
@@ -49,6 +50,17 @@ class TestRSI(unittest.TestCase):
         self.assertTrue(set(reserved).isdisjoint(exp.catalog))
         self.assertTrue(exp.panel.keys() <= exp.catalog.keys())
         self.assertEqual((link96.ROOT / "revisions/base/guidance.txt").read_bytes(), b"")
+
+    def test_reviewed_labels_preserve_validation_and_reject_local_changes(self):
+        taxonomy = catalog96.load_taxonomy()
+        validation_cases.validate_coverage(taxonomy)
+        with TemporaryDirectory() as root:
+            path = Path(root) / "src/steward/world/scene_taxonomy.json"
+            path.parent.mkdir(parents=True)
+            taxonomy["groups"]["libero"]["train"].reverse()
+            path.write_text(json.dumps(taxonomy), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "Unexpected source revision"):
+                catalog96.load_taxonomy(Path(root))
 
     def test_evidence_and_inputs_remain_public(self):
         self.assertEqual(evidence96.evidence("h-r01-libero-0"), evidence96.DENIED)

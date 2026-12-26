@@ -20,6 +20,7 @@ BENCH = Path(os.environ.get("STEWARD_BENCH_ROOT", ROOT / "benchmarks")).expandus
 VENVS = Path(os.environ.get("STEWARD_VENVS", ROOT / "venvs")).expanduser().resolve()
 sys.path[:0] = [str(ROOT), str(SRC / "src")]
 import validation_cases as cases
+from catalog96 import load_taxonomy
 from steward import benchmark
 
 MANIFEST = cases.REVISION
@@ -97,7 +98,7 @@ def _validation(g, i):
     if type(i) is not int or i not in cases.CASES.get(g, {}):
         raise ValueError(f"Not a pinned validation task: {g}/{i}")
     cases.validate((BENCH / "config/benchmark-splits.v2.json").read_bytes())
-    cases.validate_coverage(read(SRC / "src/steward/world/scene_taxonomy.json"))
+    cases.validate_coverage(load_taxonomy(SRC))
     root, scenes, _ = benchmark._catalog(
         argparse.Namespace(bench_root=BENCH, split="validation", split_version="v2")
     )

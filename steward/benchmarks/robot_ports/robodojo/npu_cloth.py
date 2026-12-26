@@ -73,8 +73,9 @@ def topology(vertices, faces):
     ring = sum(np.cross(x[i]-x[j], x[k]-x[j])
                for i, j, k in ((a,b,opp[0]), (b,c,opp[1]), (c,a,opp[2])))
     ring /= np.maximum(np.linalg.norm(ring, axis=1, keepdims=True), 1.e-12)
-    # Half the rest double area, capped at the initial projection for existing folds.
-    bound = np.minimum(3*share, (np.cross(x[b]-x[a], x[c]-x[a])*ring).sum(1))
+    # Preserve the magnitude of the initial fold projection. A concave seam must not
+    # permit an inverted triangle after the settled cloth has opened.
+    bound = np.minimum(3*share, np.abs((np.cross(x[b]-x[a], x[c]-x[a])*ring).sum(1)))
     cursor = np.zeros(len(x), dtype=np.int32)
     for (i,j,k), (u,v,w), limit in zip(mapping[faces], opp.T, bound, strict=True):
         for vertex, first, second, third in ((i,u,v,w), (j,v,w,u), (k,w,u,v)):
@@ -137,7 +138,7 @@ class NpuCloth:
             raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
         self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
         try:
-            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v4
+            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v5
         except AttributeError as exc:
             raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3

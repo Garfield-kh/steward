@@ -31,6 +31,16 @@ def test_welded_edge_has_two_triangles_and_one_cross_spring():
     assert a[7] == pytest.approx(np.sqrt(2))
 
 
+def test_initially_inverted_seam_limits_inversion_after_unfolding():
+    # The faces start folded past a right angle. Their normals point in
+    # opposite directions and the projected area has magnitude below half.
+    p = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., .25, 1.]])
+    _, ids, model = topology(p, np.array([[0, 1, 2], [1, 0, 3]]))
+    ring = model[:, 3+4*SPRINGS:-1].reshape(len(model), SPRINGS, 4)
+    np.testing.assert_allclose(ring[ids[[0, 1, 2]], 0, 3], .25/np.sqrt(1.0625), rtol=1e-6)
+    assert ring[ids[3], 0, 3] == pytest.approx(.25)
+
+
 @pytest.mark.parametrize("face", [[0, 1, 3], [-1, 1, 2], [0, 1, 1], [1., 0., 2.]])
 def test_invalid_topology_never_reaches_the_device(face):
     with pytest.raises(ValueError):
@@ -266,9 +276,9 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
             world.step(target)
         assert cloth.counts == [3, 0]
         q = world.positions()
-        # The two wall rest offsets overlap by at most one particle diameter.
+        # With no table support, the compressed patch yields to the closed stop.
         gap = sum(q[6:8])+sum(world.pads[:2])
-        assert gap == pytest.approx(2*.004-.005, abs=1.e-5)
+        assert gap == pytest.approx(offset, abs=1.e-5)
         assert sum(q[14:]) < 1.e-5
         # The drive opens beyond one unloaded layer while remaining below
         # the original capture width. A squeezed patch must detach here.

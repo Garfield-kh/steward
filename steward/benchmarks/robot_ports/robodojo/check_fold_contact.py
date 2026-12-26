@@ -19,19 +19,25 @@ PADS = ("L_link7", "L_link8", "R_link7", "R_link8")
 JOINTS = [f"{side}_joint{i}" for side in "LR" for i in range(1, 9)]
 
 
+def finger_mesh(assets, index):
+    """Read the X5 finger triangles in their local link frame, in metres."""
+    path = assets/"Robots/x5/meshes"/f"link{index}.STL"
+    with path.open("rb") as stream:
+        stream.seek(80)
+        count = int.from_bytes(stream.read(4), "little")
+        record = [("normal", "<3f4"), ("points", "<f4", (3, 3)), ("tag", "<u2")]
+        records = np.fromfile(stream, dtype=record)
+    points = records["points"]
+    if not count or path.stat().st_size != 84 + 50*count or not np.isfinite(points).all():
+        raise ValueError(f"Invalid binary X5 mesh at {path}")
+    return points
+
+
 def pad_boxes(assets):
     """Match the distal 15.1 mm of the X5 collision mesh used by packed_link."""
     boxes = {}
     for index in (7, 8):
-        path = assets/"Robots/x5/meshes"/f"link{index}.STL"
-        with path.open("rb") as stream:
-            stream.seek(80)
-            count = int.from_bytes(stream.read(4), "little")
-            record = [("normal", "<3f4"), ("points", "<f4", (3, 3)), ("tag", "<u2")]
-            records = np.fromfile(stream, dtype=record)
-        points = records["points"].reshape(-1, 3)
-        if not count or path.stat().st_size != 84 + 50*count or not np.isfinite(points).all():
-            raise ValueError(f"Invalid binary X5 mesh at {path}")
+        points = finger_mesh(assets, index).reshape(-1, 3)
         distal = points[points[:, 0] >= points[:, 0].max() - .0151]
         lo, hi = distal.min(axis=0), distal.max(axis=0)
         if np.any(hi <= lo):

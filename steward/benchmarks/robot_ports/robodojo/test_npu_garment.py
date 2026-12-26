@@ -193,14 +193,19 @@ def test_finger_reflections_use_nearby_fabric_and_leave_other_surfaces_alone():
     rays[..., 0] = 1.
     raw = torch.full_like(xyz, .04)
 
-    def sample():
-        return light.shade(owner, xyz, rays, raw, torch.full_like(xyz, .04), torch.full((32, 32, 1), .8))
+    def sample(fresnel):
+        return light.shade(owner, xyz, rays, raw, torch.full_like(xyz, .04),
+                           torch.full((32, 32, 1), .8), torch.full_like(xyz, fresnel))
 
-    near = sample()
+    near = sample(.04)
+    grazing = sample(.6)
+    assert (grazing[:, 1:3, 2] > near[:, 1:3, 2]).all()
+    torch.testing.assert_close(grazing[:, [0, 3]], raw[:, [0, 3]])
     torch.testing.assert_close(near[:, [0, 3]], raw[:, [0, 3]])
     assert (near[:, 1:3, 2] > near[:, 1:3, 0]).all()
     light.update(torch.ones(2, 3))
-    far = sample()
+    far = sample(.04)
+    torch.testing.assert_close(sample(.6), far)
     assert (near[:, 1:3, 2] > far[:, 1:3, 2]).all()
     with pytest.raises(ValueError, match="FP32"):
         light.update(torch.zeros(3, 3, dtype=torch.float16))

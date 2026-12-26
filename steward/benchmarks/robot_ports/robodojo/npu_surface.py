@@ -148,7 +148,7 @@ class GarmentReflection:
         steps2 = (1 - filled) + 3 * (1 - first)
         self.distance2 = (steps2 * self.pitch.square() + (1 - second)).reshape(-1)
 
-    def shade(self, owner, xyz, reflection, linear, f0, metal):
+    def shade(self, owner, xyz, reflection, linear, f0, metal, fresnel):
         # A broad metal lobe needs only a half-resolution visibility estimate.
         start = xyz[::2, ::2, None, :]
         points = start + reflection[::2, ::2, None, :] * self.probes[:, None]
@@ -157,17 +157,24 @@ class GarmentReflection:
         index = (clamped * self.strides).sum(-1).int()
         d2 = self.distance2.index_select(0, index.flatten()).reshape(index.shape)
         outside = ((pos - clamped) * self.pitch).square().sum(-1)
-        hit = (torch.exp(-(d2 + outside) / self.scale2) * self.envelope).amax(-1)
+        probes = torch.exp(-(d2 + outside) / self.scale2) * self.envelope
+        hit = probes.amax(-1)
+        # Distant probes readily see through the opposing finger. Only a
+        # near, narrower lobe can support a direct grazing highlight.
+        near = probes[..., 0].square()
         # Only finger samples contribute to the filtered reflection.
         pads = self.is_pad.index_select(0, owner.flatten()).reshape(owner.shape)
         mask = pads[::2, ::2]
-        sample = torch.stack((hit * mask, mask), dim=0)[None]
+        sample = torch.stack((hit * mask, near * mask, mask), dim=0)[None]
         for _ in range(2):
             sample = F.avg_pool2d(sample, 15, stride=1, padding=7)
-        hit = sample[:, :1] / sample[:, 1:].clamp_min(.01)
+        hit = sample[:, :2] / sample[:, 2:].clamp_min(.01)
         hit = F.interpolate(hit, size=xyz.shape[:2], mode="bilinear", align_corners=False)
         weight = hit[0, 0, ..., None]
         # Opposed pads each shield roughly half of the environment.
+        # The direct return uses the near-field visibility on both paths.
+        visibility = hit[0, 1, ..., None]
+        f0 = f0 + .5 * visibility.square() * (fresnel - f0)
         inner = linear * (.5 * (1 - weight)) + self.bounce * f0 * metal * weight
         return torch.where(pads[..., None] > 0, inner, linear)
 
@@ -424,7 +431,7 @@ class StudioShader:
         diffuse = torch.where(metal > .7, diffuse * .18, diffuse)
         linear = base * (1 - metal) * diffuse + spec
         if self.fabric is not None:
-            linear = self.fabric_light.shade(owner, xyz, reflection, linear, f0, metal)
+            linear = self.fabric_light.shade(owner, xyz, reflection, linear, f0, metal, fresnel)
         bright = (linear - .46).clamp_min(0.)
         linear = linear + bright / (1 + bright / .54) - bright
         if self.fabric is not None:

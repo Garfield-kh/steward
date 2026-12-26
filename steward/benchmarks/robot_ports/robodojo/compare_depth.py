@@ -3,6 +3,7 @@
 Provide the official depth HDF5 and the original replay output folder. For
 stack_blocks also pass the matching frozen --poses and choose --backend.
 Only a contiguous run from reset with three complete views is comparable.
+Add --assets for an independent gripper opening estimate from the recorded wrist depths.
 """
 import argparse
 import csv
@@ -16,6 +17,7 @@ import numpy as np
 import camera_check
 import compare_demo_views as stack
 import replay_fold as fold
+import wrist_gap
 
 
 def garment_pixels(jpeg):
@@ -121,7 +123,7 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def compare(demo, run, poses, backend):
+def compare(demo, run, poses, backend, *, assets=None):
     """Use the identity of the recording and replay to select a paired experiment."""
     import h5py
 
@@ -152,10 +154,14 @@ def compare(demo, run, poses, backend):
         if motion["frames"] != len(frames):
             raise ValueError("Different trajectory and RGB-D lengths")
         depth, rows = measure(h5, folder, frames, garment=garment)
+        if assets is not None:
+            motion["wrist_gap"], openings = wrist_gap.measure(h5, assets, data)
+        else:
+            openings = []
     return dict(depth_sha256=digest, replay_demo_sha256=report["demo_sha256"], backend=backend,
                 replay_report_sha256=hashlib.sha256(raw).hexdigest(),
                 trajectory_sha256=file_digest(run/"trajectory.npz" if garment else poses),
-                motion=motion, depth=depth), rows
+                motion=motion, depth=depth), rows, openings
 
 
 def main():
@@ -163,17 +169,20 @@ def main():
     for key in ("demo", "run", "out"):
         parser.add_argument("--"+key, type=Path, required=True)
     parser.add_argument("--poses", type=Path)
+    parser.add_argument("--assets", type=Path, help="X5 assets for wrist_gap.csv and opening errors")
     parser.add_argument("--backend", choices=("npu", "cpu"), default="npu")
     args = parser.parse_args()
     if args.out.exists():
         parser.error("Choose a new output directory")
-    report, rows = compare(args.demo, args.run, args.poses, args.backend)
-    args.out.mkdir(parents=True)
-    with (args.out/"depth.csv").open("w", newline="", encoding="utf8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+    report, rows, openings = compare(args.demo, args.run, args.poses, args.backend, assets=args.assets)
     result = json.dumps(report, indent=2, allow_nan=False)
+    args.out.mkdir(parents=True)
+    for filename, values in (("depth.csv", rows), ("wrist_gap.csv", openings)):
+        if values:
+            with (args.out/filename).open("w", newline="", encoding="utf8") as f:
+                writer = csv.DictWriter(f, fieldnames=list(values[0]))
+                writer.writeheader()
+                writer.writerows(values)
     (args.out/"report.json").write_text(result+"\n", encoding="utf8")
     print(json.dumps(report["depth"]["overall"]))
 

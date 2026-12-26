@@ -6,6 +6,7 @@ import argparse
 from dataclasses import replace
 from http.client import HTTPException
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -51,6 +52,7 @@ class BenchmarkConsole:
         """Resolve the same trusted installation and split definitions as the CLI."""
         try:
             catalog = benchmark.console_catalog()
+            catalog["recordingAvailable"] = sys.platform == "linux"
             if catalog["requiresLinux"]:
                 cfg = self._chat
                 ready = bool(cfg and cfg.robot_home and cfg.dsh.is_file() and (cfg.robot_home / "profiles/ego").is_dir())
@@ -64,22 +66,33 @@ class BenchmarkConsole:
     def start(self, selection):
         """Revalidate the browser selection before starting one fixed CLI command."""
         keys = {"benchmark", "split", "index", "mode", "revision"}
-        if not isinstance(selection, dict) or set(selection) != keys:
+        allowed = keys | {"saveTrajectory", "saveFailedTrajectory"}
+        if not isinstance(selection, dict) or not keys <= selection.keys() <= allowed:
             raise HttpError(400, "请选择一个 benchmark 场景")
         name, split, index, mode = (selection[k] for k in ("benchmark", "split", "index", "mode"))
-        if (not isinstance(name, str) or name == "steward" or split not in benchmark.SPLITS
-                or type(index) is not int or index < 0 or mode not in ("smoke", "agent", "preview")):
+        if (not isinstance(name, str) or (name == "steward" and mode != "agent") or split not in benchmark.SPLITS
+                or type(index) is not int or index < 0 or mode not in ("smoke", "agent", "preview", "serve")):
             raise HttpError(400, "无效的 benchmark、划分、场景 ID 或运行模式")
+        save = selection.get("saveTrajectory", False)
+        if type(save) is not bool or (save and (mode not in ("agent", "serve") or sys.platform != "linux")):
+            raise HttpError(400, "请在 Linux 上运行任务或启动端口录制")
+        save_failed = selection.get("saveFailedTrajectory", False)
+        if type(save_failed) is not bool or (save_failed and not save):
+            raise HttpError(400, "保存失败轨迹需要同时开启保存成功轨迹")
         catalog = self.catalog()
         if selection["revision"] != catalog["revision"]:
             raise HttpError(409, "数据集划分已变化，请刷新目录后重新选择")
         group = catalog["groups"].get(name)
         if not group or index >= len(group["splits"].get(split, [])):
             raise HttpError(400, "所选划分中没有这个场景 ID")
+        if mode == "serve" and not (group["portOnly"] and save):
+            raise HttpError(400, "仅端口型 benchmark 支持启动端口录制")
         if group["portOnly"] and mode == "agent":
             raise HttpError(400, "该 benchmark 不提供智能体运行")
         if group["missing"]:
             raise HttpError(409, "缺少依赖：" + ", ".join(group["missing"]))
+        if save and catalog["requiresLinux"]:
+            raise HttpError(409, "预览模式不支持轨迹录制")
         local = catalog["requiresLinux"] and group.get("preview")
         if not local and (mode == "preview" or catalog["requiresLinux"]):
             raise HttpError(409, "此适配器需要 Linux，或不支持原生预览")
@@ -88,12 +101,17 @@ class BenchmarkConsole:
         native = local and mode == "agent"
         if native and not group["nativeAgent"]:
             raise HttpError(409, "本机运行需安装 robot-1 的 Ego 配置")
+        scenario = group["splits"][split][index]["name"] if name == "steward" else name
         args = [sys.executable, "-m", "steward.cli", "--root", str(self.root), "up", "--scenario",
-                "bench:" + name, "--split", split, "--index", str(index), "--bench-mode", mode, "--api-port", "0"]
+                "bench:" + scenario, "--split", split, "--index", str(index), "--bench-mode", mode, "--api-port", "0"]
+        if save:
+            args.append("--save-trajectory")
+        if save_failed:
+            args.append("--save-failed-trajectory")
         with self._lock:
             self._poll()
             resume = (native and self._preview_url and self._state["mode"] == "preview"
-                      and all(self._state[k] == v for k, v in selection.items() if k != "mode"))
+                      and all(self._state[k] == v for k, v in selection.items() if k in keys and k != "mode"))
             if self._closed or self._pending or (self._process is not None and not resume):
                 raise HttpError(409, "已有 benchmark 任务运行中或控制台正在关闭")
             try:
@@ -123,6 +141,7 @@ class BenchmarkConsole:
             except (OSError, ValueError, RuntimeError, benchmark.BenchmarkError, DownloadError) as exc:
                 raise HttpError(500, f"无法启动 benchmark：{exc}") from None
             self._log = log
+            self._scenario = "bench:" + scenario
             self._state = dict(selection, status="running")
             return self._state
 
@@ -169,7 +188,7 @@ class BenchmarkConsole:
         if missing := benchmark._missing(root, spec):
             raise HttpError(409, "资源不完整：" + ", ".join(missing))
         params = entry["params"]
-        body = spec.get("suite_bodies", {}).get(params.get("suite"), spec["body"])
+        body = benchmark.episode_body(root, spec, entry)
         port = benchmark._free_port()
         runs = self.root / "batches" / "benchmarks"
         runs.mkdir(parents=True, exist_ok=True)
@@ -184,6 +203,7 @@ class BenchmarkConsole:
             deadline = time.monotonic() + 900
             url = benchmark._connect(proc, out, port, body, 900, self._stop)
             initial = benchmark._score(out)
+            benchmark.check_libero_test(entry, initial)
             if mode == "smoke":
                 windows_benchmark.smoke(url, out, name, deadline, self._stop)
                 report = json.loads((out / "smoke.json").read_bytes())
@@ -392,7 +412,17 @@ class BenchmarkConsole:
         if self._worker is not None:
             self._progress()
             return
-        if self._process is None or self._process.poll() is None:
+        if self._process is None:
+            return
+        if self._process.poll() is None:
+            if self._state.get("mode") == "serve" and "robot" not in self._state:
+                for line in os.pread(self._log.fileno(), 32768, 0).splitlines():
+                    if line.startswith(b'{"robot":'):
+                        try:
+                            self._state["robot"] = json.loads(line)["robot"]
+                        except (ValueError, KeyError):
+                            # The subprocess may still be writing the address.
+                            continue
             return
         if self._preview_url:
             self._stop_sensors()
@@ -415,8 +445,10 @@ class BenchmarkConsole:
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(row, dict) and row.get("scenario") == "bench:" + state["benchmark"]:
+                if isinstance(row, dict) and row.get("scenario") == self._scenario:
                     state["status"] = row.get("status", state["status"])
+                    if "trajectory" in row:
+                        state["trajectory"] = row["trajectory"]
                     if row.get("error"):
                         state["error"] = str(row["error"])[:500]
         self._state = state

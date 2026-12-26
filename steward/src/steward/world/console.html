@@ -204,6 +204,8 @@
   .benchFields input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
   .benchFields select, .benchFields input { display: block; font-family: inherit; font-size: 14px; width: 100%; height: 34px; margin-top: 4px; }
   .benchFields button { height: 34px; }
+  #benchSaveLabel, #benchSaveFailedLabel { flex: none; display: flex; align-items: center; gap: 6px; height: 34px; color: var(--text); }
+  #benchSave, #benchSaveFailed { width: 16px; height: 16px; margin: 0; accent-color: var(--gt); }
   #benchLoad:enabled { color: var(--gt); border-color: var(--gt); }
   #benchHint, #benchResult { overflow-wrap: anywhere; margin-top: 8px; color: var(--muted); font-size: 13px; }
   #benchResult:not(:empty) { color: var(--text); }
@@ -292,6 +294,8 @@
       <label class="benchScene">场景实例<select id="benchInstance" disabled></select></label>
     </div>
     <button id="benchLoad" disabled>加载场景</button>
+    <label id="benchSaveLabel" hidden><input type="checkbox" id="benchSave" autocomplete="off">保存成功轨迹</label>
+    <label id="benchSaveFailedLabel" hidden><input type="checkbox" id="benchSaveFailed" autocomplete="off">同时保存失败轨迹</label>
     <button id="benchSmoke" hidden>场景自检</button>
     <button id="benchAgent" hidden>运行任务</button>
     <button id="benchStop" hidden>停止任务</button>
@@ -380,7 +384,7 @@
           <span class="sub">世界真实状态（WSim 渲染）</span>
           <select id="worldAppearance" aria-label="World State 材质" title="切换 World State 材质" hidden>
             <option value="flat">Flat · 平涂</option>
-            <option value="textured">Textured · 贴图</option>
+            <option value="textured" selected>Textured · 贴图</option>
           </select>
           <select id="worldObjectBounds" aria-label="包围盒物体" title="选择一个物体显示虚线包围盒" disabled>
             <option value="">包围盒 · 不显示</option>
@@ -2325,6 +2329,7 @@ function scenePicker() {
 
   function label(row) {
     if (world()) return row.index === undefined ? row.name : row.index + ' · ' + row.name;
+    if (row.taskName) return row.index + ' · LIBERO #' + row.liberoIndex + ' · ' + row.params.suite + ' · ' + row.taskName;
     return row.index + ' · ' + Object.entries(row.params).map(([k,v]) => k + '=' + v).join('  ');
   }
   function fill(select, prompt, items) {
@@ -2339,9 +2344,19 @@ function scenePicker() {
     $('benchSmoke').hidden = !preview() || running();
     $('benchSmoke').disabled = load.disabled;
     load.textContent = !group.value || world() ? '加载场景' : preview() ? '启动预览' : '场景自检';
-    agent.hidden = (running() && matches() && !continuePreview()) || !group.value || world()
-      || (data?.requiresLinux === true && !current()?.nativeAgent) || current()?.portOnly === true;
+    const port = current()?.portOnly === true;
+    const recordable = Boolean(group.value && !data?.requiresLinux && data?.recordingAvailable !== false
+      && (!world() || selected()?.index !== undefined));
+    agent.textContent = port ? '启动端口录制' : world() ? '独立运行任务' : '运行任务';
+    agent.hidden = (running() && matches() && !continuePreview()) || !group.value || (world() && !recordable)
+      || (data?.requiresLinux === true && !current()?.nativeAgent) || (port && !$('benchSave').checked);
     agent.disabled = Boolean(busy || current()?.install || (blocked && !continuePreview()));
+    $('benchSaveLabel').hidden = !recordable || (running() && matches());
+    $('benchSave').disabled = agent.disabled || $('benchSaveLabel').hidden;
+    if (!recordable) $('benchSave').checked = false;
+    $('benchSaveFailedLabel').hidden = $('benchSaveLabel').hidden || !$('benchSave').checked;
+    $('benchSaveFailed').disabled = $('benchSave').disabled || !$('benchSave').checked;
+    if (!$('benchSave').checked) $('benchSaveFailed').checked = false;
     refreshButton.disabled = busy;
     $('benchStop').hidden = !running();
     $('benchStop').disabled = busy;
@@ -2387,7 +2402,9 @@ function scenePicker() {
     if (preview()) return '预览不调用模型，不计分。';
     if (data.requiresLinux) return '此外部仿真器需要 Linux。当前主机可以浏览任务。';
     if (current().missing.length) return '当前服务器缺少 ' + current().missing.join('、');
-    return current().portOnly ? '仅支持端口自检。' : '外部场景独立运行，自检不调用模型。';
+    if (current().portOnly) return data.recordingAvailable === false ? '端口录制需要 Linux。'
+      : '勾选保存成功轨迹后，可启动端口录制并连接外部控制器。';
+    return '外部场景独立运行，自检不调用模型。';
   }
   const hasFrames = () => job.snapshots || (job.status === 'running' && (job.mode === 'preview' || job.phase));
   function describe() {
@@ -2407,7 +2424,9 @@ function scenePicker() {
     fill(scene, items.length ? '选择场景 ID（' + items.length + '）' : '选择场景 ID', items);
     describe();
   }
+  $('benchSave').onchange = buttons;
   split.onchange = () => {
+    $('benchSave').checked = false;
     filter.value = '';
     $('benchFilterLabel').hidden = entries().length < 50;
     showScenes();
@@ -2487,6 +2506,10 @@ function scenePicker() {
       job.cameras && job.instruction ? '' : job.task, states[job.status] || job.status, job.phase,
       job.packages && ('资源包 ' + job.prepared + '/' + job.packages),
       job.horizon && (job.steps + '/' + job.horizon + ' 步'), job.elapsed && (job.elapsed + ' 秒'),
+      running() && job.robot && '机器人端口 ' + job.robot,
+      job.trajectory?.status === 'saved' && '轨迹已保存到 ' + job.trajectory.path,
+      job.trajectory?.status === 'skipped' && '未保存轨迹',
+      job.trajectory?.status === 'error' && '轨迹保存失败，请检查运行日志',
       job.error].filter(Boolean).join(' · '));
     if (running()) timer = setTimeout(checkRun, job.phase ? 1000 : 2000);
   }
@@ -2505,7 +2528,7 @@ function scenePicker() {
     clearTimeout(timer);
     buttons();
     try {
-      if (action !== 'stop' && world()) {
+      if (action === 'smoke' && world()) {
         feedback('正在加载 ' + row.name + '…');
         const loaded = await loadWorld(row.name);
         describe();
@@ -2513,17 +2536,21 @@ function scenePicker() {
       } else {
         const request = action === 'stop' ? {} : { benchmark: group.value, split: split.value,
           index: row.index, revision: data.revision, mode: action };
+        if (['agent', 'serve'].includes(action) && !$('benchSaveLabel').hidden && $('benchSave').checked) {
+          request.saveTrajectory = true;
+          if ($('benchSaveFailed').checked) request.saveFailedTrajectory = true;
+        }
         feedback(action === 'stop' ? '正在停止…' : '正在启动…');
         renderRun(await api('POST', '/console/benchmark/' + (action === 'stop' ? 'stop' : 'run'), request));
       }
     } catch (e) {
-      if (!world() || action === 'stop') await checkRun();
+      if (!world() || action !== 'smoke') await checkRun();
       feedback(e.message);
     } finally { busy = false; buttons(); }
   }
   load.onclick = () => run(preview() ? 'preview' : 'smoke');
   $('benchSmoke').onclick = () => run('smoke');
-  agent.onclick = () => run('agent');
+  agent.onclick = () => run(current()?.portOnly ? 'serve' : 'agent');
   $('benchStop').onclick = () => run('stop');
   refreshButton.onclick = readCatalog;
   return { readCatalog, renderTask, worldScenario };

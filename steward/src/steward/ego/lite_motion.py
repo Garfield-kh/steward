@@ -7,25 +7,35 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from steward.ego.lite_port_motion import ReachabilityError, _tcp_cmd_to_odom_matrix, number, pose, prepare, rotation, xyzq
+from steward.ego.lite_port_motion import DUAL_ARM, ReachabilityError, _tcp_cmd_to_odom_matrix, number, pose, prepare, rotation, xyzq
 from steward.net import call, HttpError
+
+
+def _flags(command):
+    return "gripper" in command, "base" in command, "tcp" in command or "joints" in command
+
+
+def _checked_ticks(value, limit):
+    if type(value) is not int or not 1 <= value <= limit:
+        raise ValueError(f"Core timing must be an integer in 1..{limit}")
+    return value
 
 
 def _atomic(robot, verb, args):
     """Convert a single relative command to one measured, absolute waypoint."""
     args = dict(args)
-    twin = robot.group == "robotwin"
+    twin = robot.group in DUAL_ARM
     wp = {}
     if "ticks" in args:
         if twin:
-            raise ValueError("RoboTwin commands are synchronous. Omit ticks.")
+            raise ValueError("Dual-arm commands are synchronous. Omit ticks.")
         wp["ticks"] = args.pop("ticks")
     suffix = ""
     if twin:
         arm = str(args.pop("arm", "")).lower()
         suffix = {"l": "_left", "left": "_left", "r": "_right", "right": "_right"}.get(arm)
         if not suffix:
-            raise ValueError("Choose arm L or R for RoboTwin.")
+            raise ValueError("Choose arm L or R for this dual-arm robot.")
     if verb == "gripper":
         grip = args.pop("action", None)
         if grip not in ("open", "close"):
@@ -125,6 +135,15 @@ class LiteMotion:
             else:
                 raise ValueError("Supply waypoints or program_id.")
             cmds = prepare(rt.robot, wps, rt.corrections.snapshot())
+            rules = getattr(rt, "core_rules", None)
+            if rules is not None and rt.robot.group not in DUAL_ARM:
+                # Time only validated commands, before the plugin inspects the plan.
+                for wp, item in zip(wps, cmds):
+                    if "ticks" not in wp:
+                        default = rules.plan(*_flags(item["command"]), len(cmds))
+                        before = item["ticks"]
+                        item["ticks"] = _checked_ticks(default, 16)
+                        rt.audit("core", function="plan", before=before, after=item["ticks"])
             plan.update(
                 waypoints=deepcopy(wps),
                 commands=cmds,
@@ -225,6 +244,7 @@ class LiteMotion:
         try:
             start_step = self._steps()
             params = self._context(plan)
+            rules = getattr(rt, "core_rules", None)
             for i, item in enumerate(plan["commands"]):
                 cmd, total = item["command"], item["ticks"]
                 mode = str(item.get("mode") or "arrival")
@@ -335,7 +355,7 @@ class LiteMotion:
                     grippers = measured.get("grippers")
                     if isinstance(grippers, dict):
                         if isinstance(gcmd, dict):
-                            # RoboTwin dual-arm: check the specific arm(s) that closed
+                            # Dual-arm: check the specific arm(s) that closed
                             closed_arms = [
                                 arm_k for arm_k, gv in gcmd.items()
                                 if gv == "close" or (isinstance(gv, (int, float)) and not isinstance(gv, bool) and float(gv) <= 0.15)
@@ -366,9 +386,12 @@ class LiteMotion:
                 plateau_chunks = 0
                 gripper_settled_sync = False
                 stalled_exit = False
-                for offset in range(0, total, 4):
+                offset = 0
+                while offset < total:
                     if rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
+                    remaining = total - offset
+                    count = min(4, remaining)
                     ev = dict(job=job["id"], skill=job["skill"], phase=job["skill"], waypoint=i,
                               stage="tracking" if offset else "before_command",
                               base_motion="possible" if rt.robot.group == "robocasa" else "fixed",
@@ -377,6 +400,11 @@ class LiteMotion:
                     decision = self._event(job["skill"], "on_motion", params, ev)
                     if decision.get("action", "continue") != "continue":
                         raise InterruptedError(f'on_motion {decision["action"]}: {decision.get("reason", "")}')
+                    if rules is not None and rt.robot.group not in DUAL_ARM:
+                        interval = rules.execute(remaining, *_flags(cmd))
+                        chunk = min(remaining, _checked_ticks(interval, 4))
+                        rt.audit("core", function="execute", before=count, after=chunk)
+                        count = chunk
                     if rt._stop_event.is_set():
                         raise InterruptedError("Stopped")
                     if offset == 0:
@@ -387,9 +415,9 @@ class LiteMotion:
                             gripper_settled_sync = True
                         intended = cmd
                         sent += 1
-                    count = min(4, total-offset)
-                    if rt.robot.group != "robotwin":
+                    if rt.robot.group not in DUAL_ARM:
                         call("POST", rt.link.url + "/clock/wait", dict(seconds=.05*count,timeoutS=70),timeout=90)
+                    offset += count
                     ticks += count
                     measured = rt.robot.state()
                     rt.audit("actions", execution=ev, measured=measured, clock_ticks=ticks)
@@ -412,19 +440,19 @@ class LiteMotion:
                             job["log"].append(f"waypoint {i} contact_reached ({net_n:.2f}N)")
                             break
                     # Early exit ONLY on arrival/strict_arrival (contact and dwell preserve full tick budget)
-                    if mode in ("arrival", "strict_arrival") and rt.robot.group != "robotwin":
+                    if mode in ("arrival", "strict_arrival") and rt.robot.group not in DUAL_ARM:
                         if not has_motion and "gripper" in cmd and getattr(rt.robot.rig, "mobile", False):
-                            if gripper_settled_sync or (offset + count >= 8):
+                            if gripper_settled_sync or (offset >= 8):
                                 job["log"].append(f"waypoint {i} gripper_settled")
                                 break
                         if has_motion and isinstance(measured, dict):
-                            gripper_ok = ("gripper" not in cmd) or bool(getattr(rt.robot.rig, "mobile", False)) or (offset + count >= 8)
+                            gripper_ok = ("gripper" not in cmd) or bool(getattr(rt.robot.rig, "mobile", False)) or (offset >= 8)
                             if _is_arrived(measured) and gripper_ok:
                                 job["log"].append(f"waypoint {i} arrived")
                                 break
                             # Opt-in 12-tick window stall abort (strict_arrival or abort_on_stall=True ONLY;
                             # default arrival preserves full tick budget so damped OSC slow pushes on LIBERO never false-abort)
-                            if (mode == "strict_arrival" or bool(item.get("abort_on_stall"))) and offset >= 4:
+                            if (mode == "strict_arrival" or bool(item.get("abort_on_stall"))) and offset >= 8:
                                 if window_anchor is None:
                                     window_anchor = measured
                                     window_chunks = 0
@@ -443,7 +471,7 @@ class LiteMotion:
                                             stalled_exit = True
                                             break
                             # Non-destructive plateau early-exit for default arrival (strictly motionless: <1.5mm over 24 ticks / 1.2s)
-                            elif mode == "arrival" and not item.get("require_arrived") and offset >= 20:
+                            elif mode == "arrival" and not item.get("require_arrived") and offset >= 24:
                                 if plateau_anchor is None:
                                     plateau_anchor = measured
                                     plateau_chunks = 0
@@ -458,7 +486,7 @@ class LiteMotion:
                                             job["log"].append(f"waypoint {i} settled_plateau")
                                             break
                 else:
-                    if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group != "robotwin" and has_motion:
+                    if (mode in ("arrival", "strict_arrival") or item.get("require_arrived")) and rt.robot.group not in DUAL_ARM and has_motion:
                         measured = rt.robot.state()
                         if not _is_arrived(measured):
                             waypoint_residuals.append(_residual_info(measured, "timeout"))

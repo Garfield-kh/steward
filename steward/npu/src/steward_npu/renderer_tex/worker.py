@@ -97,6 +97,11 @@ def main():
             begin = time.perf_counter()
             if message["op"] == "ping":
                 reply = {"ok": True, "timing": {"worker_import_s": imported}}
+            elif message["op"] == "clear":
+                renderer = code = image = triangle = index = ids = depth = None
+                scenes.clear()
+                torch.npu.empty_cache()
+                reply = {"ok": True}
             elif message["op"] == "load":
                 if message["key"] not in scenes:
                     shim = SimpleNamespace(benchmark="steward", hbm_budget_bytes=budget,

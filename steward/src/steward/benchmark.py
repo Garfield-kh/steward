@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.request import urlopen
 
-from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation
+from steward.benchmark_download import SPLIT_PATHS, DownloadCache, DownloadError, installation, retired_world, split_manifest
 from steward.net import HttpError
 from steward.trajectory import default_root
 
@@ -57,7 +58,7 @@ def add_options(parser: argparse.ArgumentParser) -> None:
 
 def _version_option(parser):
     parser.add_argument("--split-version", choices=tuple(SPLIT_PATHS),
-                        help="partition for --split (default v2, or v1 for v1-only installations)")
+                        help="partition for --split (default v2.1 for the published catalog, v2 or v1 for older local catalogs)")
 
 
 def add_list_options(parser: argparse.ArgumentParser) -> None:
@@ -77,7 +78,7 @@ def _catalog(args):
     catalogs = cache.catalog(args.split, version) if cache else sorted((root / "scenarios").glob("*.toml"))
     scenes = {}
     for file in catalogs:
-        # Open variants do not have independent split assignments.
+        # The standalone open-object Worlds do not have split assignments.
         if args.split and file.name == "steward-open.toml":
             continue
         with file.open("rb") as stream:
@@ -85,6 +86,9 @@ def _catalog(args):
         if type(data.get("version")) is not int or data["version"] != 1 or not isinstance(data.get("scene"), dict):
             raise BenchmarkError(f"{file} needs version 1 and [scene.NAME] entries")
         for name, spec in data["scene"].items():
+            # The mounted and pinned TOML catalogs can still include old paired Worlds.
+            if file.name == "steward-open.toml" and retired_world(name):
+                continue
             if name in scenes or not re.fullmatch("[a-z][a-z0-9_-]*", name):
                 raise BenchmarkError(f"{file} has a duplicate or invalid scenario {name}")
             if not isinstance(spec, dict) or set(spec) - {"body", "python", "port", "smoke", "env", "params",
@@ -110,6 +114,20 @@ def _catalog(args):
                 raise BenchmarkError(f"{file} scene {name} overrides a managed environment variable")
             if cache:
                 cache.portable(name, spec)
+            if "adapters/steward/episode.py" in spec["port"]:
+                env = spec.setdefault("env", {})
+                env["STEWARD_BENCH_ROOT"] = "{root}"
+                env["PYTHONUTF8"] = "1"
+                if not cache:
+                    env["PYTHONPATH"] = os.pathsep.join(filter(None, (
+                        str(Path(__file__).resolve().parents[1]), env.get("PYTHONPATH"))))
+                # SFS records can select a newer scene revision than the catalog.
+                spec["requires"] = [p for p in spec.get("requires", [])
+                                    if not p.startswith("sources/steward/data/scenes/")]
+            if name in ("libero-pro", "libero-plus") and spec["python"] == f"envs/{name}/bin/python":
+                common = "envs/libero/bin/python"
+                if not (root / spec["python"]).exists() and (root / common).is_file():
+                    spec["python"] = common
             scenes[name] = spec
     if not scenes:
         raise BenchmarkError(f"install a scenario manifest under {root / 'scenarios'}")
@@ -188,7 +206,7 @@ def _roles(data, groups, scenes):
         if (not isinstance(entries, list)
                 or any(not isinstance(n, str) or n not in groups or n not in scenes for n in entries)
                 or len(set(entries)) != len(entries)):
-            raise BenchmarkError(f"invalid {role} in v2 split manifest")
+            raise BenchmarkError(f"invalid {role} in split manifest")
         return set(entries)
 
     holdouts, archived, ports = names("holdouts"), names("archived"), names("port_only")
@@ -201,19 +219,18 @@ def _roles(data, groups, scenes):
 
 def _select(root, scenes, split, benchmark, version=None):
     """Validate every collection before returning any row, even for a single index."""
-    if version is None:
-        version = "v2" if os.path.lexists(root / SPLIT_PATHS["v2"]) else "v1"
-    path = root / SPLIT_PATHS[version]
-    raw = path.read_bytes()
+    version, raw = split_manifest(root, version)
     data = json.loads(raw)
-    if (not isinstance(data, dict) or type(data.get("version")) is not int or f"v{data['version']}" != version
+    expected = {"v1": 1, "v2": 2, "v2.1": "2.1"}[version]
+    if (not isinstance(data, dict) or type(data.get("version")) is not type(expected) or data["version"] != expected
             or not isinstance(data.get("benchmarks"), dict)):
-        raise BenchmarkError(f"invalid benchmark split manifest: {path}")
+        raise BenchmarkError(f"invalid benchmark split manifest: {SPLIT_PATHS[version]}")
     groups = data["benchmarks"]
     holdouts, archived, ports = _roles(data, groups, scenes)
     digest = hashlib.sha256(raw).hexdigest()
     test_only = holdouts | ports
     seen, covered, rows = set(), set(), []
+    source_counts = {"libero-pro": 0, "libero-plus": 0}
     for group, partitions in groups.items():
         if not isinstance(partitions, dict) or set(partitions) != set(SPLITS):
             raise BenchmarkError(f"expected train, validation and test arrays for {group}")
@@ -226,10 +243,23 @@ def _select(root, scenes, split, benchmark, version=None):
             for index, entry in enumerate(entries):
                 if not isinstance(entry, dict) or not all(isinstance(v, str) for v in entry.values()):
                     raise BenchmarkError(f"invalid scene in {group}/{label}/{index}")
-                name = entry.get("scenario") if group == "steward" else group
+                libero_test = version == "v2.1" and group == "libero" and label == "test"
+                name = entry.get("scenario") if group == "steward" or libero_test else group
                 if name not in scenes or (group == "steward" and (set(entry) != {"scenario"} or name in groups)):
                     raise BenchmarkError(f"unexpected scene {name!r} in {group}/{label}")
                 fixed = {} if group == "steward" else entry
+                collection, position, extra = group, index, {}
+                if libero_test:
+                    # One canonical test order, with local indices for the two adapter-specific views.
+                    local = source_counts[name]
+                    source_counts[name] += 1
+                    fixed = {k: entry[k] for k in ("suite", "task-id", "init")}
+                    extra = {"liberoIndex": index, "sourceIndex": local, "taskName": entry["task_name"],
+                             "perturbation": entry["perturbation"]}
+                    if "difficulty" in entry:
+                        extra["difficulty"] = int(entry["difficulty"])
+                    if benchmark != "libero":
+                        collection, position = name, local
                 spec = scenes[name]
                 params = _parameters(spec, [f"{k}={v}" for k, v in fixed.items()])
                 key = (name, tuple(sorted(params.items())))
@@ -238,17 +268,17 @@ def _select(root, scenes, split, benchmark, version=None):
                 seen.add(key)
                 covered.add(name)
                 if (split is None or label == split) and benchmark in (None, group, name):
-                    rows.append({"scenario": "bench:" + name, "benchmark": group, "split": label,
-                                 "splitVersion": version, "holdout": group in holdouts,
-                                 "index": index, "params": params,
-                                 "fixed": sorted(fixed), "manifestSha256": digest})
+                    rows.append({"scenario": "bench:" + name, "benchmark": collection, "split": label,
+                                 "splitVersion": version, "holdout": libero_test or group in holdouts,
+                                 "index": position, "params": params,
+                                 "fixed": sorted(fixed), "manifestSha256": digest, **extra})
     if missing := scenes.keys() - covered - archived:
         raise BenchmarkError(f"unassigned benchmark scenes: {', '.join(sorted(missing))}")
     if not rows:
         reason = ""
         if benchmark in archived:
             reason = " (archived)"
-        elif benchmark in test_only:
+        elif benchmark in test_only or (version == "v2.1" and benchmark in source_counts):
             reason = " (test-only)"
         raise BenchmarkError(f"no scenes for {benchmark!r} in {version}/{split}{reason}")
     return rows
@@ -267,7 +297,10 @@ def console_catalog():
             groups[group] = {"splits": {}, "portOnly": spec.get("port_only", False),
                              "missing": [] if cache or group == "steward" else _missing(root, spec)}
         entries = groups[group]["splits"].setdefault(row["split"], [])
-        entries.append({"name": name, "params": row["params"], "index": row["index"]})
+        item = {"name": name, "params": row["params"], "index": row["index"]}
+        if "liberoIndex" in row:
+            item.update(taskName=row["taskName"], liberoIndex=row["liberoIndex"])
+        entries.append(item)
     _, complete, _ = _catalog(argparse.Namespace(bench_root=None, split=None))
     extra = sorted(complete.keys() - scenes.keys())
     if extra:
@@ -433,6 +466,45 @@ def _drive_agent(proc, out, api, config, stop=None, on_chat=None):
     return {"status": "passed" if score["success"] else "incomplete", "sessionId": session, "eval": score}
 
 
+_LIBERO_ROOMS = {"LIVING_ROOM_SCENE": "libero-mounted-panda-living-room",
+                 "STUDY_SCENE": "libero-mounted-panda-study"}
+
+
+def _libero_task_name(root, entry):
+    """Read the base suite's ordered task names without importing simulator code into Steward."""
+    if "liberoIndex" in entry:
+        return entry["taskName"]
+    params = entry["params"]
+    name = entry.get("name") or entry.get("scenario", "").removeprefix("bench:")
+    if name != "libero" or params.get("suite") not in ("libero_10", "libero_90"):
+        return ""
+    path = root / "sources/LIBERO-master/libero/libero/benchmark/libero_suite_task_map.py"
+    if not path.is_file():
+        return ""
+    try:
+        module = ast.parse(path.read_bytes(), filename=str(path))
+        for node in module.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "libero_task_map"
+                                                    for t in node.targets):
+                task = ast.literal_eval(node.value)[params["suite"]][int(params["task-id"])]
+                if isinstance(task, str):
+                    return task
+        raise ValueError("missing literal task name")
+    except (SyntaxError, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise BenchmarkError(f"cannot resolve LIBERO camera mount from {path} for {params}") from exc
+
+
+def episode_body(root, spec, entry):
+    """Select the camera mount for the arena while respecting explicit suite profiles."""
+    body = spec.get("suite_bodies", {}).get(entry["params"].get("suite"), spec["body"])
+    if body == "libero-mounted-panda":
+        task = _libero_task_name(root, entry)
+        for prefix, profile in _LIBERO_ROOMS.items():
+            if task.startswith(prefix):
+                return profile
+    return body
+
+
 def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     """Resolve a port or a POSIX smoke script using the same isolated environment on both entry points."""
     interpreter = str(root / spec["python"])
@@ -447,6 +519,10 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
         command = [arg.format_map(values) for arg in spec["smoke" if smoke else "port"]]
     except (KeyError, IndexError, AttributeError) as exc:
         raise BenchmarkError(f"invalid manifest placeholder {exc}") from exc
+    if body in _LIBERO_ROOMS.values() and not Path(env.get("STEWARD_PROFILE_PATH", "")).is_file():
+        from steward.assets.generated import GENERATED_DIR
+
+        env["STEWARD_PROFILE_PATH"] = str(GENERATED_DIR / f"{body}.yaml")
     if spec.get("native"):
         from steward.windows_benchmark import command as native_command
         command = native_command(spec["native"], command)
@@ -457,9 +533,19 @@ def _command(root, spec, params, body, port, out, renderer, *, smoke=False):
     return command, env
 
 
+def check_libero_test(entry, score):
+    """Refuse an adapter whose task order or initial state differs from the fixed test list."""
+    if "taskName" not in entry:
+        return
+    params = entry["params"]
+    if (score.get("task") != entry["taskName"] or score.get("suite") != params["suite"]
+            or str(score.get("task_id")) != params["task-id"] or str(score.get("init")) != params["init"]):
+        raise BenchmarkError(f"LIBERO v2.1 task mismatch, expected {params['suite']}/{entry['taskName']} at init 0")
+
+
 def _episode(args, root, spec, out, result):
     mode, params = result["mode"], result["params"]
-    body = spec.get("suite_bodies", {}).get(params.get("suite"), spec["body"])
+    body = episode_body(root, spec, result)
     result["body"] = body
     if mode in ("agent", "ego"):
         from steward.embodiments import EMBODIMENTS
@@ -479,7 +565,10 @@ def _episode(args, root, spec, out, result):
 
             raw = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".capture-", dir=out)))
             capture = live.Capture()
-            command, env = live.instrument(command, env, result["benchmark"], raw)
+            recording = result
+            if "liberoIndex" in result:
+                recording = result | {"benchmark": result["scenario"].removeprefix("bench:"), "index": result["sourceIndex"]}
+            command, env = live.instrument(command, env, recording["benchmark"], raw)
         with _adapter(command, root, env, out / "run.log") as proc:
             if mode == "smoke":
                 if native:
@@ -487,6 +576,8 @@ def _episode(args, root, spec, out, result):
 
                     deadline = time.monotonic() + timeout
                     url = _connect(proc, out, port, body, timeout)
+                    if "liberoIndex" in result:
+                        check_libero_test(result, _score(out, initial=True))
                     native_smoke(url, out, native, deadline)
                 elif proc.wait(timeout=timeout) != 0:
                     raise BenchmarkError(f"smoke test exited with status {proc.returncode}")
@@ -495,6 +586,8 @@ def _episode(args, root, spec, out, result):
                     raise BenchmarkError("adapter did not confirm a successful smoke test")
                 return {"status": "smoke_passed"}
             url = _connect(proc, out, port, body, timeout)
+            if "liberoIndex" in result:
+                check_libero_test(result, _score(out, initial=True))
             outcome = _drive(args, proc, out, url, body, mode, capture)
         if outcome["status"] == "awaiting_score":
             score = _score(out)
@@ -510,7 +603,7 @@ def _episode(args, root, spec, out, result):
             else:
                 try:
                     target = (args.trajectory_root or default_root()).resolve()
-                    outcome["trajectory"] = live.publish(target, out, raw, result | outcome, capture)
+                    outcome["trajectory"] = live.publish(target, out, raw, recording | outcome, capture)
                 except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as exc:
                     outcome["trajectory"] = {"status": "error", "error": f"Trajectory export failed: {exc}"}
         return outcome
@@ -535,7 +628,7 @@ def run_scenario(args) -> int:
         root, scenes, cache = _catalog(args)
         if args.split:
             rows = _select(root, scenes, args.split, name, cache.split_version if cache else args.split_version)
-            if args.all and name is None and mode == "agent" and (rows[0]["splitVersion"] == "v2" or args.save_trajectory):
+            if args.all and name is None and mode == "agent" and (rows[0]["splitVersion"] in ("v2", "v2.1") or args.save_trajectory):
                 rows = [row for row in rows if not scenes[row["scenario"].removeprefix("bench:")].get("port_only")]
                 if not rows:
                     raise BenchmarkError("no agent-enabled episodes in this split")
@@ -586,12 +679,13 @@ def run_scenario(args) -> int:
         failed = 0
         for row in rows:
             name = row["scenario"].removeprefix("bench:")
+            run_root = root
             if cache:
-                cache.prepare(name)
-                if missing := _missing(root, scenes[name]):
+                run_root = cache.prepare(name) or root
+                if missing := _missing(run_root, scenes[name]):
                     raise BenchmarkError(f"download incomplete for {name}: {', '.join(missing)}")
             out = Path(tempfile.mkdtemp(prefix=name + "-", dir=runs))
-            status = _run_one(args, root, scenes[name], out, row | {"mode": mode, "renderer": "native"})
+            status = _run_one(args, run_root, scenes[name], out, row | {"mode": mode, "renderer": "native"})
             if status == 130:
                 return status
             failed += status != 0

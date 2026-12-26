@@ -137,12 +137,16 @@ class TestCoreRuntime(unittest.TestCase):
         self.assertEqual(job["state"], "stopped")
         lm.rt.link.command.assert_not_called()
 
-    def test_twin_timing_is_fixed(self):
-        lm = self.motion("robotwin-aloha-agilex")
-        job = lm.atomic("gripper", dict(action="open", arm="R"))
-        self.assertEqual(job["state"], "succeeded")
-        self.assertEqual(job["postcondition"]["ticks"], 1)
-        self.rules.plan.assert_not_called()
-        self.rules.execute.assert_not_called()
-        lm.rt.link.command.assert_called_once_with({"gripper": {"R": "open"}})
-        self.clock.assert_not_called()
+    def test_dual_arm_timing_is_fixed(self):
+        for group in ("robotwin", "robodojo"):
+            with self.subTest(group=group):
+                # A gripper-only command needs no model-specific kinematics.
+                lm = self.motion("robotwin-aloha-agilex")
+                lm.rt.robot.group = group
+                job = lm.atomic("gripper", dict(action="open", arm="R"))
+                self.assertEqual(job["state"], "succeeded")
+                self.assertEqual(job["postcondition"]["ticks"], 1)
+                self.rules.plan.assert_not_called()
+                self.rules.execute.assert_not_called()
+                lm.rt.link.command.assert_called_once_with({"gripper": {"R": "open"}})
+                self.clock.assert_not_called()

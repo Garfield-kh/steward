@@ -9,6 +9,8 @@ Bridge and Universal Lite share public Robot Port sensors, independent scoring a
 | [Bridge](hooks/bridge.py) | `STEWARD_EGO_ENGINE=bridge` | The agent writes RGB-D and SAM 3 estimation code, then plans via explicit waypoints or a current `program_id`. Bridge serves its own HTTP API. |
 | [Universal Lite](../../src/steward/ego/universal_lite.py) | `STEWARD_EGO_ENGINE=universal_lite` | Native perception with explicit waypoints, TCP adjustments, gripper and base actions. Set `STEWARD_LITE_LEGACY_SKILLS=1` to restore the previous skills and prompt. |
 
+On synchronous dual-arm ports, Bridge and Lite send one command per waypoint. Omit `ticks`. The port advances the simulation, so Lite skips the RSI timing rules and neither engine sends an extra clock request.
+
 ## Run a validation episode
 
 Use an isolated Linux checkout. Follow the [tool instructions](TOOLS.md) to build DSH and run `install_dsh.py` after each build. Follow [NPU and SAM setup](NPU.md) for the image, models, data, virtual environments, `profile/` and local `agentic.local.sh`. Supply `DEEPSEEK_API_KEY` through a trusted environment.

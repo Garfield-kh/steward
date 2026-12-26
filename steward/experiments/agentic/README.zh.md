@@ -9,6 +9,8 @@
 | [Bridge](hooks/bridge.py) | `STEWARD_EGO_ENGINE=bridge` | Agent 从 RGB-D 和 SAM 3 编写估计程序，通过显式路点或本轮的 `program_id` 规划。使用独立的 HTTP Bridge。 |
 | [Universal Lite](../../src/steward/ego/universal_lite.py) | `STEWARD_EGO_ENGINE=universal_lite` | 保留原生感知，默认仅用显式路点、末端微调、夹爪和底盘控制。设置 `STEWARD_LITE_LEGACY_SKILLS=1` 可恢复旧版技能和提示。 |
 
+使用同步双臂端口时，Bridge 和 Lite 每个路点只发送一条命令，请省略 `ticks`。端口自行推进仿真，Lite 跳过 RSI 计时规则，两种引擎都不会额外请求推进时钟。
+
 ## 运行一个验证任务
 
 使用独立 Linux 副本。先按 [工具安装](TOOLS.md) 构建 DSH 并执行一次 `install_dsh.py`。按 [NPU 与 SAM](NPU.md) 准备镜像、模型、数据、虚拟环境、`profile/` 和仅本机使用的 `agentic.local.sh`。通过受信任的环境提供 `DEEPSEEK_API_KEY`。重建 DSH 后要重新运行工具安装器。

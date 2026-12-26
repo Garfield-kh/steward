@@ -14,7 +14,7 @@ from steward.ego.point_location import LOCATE, PointLocator
 from steward.ego.program_tracks import ProgramTracks
 from steward.ego.segmenter import Segmenter
 from steward.ego.plus_bench_hooks import Hooks
-from port_motion import Rig, pose, xyzq, rigid, prepare, COMMON, GUIDES
+from port_motion import DUAL_ARM, Rig, pose, xyzq, rigid, prepare, COMMON, GUIDES
 
 
 def read(f):
@@ -242,7 +242,7 @@ class Bridge:
                         reply=public(self.link.port,'/command',cmd)
                         if isinstance(reply,dict) and reply.get('ok') is False:raise RuntimeError('port did not execute command')
                     n=min(left,4)
-                    if self.group!='robotwin':
+                    if self.group not in DUAL_ARM:
                         public(self.link.port,'/clock/wait',dict(seconds=.05*n,timeoutS=70))
                     self.clock+=n;left-=n
                     now=self.link.state()

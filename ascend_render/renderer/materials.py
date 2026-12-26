@@ -220,7 +220,7 @@ class Materials:
             if shading_normal is None
             else unit(torch.where(dot(shading_normal, V) < 0, -shading_normal, shading_normal))
         )
-        vis, dist, fx, fy = visibility(P, cam, shadow) if shadow is not None else (None,) * 4
+        vis, dist, fx, fy = visibility(P, cam, shadow, self.fills) if shadow is not None else (None,) * 4
         ao = ambient(z.clamp_max(1600.0))
         rgb = torch.empty_like(P, memory_format=torch.contiguous_format)
         _brdf[(z.numel() // 256,)](
@@ -295,7 +295,7 @@ def lamp_cam(m, d, size):
 
 
 @triton.jit
-def _project_light(P, CAM, IDX, DIST, FX, FY, S: tl.constexpr, AREA: tl.constexpr):
+def _project_light(P, CAM, FILLS, IDX, DIST, FX, FY, S: tl.constexpr, AREA: tl.constexpr):
     # Project each camera sample once. Store fractional coordinates in FP32.
     i = tl.program_id(0) * 256 + tl.arange(0, 256)
     j = i + ((tl.program_id(0) * 256) // AREA) * (2 * AREA)
@@ -311,21 +311,50 @@ def _project_light(P, CAM, IDX, DIST, FX, FY, S: tl.constexpr, AREA: tl.constexp
     y = tl.minimum(S - 3.0, tl.maximum(2.0, y))
     ix = x.to(tl.int32)
     iy = y.to(tl.int32)
-    tl.store(IDX + i, iy * S + ix)
+    index = iy * S + ix
+    if FILLS is not None:
+        # The second map contains visibility on the horizontal receiver, not depth.
+        table = tl.abs(tl.load(P + j + 2 * AREA) - tl.load(FILLS + 10)) < 0.025
+        table = table & (tl.abs(tl.load(P + j) - tl.load(FILLS + 8)) <= tl.load(FILLS + 11))
+        table = table & (tl.abs(tl.load(P + j + AREA) - tl.load(FILLS + 9)) <= tl.load(FILLS + 12))
+        d = tl.where(table, 0.0, d)  # zero marks prefiltered visibility for the BRDF
+        index = tl.where(table, index + S * S, index)
+    tl.store(IDX + i, index)
     tl.store(DIST + i, tl.where(valid, d, -1.0))
     tl.store(FX + i, x - ix.to(tl.float32))
     tl.store(FY + i, y - iy.to(tl.float32))
 
 
-def visibility(P, cam, z):
+def worktop_visibility(cam, z, height):
+    """Filter occlusion in light space. Penumbra grows with caster height (cm)."""
+    _, ray = to_world(cam[None], z.shape[0])
+    gap = (cam[2] - height) + ray[0, 2] * z
+    # Blend continuously between contact, middle and distant casters.
+    blocked = ((gap - 0.25) / 0.65).clamp(0, 1)
+    middle = ((gap - 2) / 8).clamp(0, 1)
+    far = ((gap - 10) / 18).clamp(0, 1)
+
+    def tent(mask, size):
+        a = F.avg_pool2d(mask[None, None], size, 1, size // 2)
+        return F.avg_pool2d(a, size, 1, size // 2)[0, 0]
+
+    occlusion = blocked - middle + tent(middle - far, 3) + tent(far, 5)
+    # Counteract highlight compression so the transition stays visible on white.
+    return (1 - occlusion.clamp(0, 1)).square()
+
+
+def visibility(P, cam, z, fills):
     s = z.shape[1]
     count = P.numel() // 3
     idx = torch.empty(count, device=P.device, dtype=torch.int32)
     dist, fx, fy = torch.empty((3, count), device=P.device).unbind()
-    _project_light[(count // 256,)](P.contiguous(), cam, idx, dist, fx, fy, s, P.shape[-1] ** 2)
+    _project_light[(count // 256,)](P.contiguous(), cam, fills, idx, dist, fx, fy, s, P.shape[-1] ** 2)
     # Fetch all nine depths together. Texel centers are at i + 0.5.
+    if fills is not None:
+        z = torch.cat((z, worktop_visibility(cam, z, fills[10])), 0)
+    # The projection margin excludes taps across the seam between maps.
     pad = F.pad(z, (1, 1, 1, 1))
-    pcf = torch.stack([pad[y : y + s, x : x + s] for y in range(3) for x in range(3)], -1)
+    pcf = torch.stack([pad[y : y + z.shape[0], x : x + s] for y in range(3) for x in range(3)], -1)
     hits = pcf.view(-1, 9).index_select(0, idx).T.contiguous()
     return hits, dist, fx, fy
 
@@ -413,9 +442,13 @@ def _brdf(
         for tap in tl.static_range(9):
             wx = left if tap % 3 == 0 else right if tap % 3 == 2 else 1.0 - left - right
             wy = top if tap // 3 == 0 else bottom if tap // 3 == 2 else 1.0 - top - bottom
-            delta = tl.load(VIS + tap * PIX + i) - dist + bias
+            sample = tl.load(VIS + tap * PIX + i)
+            delta = sample - dist + bias
             q = tl.minimum(1.0, tl.maximum(0.0, delta * 0.55 + 0.5))
-            v += q * q * (3.0 - 2.0 * q) * wx * wy
+            weight = q * q * (3.0 - 2.0 * q)
+            if FILLS is not None:
+                weight = tl.where(dist == 0.0, sample, weight)
+            v += weight * wx * wy
         v = tl.where(dist < 0.0, 1.0, v)
         if SHADOW_SHARE < 1.0 and FILLS is None:
             v = 1.0 - SHADOW_SHARE * (1.0 - v)

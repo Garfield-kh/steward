@@ -13,7 +13,7 @@ import npu_garment as garment
 from npu_normals import LinkNormals
 from npu_surface import (
     GarmentReflection, HandOcclusion, StudioShader, _attributes, _fabric_atlas,
-    _fabric_lod, _fabric_mips, _fibre, _minify_fabric, _table_transmission,
+    _fabric_lod, _fabric_mips, _fibre, _minify_fabric, _studio_diffuse, _table_transmission,
 )
 from port import Rig
 
@@ -306,3 +306,14 @@ def test_minified_threads_preserve_linear_energy_wrap_and_leave_other_pixels_unc
     actual = _minify_fabric(mips, uv, torch.tensor([.5, .5, 9., 0., 9.]), base, mask)
     expected = torch.tensor([[.25, .5, .5], [.25, .5, .5], [.5, 1., .25], [0., 0., 0.], [0., 0., 0.]])
     torch.testing.assert_close(actual, expected)
+
+
+def test_contact_occlusion_only_dims_the_tables_ambient_diffuse_light():
+    top = torch.tensor([False, True, True, True, True, True])[:, None]
+    ao = torch.tensor([0., 0., 1., 0., .25, 1.])[:, None]
+    facing = torch.tensor([.5, 0., 0., 1., 1., 1.])[:, None]
+    shadow = torch.tensor([0., 0., 0., .5, .5, .5])[:, None]
+    light = _studio_diffuse(top, ao, facing, shadow)
+    torch.testing.assert_close(light[:3, 0], torch.tensor([.81, 0., .40]))
+    direct = .82 * (1 - .58*.5)
+    torch.testing.assert_close(light[3:, 0], direct + torch.tensor([0., .10, .40]))

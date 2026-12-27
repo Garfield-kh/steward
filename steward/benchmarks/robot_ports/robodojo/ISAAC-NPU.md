@@ -59,7 +59,7 @@ This checks the default evaluation layout (seed 0, layout 0, shirt 00009). Use `
 
 Particles attach relative to both inner pad faces during closure. AscendC estimates the layer count from attached rest area. Normal stiffness scales with bending stiffness and the squared ratio of particle diameter to pad span, with both pads and the layers in series. Table support leaves a minimum gap of one wall rest offset minus one solid radius (1.5 mm here). Suspended folds compress down to the mechanical stops (0.807 mm). A smooth taper spreads the displacement beyond the pads. Velocity uses unloaded coordinates. Opening the fingers releases the cloth when compression vanishes or the opening threshold is reached. The particle material controls bulk drag. Each stretch and bend spring damps only relative displacement along its current axis. The XPBD step scales this term by spring damping divided by stiffness and microstep duration.
 
-At the start and midpoint of each microstep, an oriented area constraint uses area-weighted normals of edge neighbours to resist collapse and inversion. The lower bound is the smaller of half the rest area and the magnitude of the initial projected area. Self-contact refreshes at the midpoint. After compression, each vertex keeps the two deepest distinct directions from separating-axis tests against nearby pad boxes. Contacts on one hand use local axes for the angle test so interpolation and rotation preserve perpendicular corners. The deepest contact gets 10 µm of clearance. If the second normal is within 90° and the vertex still penetrates, a tangent step on the first plane clears the second by about 0.48 µm. Opposing contacts or more than two planes can still overlap. The pads receive compression and table support feedback. The model omits impulses from triangle corrections, full garment weight, overload slip and continuous collision detection. The finger shader samples a garment voxel grid and limits grazing highlights by near-field visibility. Rebuild both shared libraries in a new directory after upgrading. Dark arm housings reflect the sky or tabletop according to the reflected ray. A blurred top projection of the moving cloth approximates its contribution. Tilted folds under the hands receive indirect light tinted by the fabric.
+At the start and midpoint of each microstep, an oriented area constraint uses area-weighted normals of edge neighbours to resist collapse and inversion. The lower bound is the smaller of half the rest area and the magnitude of the initial projected area. Self-contact refreshes at the midpoint. After compression, each vertex keeps the two deepest distinct directions from separating-axis tests against nearby pad boxes. If one vertex overhangs a pad corner and the other two are between the jaws with at least one over the pad, the contact plane pivots around the anchored edge. The support corner is offset by 10 µm along the incoming normal. Only the overhanging vertex moves. A change of support corner, a step over one particle diameter, an overshoot past the opposite jaw or a degenerate plane falls back to the separating axes. Contacts on one hand use local axes for the angle test so interpolation and rotation preserve perpendicular corners. The deepest contact gets 10 µm of clearance. If the second normal is within 90° and the vertex still penetrates, a tangent step on the first plane clears the second by about 0.48 µm. Opposing contacts or more than two planes can still overlap. The pads receive compression and table support feedback. The model omits impulses from triangle corrections, full garment weight, overload slip and continuous collision detection. The finger shader samples a garment voxel grid and limits grazing highlights by near-field visibility. Rebuild both shared libraries in a new directory after upgrading. Dark arm housings reflect the sky or tabletop according to the reflected ray. A blurred top projection of the moving cloth approximates its contribution. Tilted folds under the hands receive indirect light tinted by the fabric.
 
 For the separate [official X5 RGB-D recording](https://modelscope.cn/api/v1/datasets/RoboDojo-Benchmark/RoboDojo/repo?Revision=ec971650b4949d81893d5daa0f30f2ae744f9548&FilePath=data/RoboDojo_depth/fold_clothes/arx_x5/data/episode_0000002.hdf5), install `h5py`, use a fresh output path and put the file at `demo` below. The replay checks the HDF5 digest and also accepts the [RGB edition](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5). Both have identical JPEGs, camera calibration, 14-component actions and states across 306 frames. The script fits shirt 00004's initial pose and material using this demonstration, starting with a copy of seed 0, layout 1. The original templates stay unchanged. Camera intrinsics come from the recording and wrist poses come from the simulated X5.
 
@@ -82,27 +82,29 @@ Both runs stop at the first local terminal state. All 299 usable actions in 0000
 
 The shader estimates the pixel footprint from the visible triangle's UV gradients. The shorter axis sets the texture level to retain transverse threads. Loading builds linear RGB mipmaps. Ascend performs wrapped trilinear sampling and reduces the metal highlight limiter and camera blur for distant filtered cloth. Close wrist views keep the fine texture.
 
-The earlier [stars](isaac-fold-stars.csv) and [checks](isaac-fold-checks.csv) results isolate the table and dye changes. Below, `previous_` uses the last of those versions with one contact correction per vertex. For `shader_only_`, the new renderer reuses all its joint states, vertices and cameras. All 1,776 depth maps match pixel for pixel. Unprefixed columns use the new contact solver and shader together, replaying the actions and matching recording digest, layout and frame index. Both recordings informed development.
+The `previous_` columns use the two-plane contact results for [stars](isaac-fold-stars-edge.csv) and [checks](isaac-fold-checks-edge.csv). Table contact occlusion previously darkened direct light and reflections twice. It now affects only ambient diffuse light. The shadow map and reflected visibility each apply once. For `shader_only_`, the renderer reuses all previous joints, vertices and cameras. All 1,776 depth maps match pixel for pixel. Unprefixed columns replay the actions with the updated solver and shader, matching recording digest, layout and frame index. Both recordings informed development.
 
-| Per-frame data | [Stars 0000002](isaac-fold-stars-edge.csv) | [Checks 0000000](isaac-fold-checks-edge.csv) |
+| Per-frame data | [Stars 0000002](isaac-fold-stars-corner.csv) | [Checks 0000000](isaac-fold-checks-corner.csv) |
 |---|---:|---:|
 | First development pass / RGB-D views | 298 / 897 | 292 / 879 |
-| RGB MAE (0–255), previous / shader only / both | 15.843 / 15.844 / 15.844 | 17.670 / 17.509 / 17.514 |
-| RGB MAE, head / left wrist / right wrist | 12.42 / 17.30 / 17.81 | 13.33 / 19.08 / 20.13 |
+| RGB MAE (0–255), previous / shader only / both | 15.844 / 14.963 / 14.963 | 17.514 / 16.830 / 16.822 |
+| RGB MAE, head / left wrist / right wrist | 11.58 / 16.74 / 16.57 | 12.55 / 18.68 / 19.24 |
 | Full optical depth MAE / p95 (mm) | 3.874 / 16 | 3.996 / 18 |
-| Within 5 mm / head shirt depth MAE (mm) | 85.80% / 4.83 | 85.36% / 4.01 |
+| Within 5 mm / head shirt depth MAE (mm) | 85.80% / 4.83 | 85.39% / 4.01 |
 | Wrist camera centre / optical axis | 1.661 mm / 0.285° | 1.695 mm / 0.299° |
-| Finger gap MAE from wrist depth (mm) | 0.327 | 0.464 |
-| Visible height MAE (mm), frame mean | 4.11 | 4.01 |
-| Final p95 height, reference / simulated (mm) | 58.68 / 46.87 | 60.92 / 46.02 |
-| Final silhouette IoU, previous / both | 83.21% / 83.24% | 68.83% / 65.20% |
-| Pad intrusion frames, previous / both | 0 / 0 | 3 / 0 |
-| Self-crossing frames / triangle pairs | 27 / 95 | 88 / 658 |
-| Three-view readback median / p90 (ms) | 469 / 497 | 475 / 502 |
+| Finger gap MAE from wrist depth (mm) | 0.327 | 0.465 |
+| Visible height MAE (mm), frame mean | 4.11 | 4.04 |
+| Final p95 height, reference / simulated (mm) | 58.68 / 46.87 | 59.98 / 48.40 |
+| Final silhouette IoU, previous / both | 83.24% / 83.22% | 65.20% / 66.28% |
+| Pad intrusion frames, previous / both | 0 / 0 | 0 / 0 |
+| Self-crossing frames / triangle pairs | 27 / 95 | 80 / 507 |
+| Three-view readback median / p90 (ms) | 453 / 481 | 463 / 489 |
 
-Timing excludes the first four captures, physics, stage updates and disk writes. With the shader alone, head MAE for the checks fell from 13.79 to 13.33 while overall MAE for the stars rose slightly. The 9,625 particles in 0000000 took 6,240 microsteps. Previously the left pad intersected the checks at frames 62, 65 and 67, up to 0.0176 mm deep. The original runs had 95 and 817 self-crossing pairs. Both final frames are now clear, but the checks still have 34 crossing pairs at frame 171. Their mean height error fell while final silhouette IoU dropped by 3.63 percentage points and final p95 height was 14.89 mm below the recording.
+Timing excludes the first four captures, physics, stage updates and disk writes. RGB MAE fell in 743/897 views of the stars and 699/879 views of the checks. The largest increases were 1.35 at left wrist frame 211 and 1.30 at left wrist frame 204 respectively.
 
-`mask_iou` compares two estimated colour masks before erosion. Each pattern has its own blue threshold. Shading and dynamics can both change the common visible region, so the reference p95 height also depends on the run. Pad checks cover only the four collision boxes at recorded instants.
+In the last 2 ms microstep of frame 174 on the checks, the previous solver had zero crossing pairs before and after compression, then 24 after pad and table projection. Anchoring the edge between the jaws reduced crossings from 334 to 64 at frames 166–180 but increased them from 31 to 150 at frames 221–244. The total fell from 658 to 507 pairs, peaking at 51 at frame 240. Both final frames were clear. Pad checks cover only the four collision boxes at recorded instants.
+
+`mask_iou` compares two estimated colour masks before erosion. Each pattern has its own blue threshold. Both shading and dynamics affect the common visible region, so recorded p95 height also depends on the sample. For the checks, final p95 height was 11.57 mm below the recording and mean visible height MAE rose from 4.01 to 4.04 mm.
 
 | Checks at reset | Left wrist at step 65 | Head at step 292 |
 |---|---|---|
@@ -238,18 +240,18 @@ python "$port/replay_demo.py" --backend isaac-npu --assets "$ROBODOJO_ASSETS" \
 
 This RGB file stores the next arm measurements and gripper commands as action targets, three JPEG streams, camera calibration and flange poses. It has no original evaluation layout, drive substeps, independent finger encoders, object poses, depth or device telemetry. The replay estimates block positions by projecting three annotated top-face centres onto the plane 35 mm above the table. The recorded wrist views at steps 35, 120 and 197 match the projected 35 mm silhouettes. Full-frame RGB metrics compare equal frame indices including camera tracking and layout errors. Replaying measured targets measures tracking error.
 
-## Independent lighting check
+## Lighting check on blocks
 
-[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) did not inform lighting changes. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 12.45 for NPU.
+[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) was used to compare two table occlusion settings. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 12.39 for NPU.
 
 | View | CPU MAE | NPU MAE | CPU PSNR (dB) | NPU PSNR (dB) |
 |---|---:|---:|---:|---:|
-| Head | 13.44 | 12.10 | 21.87 | 22.82 |
-| Left wrist | 11.96 | 10.92 | 23.94 | 24.42 |
-| Right wrist | 15.73 | 14.30 | 21.72 | 22.20 |
-| All | 13.71 | 12.44 | 22.40 | 23.05 |
+| Head | 13.44 | 11.62 | 21.87 | 23.16 |
+| Left wrist | 11.96 | 11.11 | 23.94 | 24.18 |
+| Right wrist | 15.73 | 14.45 | 21.72 | 22.05 |
+| All | 13.71 | 12.39 | 22.40 | 23.04 |
 
-NPU had lower RGB MAE against the official JPEGs in 789 of [804 views](isaac-views-0000001.csv). CPU and NPU differed by 3.75 RGB levels on average. The coating change lowered NPU MAE on 771 of 804 views compared with the previous coating. Errors against the recording include replay and lighting differences. The previous archive used gripper targets as finger positions. Synchronizing poses cut maximum overlap between four pad boxes and three blocks from 17.13 to 0.0143 mm across 268 frames. This check excludes intermediate substeps.
+NPU had lower RGB MAE against the official JPEGs than CPU in 749 of [804 views](isaac-views-0000001.csv). CPU and NPU differed by 5.46 RGB levels on average. We reused the CPU images at identical poses. The ambient occlusion change lowered NPU MAE on 483 views. Head MAE fell from 12.10 to 11.62. Left and right wrist MAEs rose from 10.92 to 11.11 and from 14.30 to 14.45 respectively. Errors against the recording include replay and lighting differences. The previous archive used gripper targets as finger positions. Synchronizing poses cut maximum overlap between four pad boxes and three blocks from 17.13 to 0.0143 mm across 268 frames. This check excludes intermediate substeps.
 
 Use the NPU environment with the CPU raster extension and `h5py`. Add `--frames 35 52 145 210` for a short run. The default only renders. Add `--verify-replay` to replay 267 actions and check every body and camera pose before rendering. Use the updated archive supplied with the code. The earlier one lacks synchronized cameras.
 

@@ -90,6 +90,12 @@ def _fibre(base, shadow, nv):
     return .205 * base.amax(-1, keepdim=True) * (1 - .62 * shadow) + .05 * (1 - nv).square()
 
 
+def _studio_diffuse(top, occlusion, facing, shadow):
+    """Occlude the table's ambient term once. The shadow map attenuates direct light."""
+    ambient = torch.where(top, .40 * occlusion, .40)
+    return ambient + .82 * facing * (1 - .58 * shadow)
+
+
 def _table_transmission(diffuse, grazing):
     """Normalize transmission through the coating to unit cosine-weighted mean."""
     # For a Schlick term (1 - cos(theta))^5 the mean reflected fraction is 1/21.
@@ -516,7 +522,9 @@ class StudioShader:
         env = fine * (1 - blend) + broad * blend
         shadow = self._shadow(xyz, owner)
         facing = (normals * self.sun).sum(-1, keepdim=True).clamp_min(0.)
-        diffuse = .40 + .82 * facing * (1 - .58 * shadow)
+        x, y = ((points[..., :2] + 1) * 384 - .5).unbind(-1)
+        occlusion = _sample(self.contact, x, y, 768, 768)
+        diffuse = _studio_diffuse(top, occlusion, facing, shadow)
         grazing = (1 - nv).pow(5)
         diffuse = torch.where(top, _table_transmission(diffuse * 2.72, grazing), diffuse)
         block, wood, floor = (x[..., None] > 0 for x in (block, wood, floor))
@@ -573,9 +581,6 @@ class StudioShader:
             tilt = 1 - normals[..., 2:].clamp(0., 1.).square()
             cloth = cloth * visible * (1 - (1 - base) * (1 - visible) * tilt)
             linear = torch.where((owner == 0)[..., None], cloth, linear)
-        x, y = ((points[..., :2] + 1) * 384 - .5).unbind(-1)
-        occlusion = _sample(self.contact, x, y, 768, 768)
-        linear = torch.where(top, linear * occlusion, linear)
         linear = torch.where(miss[..., None], _sky(self.sky, -view), linear)
         image = (255 * linear.clamp(0, 1).pow(1 / 2.2)).round()
         # Suppress isolated subpixel glints on the faceted black X5 housings.

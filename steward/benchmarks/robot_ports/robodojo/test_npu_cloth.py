@@ -311,3 +311,58 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
         if cloth is not None:
             cloth.close()
         world.close()
+
+
+@device
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("fan,rotated", [(False, False), (True, False), (False, True)])
+def test_two_faces_at_a_pad_corner_clear_both_planes(reverse, fan, rotated):
+    from types import SimpleNamespace
+    from check_fold_contact import triangle_depth
+    import torch
+    import torch_npu
+
+    torch.npu.set_device(0)
+    # The common edge enters the positive X and Y faces by 0.5 and 0.3 mm.
+    # The two triangles have different separating axes at the same pad.
+    half = np.array([.0075, .0015, .009])
+    center = np.array([.15, .0225, 1.])
+    points = np.array([[.007, .0012, -.004], [.007, .0012, .004],
+                       [0., .0012, 0.], [.007, -.006, 0.]])
+    faces = np.array([[0, 1, 2], [1, 0, 3]])
+    if fan:
+        # A second triangle on the deeper X plane also meets vertex zero.
+        points = np.vstack((points, [.007, -.006, -.008]))
+        faces = np.vstack((faces, [3, 0, 4]))
+    if reverse:
+        faces = faces[::-1].copy()
+    rotation = np.eye(3, dtype=np.float32)
+    origin = np.array([0., 0., 1.])
+    if rotated:
+        # A measured X5 rotation. The two pad axes are perpendicular to FP32 precision.
+        rotation = np.array([[-.49243909, -.59658223, -.63371378],
+                             [.55330676, -.77662802, .30116534],
+                             [-.67182970, -.20233247, .71253508]], dtype=np.float32)
+        assert rotation[:, 0] @ rotation[:, 1] < 0
+    world = origin + (points + center - origin) @ rotation.T
+    assert (triangle_depth(points[faces], half) > 0).all()
+    mesh = SimpleNamespace(vertices=world.astype(np.float32), faces=faces)
+    layout = inputs()
+    layout["Garment"]["Top_Long"][0]["physics"]["particle_material"]["gravity_scale"] = 0.
+    pads = [.001, .001, .15, 0., half[0], half[2], half[1]]
+    cloth = NpuCloth(mesh, layout, torch.device("npu:0"), pads=pads)
+    try:
+        # Activate the pad only at the last sample to isolate the face projection.
+        pose = torch.zeros((21, 2, 16), device=cloth.device, dtype=torch.float32)
+        pose[:, 0, 2] = 1.
+        pose[:, 0, 3:12] = torch.as_tensor(rotation.T.copy(), device=cloth.device).reshape(9)
+        pose[:, 0, 12:15] = .020
+        pose[-1, 0, 15] = 1.
+        cloth.advance(pose)
+        result = (cloth.vertices - origin) @ rotation + origin - center
+        np.testing.assert_array_equal(triangle_depth(result[faces], half), np.zeros(len(faces)))
+        assert (result[:2, :2] >= half[:2]).all()
+        np.testing.assert_allclose(result[:, 2], points[:, 2], atol=1.e-6)
+        assert np.max(np.linalg.norm(result-points, axis=1)) < .00061
+    finally:
+        cloth.close()

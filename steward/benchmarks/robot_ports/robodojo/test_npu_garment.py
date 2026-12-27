@@ -11,7 +11,10 @@ pytest.importorskip("cv2")
 
 import npu_garment as garment
 from npu_normals import LinkNormals
-from npu_surface import GarmentReflection, HandOcclusion, StudioShader, _attributes, _fabric_atlas, _fibre, _table_transmission
+from npu_surface import (
+    GarmentReflection, HandOcclusion, StudioShader, _attributes, _fabric_atlas,
+    _fabric_lod, _fabric_mips, _fibre, _minify_fabric, _table_transmission,
+)
 from port import Rig
 
 
@@ -259,3 +262,47 @@ def test_fabric_filters_in_linear_light_and_dark_dye_retains_only_the_grazing_sh
     diffuse = torch.tensor([[0.], [.205*.4], [.205*.38]])
     torch.testing.assert_close(_fibre(base, shadow, torch.ones_like(shadow)), diffuse)
     torch.testing.assert_close(_fibre(base, shadow, torch.zeros_like(shadow)), diffuse+.05)
+
+
+def test_fabric_footprint_uses_the_short_axis_of_the_perspective_projection():
+    # A sloping surface with UV shear, a seam and a rotated camera.
+    w, h = 6, 4
+    x, y = np.meshgrid(np.arange(w)/8, np.arange(h)/16)
+    grid = torch.tensor(np.r_[x[0], 0., y[:, 0], 0.], dtype=torch.float32)[None]
+    camera = torch.eye(4)
+    camera[:2, :2] = torch.tensor([[0., -1.], [1., 0.]])
+    normal = np.array([0., -.6, .8])
+    planes = np.array([[1., .25, 0.], [0., .75, 0.]])
+    attr = torch.tensor(np.r_[normal, planes.ravel(), 0., 0.], dtype=torch.float32).repeat(h, w, 1)
+    attr[:, :3, 9:] = 17.
+
+    def project(u, v):
+        ray = np.stack([-v, u, np.ones_like(x)], axis=-1)
+        depth = 1 / (ray @ normal)
+        return ray, depth, (ray*depth[..., None]) @ planes.T
+
+    def gradient(du, dv):
+        return (project(x+du, y+dv)[2] - project(x-du, y-dv)[2])/.002
+
+    dx, dy = gradient(.001/8, 0.), gradient(0., .001/16)
+    minor = np.linalg.svd(np.stack([dx, dy], axis=-1), compute_uv=False)[..., 1]
+    rays, depth, _ = project(x, y)
+    got = _fabric_lod(attr, torch.Tensor(rays), torch.Tensor(depth), grid, camera, torch.eye(4))
+    np.testing.assert_allclose(got, np.log2(minor*512/3), atol=1.e-5)
+    attr.zero_()
+    missing = _fabric_lod(attr, torch.Tensor(rays), torch.zeros(h, w), grid, camera, torch.eye(4))
+    torch.testing.assert_close(missing, torch.zeros(h, w))
+
+
+def test_minified_threads_preserve_linear_energy_wrap_and_leave_other_pixels_unchanged():
+    texture = np.zeros((512, 512, 3), np.uint8)
+    texture[:, ::2, 0] = 255
+    texture[:, :, 1] = 255
+    texture[256:, :256, 2] = 255
+    mips = _fabric_mips(texture, lambda a: torch.as_tensor(a, dtype=torch.float32))
+    uv = torch.tensor([[.25, .25], [-.75, 1.25], [.75, 0.], [0., .5], [.25, 1.]])
+    mask = torch.tensor([True, True, True, True, False])
+    base = torch.zeros(5, 3)
+    actual = _minify_fabric(mips, uv, torch.tensor([.5, .5, 9., 0., 9.]), base, mask)
+    expected = torch.tensor([[.25, .5, .5], [.25, .5, .5], [.5, 1., .25], [0., 0., 0.], [0., 0., 0.]])
+    torch.testing.assert_close(actual, expected)

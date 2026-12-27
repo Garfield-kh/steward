@@ -59,7 +59,7 @@ This checks the default evaluation layout (seed 0, layout 0, shirt 00009). Use `
 
 Particles attach relative to both inner pad faces during closure. AscendC estimates the layer count from attached rest area. Normal stiffness scales with bending stiffness and the squared ratio of particle diameter to pad span, with both pads and the layers in series. Table support leaves a minimum gap of one wall rest offset minus one solid radius (1.5 mm here). Suspended folds compress down to the mechanical stops (0.807 mm). A smooth taper spreads the displacement beyond the pads. Velocity uses unloaded coordinates. Opening the fingers releases the cloth when compression vanishes or the opening threshold is reached. The particle material controls bulk drag. Each stretch and bend spring damps only relative displacement along its current axis. The XPBD step scales this term by spring damping divided by stiffness and microstep duration.
 
-At the start and midpoint of each microstep, an oriented area constraint uses area-weighted normals of edge neighbours to resist collapse and inversion. The lower bound is the smaller of half the rest area and the magnitude of the initial projected area. Self-contact refreshes at the midpoint. After compression, separating-axis tests against nearby pad boxes apply only the deepest correction per vertex. The pads receive compression and table support feedback. The model omits impulses from triangle corrections, full garment weight, overload slip and continuous collision detection. The finger shader samples a garment voxel grid and limits grazing highlights by near-field visibility. Rebuild both shared libraries in a new directory after upgrading. Dark arm housings reflect the sky or tabletop according to the reflected ray. A blurred top projection of the moving cloth approximates its contribution. Tilted folds under the hands receive indirect light tinted by the fabric.
+At the start and midpoint of each microstep, an oriented area constraint uses area-weighted normals of edge neighbours to resist collapse and inversion. The lower bound is the smaller of half the rest area and the magnitude of the initial projected area. Self-contact refreshes at the midpoint. After compression, each vertex keeps the two deepest distinct directions from separating-axis tests against nearby pad boxes. Contacts on one hand use local axes for the angle test so interpolation and rotation preserve perpendicular corners. The deepest contact gets 10 µm of clearance. If the second normal is within 90° and the vertex still penetrates, a tangent step on the first plane clears the second by about 0.48 µm. Opposing contacts or more than two planes can still overlap. The pads receive compression and table support feedback. The model omits impulses from triangle corrections, full garment weight, overload slip and continuous collision detection. The finger shader samples a garment voxel grid and limits grazing highlights by near-field visibility. Rebuild both shared libraries in a new directory after upgrading. Dark arm housings reflect the sky or tabletop according to the reflected ray. A blurred top projection of the moving cloth approximates its contribution. Tilted folds under the hands receive indirect light tinted by the fabric.
 
 For the separate [official X5 RGB-D recording](https://modelscope.cn/api/v1/datasets/RoboDojo-Benchmark/RoboDojo/repo?Revision=ec971650b4949d81893d5daa0f30f2ae744f9548&FilePath=data/RoboDojo_depth/fold_clothes/arx_x5/data/episode_0000002.hdf5), install `h5py`, use a fresh output path and put the file at `demo` below. The replay checks the HDF5 digest and also accepts the [RGB edition](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/fold_clothes/arx_x5/data/episode_0000002.hdf5). Both have identical JPEGs, camera calibration, 14-component actions and states across 306 frames. The script fits shirt 00004's initial pose and material using this demonstration, starting with a copy of seed 0, layout 1. The original templates stay unchanged. Camera intrinsics come from the recording and wrist poses come from the simulated X5.
 
@@ -80,30 +80,33 @@ For [episode 0000000](https://modelscope.cn/api/v1/datasets/RoboDojo-Benchmark/R
 
 Both runs stop at the first local terminal state. All 299 usable actions in 0000000 match the next state at 25 Hz. The table coating attenuates grazing diffuse light while preserving the cosine-weighted mean. Testing the dark checks revealed a grey veil from constant fibre light. The shader now scales scatter by the strongest linear dye channel and downsamples the garment texture in linear light. The final shader used both recordings for development. The table revision was frozen before inspecting the replay on 0000000.
 
-Seven contact variants on the star pattern raised strict self-crossings above 95 pairs. For instance, a compliant fingertip increased final projected IoU from 84.03% to 85.56% but raised the count to 183 pairs. The two-shirt comparison uses the original spring damping solver.
+The shader estimates the pixel footprint from the visible triangle's UV gradients. The shorter axis sets the texture level to retain transverse threads. Loading builds linear RGB mipmaps. Ascend performs wrapped trilinear sampling and reduces the metal highlight limiter and camera blur for distant filtered cloth. Close wrist views keep the fine texture.
 
-The baseline uses spring damping. For 0000000 the replay adapter also supplies the new recording and reset estimate. Only shading differs between the three versions. The CSV prefix `previous_` identifies baseline RGB errors and `table_only_` identifies errors with only the coating change.
+The earlier [stars](isaac-fold-stars.csv) and [checks](isaac-fold-checks.csv) results isolate the table and dye changes. Below, `previous_` uses the last of those versions with one contact correction per vertex. For `shader_only_`, the new renderer reuses all its joint states, vertices and cameras. All 1,776 depth maps match pixel for pixel. Unprefixed columns use the new contact solver and shader together, replaying the actions and matching recording digest, layout and frame index. Both recordings informed development.
 
-| Per-frame data | [Stars 0000002](isaac-fold-stars.csv) | [Checks 0000000](isaac-fold-checks.csv) |
+| Per-frame data | [Stars 0000002](isaac-fold-stars-edge.csv) | [Checks 0000000](isaac-fold-checks-edge.csv) |
 |---|---:|---:|
 | First development pass / RGB-D views | 298 / 897 | 292 / 879 |
-| RGB MAE (0–255), baseline / table only / final | 16.02 / 15.84 / 15.84 | 22.17 / 22.00 / 17.67 |
-| Final RGB MAE, head / left wrist / right wrist | 12.42 / 17.30 / 17.81 | 13.79 / 19.09 / 20.13 |
-| Full optical depth MAE / p95 (mm) | 3.87 / 16 | 4.01 / 18 |
-| Within 5 mm / head shirt depth MAE (mm) | 85.80% / 4.83 | 85.33% / 4.10 |
+| RGB MAE (0–255), previous / shader only / both | 15.843 / 15.844 / 15.844 | 17.670 / 17.509 / 17.514 |
+| RGB MAE, head / left wrist / right wrist | 12.42 / 17.30 / 17.81 | 13.33 / 19.08 / 20.13 |
+| Full optical depth MAE / p95 (mm) | 3.874 / 16 | 3.996 / 18 |
+| Within 5 mm / head shirt depth MAE (mm) | 85.80% / 4.83 | 85.36% / 4.01 |
 | Wrist camera centre / optical axis | 1.661 mm / 0.285° | 1.695 mm / 0.299° |
-| Finger gap MAE from wrist depth (mm) | 0.327 | 0.465 |
-| Visible height MAE (mm), frame mean | 4.10 | 4.24 |
-| Final p95 height, reference / simulated (mm) | 58.69 / 46.85 | 60.93 / 48.30 |
-| Pad intrusion frames / peak depth (mm) | 0 / 0 | 3 / 0.0176 |
-| Self-crossing frames / triangle pairs | 27 / 95 | 90 / 817 |
-| Three-view readback median / p90 (ms) | 403 / 424 | 416 / 435 |
+| Finger gap MAE from wrist depth (mm) | 0.327 | 0.464 |
+| Visible height MAE (mm), frame mean | 4.11 | 4.01 |
+| Final p95 height, reference / simulated (mm) | 58.68 / 46.87 | 60.92 / 46.02 |
+| Final silhouette IoU, previous / both | 83.21% / 83.24% | 68.83% / 65.20% |
+| Pad intrusion frames, previous / both | 0 / 0 | 3 / 0 |
+| Self-crossing frames / triangle pairs | 27 / 95 | 88 / 658 |
+| Three-view readback median / p90 (ms) | 469 / 497 | 475 / 502 |
 
-Timing excludes the first four captures, physics, stage updates and disk writes. For each recording the previous and final runs have identical trajectories and depth errors. RGB MAE improved on 876/897 and 684/879 views respectively. For the checks, the head error rose from 13.41 to 13.79 even as both wrist errors fell. The 9,625 particles in 0000000 took 6,240 microsteps. The left pad intersected the shirt at frames 62, 65 and 67. Crossings peaked at 67 pairs at frame 239 and cleared before the last frame. `mask_iou` uses two estimated colour masks before erosion. Each pattern uses its own blue threshold. Shading changes can affect the mask and the visible height sample.
+Timing excludes the first four captures, physics, stage updates and disk writes. With the shader alone, head MAE for the checks fell from 13.79 to 13.33 while overall MAE for the stars rose slightly. The 9,625 particles in 0000000 took 6,240 microsteps. Previously the left pad intersected the checks at frames 62, 65 and 67, up to 0.0176 mm deep. The original runs had 95 and 817 self-crossing pairs. Both final frames are now clear, but the checks still have 34 crossing pairs at frame 171. Their mean height error fell while final silhouette IoU dropped by 3.63 percentage points and final p95 height was 14.89 mm below the recording.
 
-| Checks, left wrist at step 65 | Checks, head at step 292 |
-|---|---|
-| ![Left sleeve](examples/isaac-checks-left-wrist-65.png) | ![Folded checks](examples/isaac-checks-head-292.png) |
+`mask_iou` compares two estimated colour masks before erosion. Each pattern has its own blue threshold. Shading and dynamics can both change the common visible region, so the reference p95 height also depends on the run. Pad checks cover only the four collision boxes at recorded instants.
+
+| Checks at reset | Left wrist at step 65 | Head at step 292 |
+|---|---|---|
+| ![Checked pattern](examples/isaac-checks-head-0.png) | ![Left sleeve](examples/isaac-checks-left-wrist-65.png) | ![Folded checks](examples/isaac-checks-head-292.png) |
 
 ### Solver results for the star pattern (0000002)
 

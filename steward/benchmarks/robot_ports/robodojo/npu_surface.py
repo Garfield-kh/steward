@@ -19,6 +19,72 @@ def _fabric_atlas(texture, edge):
     return np.rint(255*filtered**(1/2.2)).astype(np.uint8)
 
 
+_FABRIC_EDGE = 512
+
+
+def _fabric_mips(texture, upload):
+    """Pack linear-light reductions below the colour atlas's native level."""
+    image = (texture.astype(np.float32) / 255) ** 2.2
+    pixels, levels = [], []
+    edge, start = _FABRIC_EDGE // 2, 0
+    while edge:
+        image = cv2.resize(image, (edge, edge), interpolation=cv2.INTER_AREA)
+        pixels.append(image.reshape(-1, 3))
+        levels.append((edge, start))
+        start += edge * edge
+        edge //= 2
+    # At LOD 0 the fine sample comes from the main atlas. Duplicate the
+    # last level so a saturated footprint has two valid sample addresses.
+    rows = [(*a, *b) for a, b in zip(levels[:1] + levels, levels + levels[-1:])]
+    return upload(np.concatenate(pixels)), upload(rows)
+
+
+def _fabric_lod(attr, rays, depth, grid, camera, pose):
+    """Differentiate the winning triangle's UV plane, never across seams or silhouettes."""
+    h, w = depth.shape
+    step_x = grid[0, min(1, w-1)] - grid[0, 0]
+    step_y = grid[0, w+1+min(1, h-1)] - grid[0, w+1]
+    ray = _rotate(rays, pose.T)
+    normal = attr[..., :3]
+    planes = attr[..., 3:9].reshape(h, w, 2, 3)
+    cosine = (ray * normal).sum(-1, keepdim=True)
+    normal = torch.where(cosine < 0, -normal, normal)
+    cosine = cosine.abs().clamp_min(1.e-6)
+
+    def gradients(axis, step):
+        # Differentiate p = eye + depth * ray subject to n.dp = 0.
+        dr = _rotate(axis, pose.T) * step
+        tangent = dr - ray * ((dr * normal).sum(-1, keepdim=True) / cosine)
+        return (planes * tangent.unsqueeze(-2)).sum(-1)
+
+    dx = gradients(camera[:3, 0], step_x)
+    dy = gradients(camera[:3, 1], step_y)
+    xx, yy = dx.square().sum(-1), dy.square().sum(-1)
+    xy = (dx * dy).sum(-1)
+    major2 = .5 * (xx + yy + ((xx - yy).square() + 4 * xy.square()).sqrt())
+    det = dx[..., 0] * dy[..., 1] - dx[..., 1] * dy[..., 0]
+    # Choose the shorter footprint axis to avoid blurring transverse threads.
+    # Keep three texels across it before bilinear and final image filtering.
+    minor2 = det.square() / major2.clamp_min(1.e-16)
+    texels2 = minor2 * (depth * (_FABRIC_EDGE / 3)).square()
+    return texels2.clamp(1., float(_FABRIC_EDGE ** 2)).log() * (.5 / math.log(2.))
+
+
+def _minify_fabric(mips, uv, lod, base, mask):
+    """Trilinear filtering in linear RGB with wrapped, half-texel-centred coordinates."""
+    pixels, levels = mips
+    lod = lod.clamp(0., float(len(levels)-1))
+    level = lod.floor()
+    w0, s0, w1, s1 = _gather(levels, level.int()).unbind(-1)
+
+    def read(w, start):
+        return _sample(pixels, uv[..., 0] * w - .5, (1 - uv[..., 1]) * w - .5, w, w, start)
+
+    fine = torch.where((level < 1)[..., None], base, read(w0, s0))
+    filtered = fine + (lod - level)[..., None] * (read(w1, s1) - fine)
+    return torch.where(mask[..., None], filtered, base)
+
+
 def _fibre(base, shadow, nv):
     """Scale diffuse fibre scatter by peak dye reflectance. Keep the grazing sheen separate."""
     return .205 * base.amax(-1, keepdim=True) * (1 - .62 * shadow) + .05 * (1 - nv).square()
@@ -255,7 +321,7 @@ class StudioShader:
                 if texture is None:
                     texture = np.rint(np.array(mesh.color) * 255).reshape(1, 1, 3)
                 elif name == "target":
-                    texture = _fabric_atlas(texture, 512)
+                    texture = _fabric_atlas(texture, _FABRIC_EDGE)
                 elif not name.startswith("room_"):
                     edge = 768 if name == "table" else 512
                     texture = cv2.resize(texture, (edge, edge), interpolation=cv2.INTER_AREA)
@@ -274,6 +340,7 @@ class StudioShader:
         if "target" in meshes:
             if next(iter(meshes)) != "target":
                 raise ValueError("The deforming garment must be first in the T2 geometry pack")
+            self.fabric_mips = _fabric_mips(meshes["target"].texture, upload)
             roughness = meshes["target"].roughness_map
             self.fabric = upload(roughness.reshape(-1, 1)) / 255
             self.fabric_height, self.fabric_width = roughness.shape
@@ -429,6 +496,9 @@ class StudioShader:
         base = torch.where(top, base * self.tint, base)
         rough = torch.where(top, maps[..., 4:5], rough[..., None])
         if self.fabric is not None:
+            cloth_pixel = (owner == 0) & ~miss
+            lod = _fabric_lod(attr, rays, depth, batch.rays, camera, poses[0])
+            base = _minify_fabric(self.fabric_mips, uv, lod, base, cloth_pixel)
             fw, fh = self.fabric_width, self.fabric_height
             texture = _sample(self.fabric, uv[..., 0] * fw - .5, (1 - uv[..., 1]) * fh - .5, fw, fh)
             rough = torch.where((owner == 0)[..., None], texture, rough)
@@ -512,9 +582,19 @@ class StudioShader:
         padded = F.pad(image.permute(2, 0, 1)[None], (1,) * 4, mode="replicate")[0].permute(1, 2, 0)
         across = torch.maximum(padded[1:-1, :-2], padded[1:-1, 2:])
         along = torch.maximum(padded[:-2, 1:-1], padded[2:, 1:-1])
+        unclipped = image
         image = torch.minimum(image, torch.maximum(across, along) + 12)
         gray = (image * self.luma).sum(-1).round()[None, None]
         contrast = F.max_pool2d(gray, 3, 1, 1) + F.max_pool2d(-gray, 3, 1, 1)
         weight = ((contrast[0, 0] - 22) / 100).clamp(.58, .85)[..., None]
         soft = self._blur(image.permute(2, 0, 1), .74).permute(1, 2, 0).round()
-        return (image * (1 - weight) + soft * weight).round().byte()
+        mixed = image * (1 - weight) + soft * weight
+        if self.fabric is not None:
+            # The black-metal glint limiter suppresses bright stitches.
+            # Minified cloth already has a filtered footprint. Retain only
+            # the minimum camera blur there, with a continuous LOD transition.
+            weave = self._blur(unclipped.permute(2, 0, 1), .74).permute(1, 2, 0)
+            thread = unclipped * .42 + weave * .58
+            amount = torch.where(cloth_pixel, lod.clamp(0., 1.), 0.)
+            mixed = mixed + amount[..., None] * (thread - mixed)
+        return mixed.round().byte()

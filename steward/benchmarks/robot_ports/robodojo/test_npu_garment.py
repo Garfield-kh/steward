@@ -233,14 +233,18 @@ def test_arm_housing_reflects_table_and_moving_fabric_without_relighting_fingers
     base = torch.full_like(pos, .005)
     args = (owner, pos, ray, base, torch.full_like(pos, .024), torch.full_like(pos[..., :1], .8),
             table, torch.tensor([.7, .55, .025]), wood)
-    result = light.shade_arms(*args)
+    ambient = .25*base
+    result = light.shade_arms(*args, ambient)
+    tinted = light.shade_arms(*args, torch.zeros_like(ambient))
+    torch.testing.assert_close(result[:, :2]-tinted[:, :2], ambient[:, :2]*(1-wood))
+    torch.testing.assert_close(result[:, 2:], tinted[:, 2:])
     torch.testing.assert_close(result[:, 4:], base[:, 4:])
     torch.testing.assert_close(result[:, 2:4], 2*base[:, 2:4])
-    torch.testing.assert_close(result[:, 1], 2*wood*base[:, 1])
+    torch.testing.assert_close(result[:, 1], ambient[:, 1]+wood*(2*base[:, 1]-ambient[:, 1]))
     assert result[0, 0, 2] > result[0, 0, 0]
     light.update(torch.tensor([[.5, 0., .77]]))
-    shifted = light.shade_arms(*args)
-    torch.testing.assert_close(shifted[:, 0], 2*wood*base[:, 0])
+    shifted = light.shade_arms(*args, ambient)
+    torch.testing.assert_close(shifted[:, 0], ambient[:, 0]+wood*(2*base[:, 0]-ambient[:, 0]))
     torch.testing.assert_close(shifted[:, 1], result[:, 0])
 
 
@@ -317,3 +321,19 @@ def test_contact_occlusion_only_dims_the_tables_ambient_diffuse_light():
     torch.testing.assert_close(light[:3, 0], torch.tensor([.81, 0., .40]))
     direct = .82 * (1 - .58*.5)
     torch.testing.assert_close(light[3:, 0], direct + torch.tensor([0., .10, .40]))
+
+
+def test_rough_panel_has_a_soft_horizon():
+    from npu_surface import _panel_return
+
+    direction = torch.tensor([0., -1., -.125]).repeat(3, 1)
+    samples = torch.tensor([0., .5, 1.]).reshape(-1, 1)
+    data = _panel_return(samples, direction, torch.tensor(.5), 4.)
+    assert data[0].item() < 0 and data[2].item() > 0
+    torch.testing.assert_close(data[1], torch.zeros_like(data[1]))
+    torch.testing.assert_close(data[0], -data[2])
+    torch.testing.assert_close(data, _panel_return(samples*2, direction, torch.tensor(.5), 8.))
+    broad = _panel_return(samples, direction, torch.tensor(.8), 4.)
+    assert (broad[[0, 2]].abs() < data[[0, 2]].abs()).all()
+    sharp = _panel_return(samples, direction, torch.tensor(0.), 4.)
+    assert torch.isfinite(sharp).all() and (sharp.abs() <= 1).all()

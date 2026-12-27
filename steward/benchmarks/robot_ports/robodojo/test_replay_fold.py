@@ -4,10 +4,10 @@ import json
 import numpy as np
 import pytest
 
-from replay_fold import CHECKS, FIELDS, STARS, fitted_layout, targets
+from replay_fold import CHECKS, FIELDS, GREEN, STARS, fitted_layout, targets
 
 
-@pytest.mark.parametrize("recording", [STARS, CHECKS])
+@pytest.mark.parametrize("recording", [STARS, CHECKS, GREEN])
 def test_targets_verify_frame_alignment_before_replay(recording):
     states = np.arange(recording.states*14, dtype=float).reshape(recording.states, 14)
     h5 = {"additional_info/frequency": np.array(25)}
@@ -37,13 +37,17 @@ def test_fitted_layout_does_not_edit_the_evaluation_template(tmp_path):
         fitted_layout(tmp_path)
 
 
-def test_checkered_shirt_uses_its_own_pose_material_and_original_template_height(tmp_path):
+@pytest.mark.parametrize("recording,xy,material", [
+    (CHECKS, [-.0120134, -.1129045], "SolarPanel004"),
+    (GREEN, [-.01587734, -.092662], "PaintedPlaster003"),
+])
+def test_shirts_sharing_a_template_keep_their_own_pose_and_material(tmp_path, recording, xy, material):
     template = tmp_path/"Eval_Layout/RoboDojo/arx_x5/0/fold_clothes_0.json"
     template.parent.mkdir(parents=True)
     item = dict(category_idx=9, default_pos=[0., 0., .8441], visual={})
     template.write_text(json.dumps(dict(Garment=dict(Top_Long=[item]))))
-    fitted, = fitted_layout(tmp_path, CHECKS)["Garment"]["Top_Long"]
-    assert fitted["default_pos"] == pytest.approx([-.0120134, -.1129045, .8441])
+    fitted, = fitted_layout(tmp_path, recording)["Garment"]["Top_Long"]
+    assert fitted["default_pos"] == pytest.approx([*xy, .8441])
     assert np.linalg.norm(fitted["default_ori"]) == pytest.approx(1.)
-    assert fitted["visual"]["visual_usd_path"].endswith("/SolarPanel004_1K_JPG.usd")
+    assert fitted["visual"]["visual_usd_path"].endswith(f"/{material}_1K_JPG.usd")
     assert json.loads(template.read_bytes())["Garment"]["Top_Long"] == [item]

@@ -42,6 +42,25 @@ def test_crossings_exclude_touches_coplanar_overlaps_and_shared_vertices():
     assert crossing_pairs(np.vstack([base, base]), faces) == 0
 
 
+def test_finger_surface_checks_include_the_link_outside_the_pad_and_ignore_box_only_hits():
+    class Rig:
+        def fk(self, link, joints):
+            transform = np.eye(4)
+            transform[0, 3] = .2 if link == "R_link8" else .6
+            return transform
+
+    finger = np.array([[.04, -.002, 0.], [.04, .002, 0.], [.05, .002, 0.]])[None]
+    cloth = np.array([[-.005, 0., -.005], [.005, 0., -.005], [0., 0., .005]])
+    vertices = np.stack([cloth+[x, y, 0.] for x, y in ((.2, 0.), (.24, 0.), (.24, .002))])
+    args = (vertices, FACE, np.zeros((3, 16)), Rig(), {7: PAD, 8: PAD})
+    rows = measure(*args, fingers={7: finger, 8: finger})
+    assert [r["pairs"] for r in rows] == [1, 0, 0]
+    assert [r["finger_stl_pairs"] for r in rows] == [0, 1, 0]
+    assert rows[1]["R_link8_stl_pairs"] == 1
+    assert summarize(rows)["frames_crossing_fingers"] == summarize(rows)["finger_stl_pairs"] == 1
+    assert "finger_stl_pairs" not in summarize(measure(*args))
+
+
 def test_mixed_encoders_and_clear_frames_count_towards_the_mean():
     class Rig:
         def fk(self, link, joints):

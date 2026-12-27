@@ -90,10 +90,23 @@ def _fibre(base, shadow, nv):
     return .205 * base.amax(-1, keepdim=True) * (1 - .62 * shadow) + .05 * (1 - nv).square()
 
 
+_STUDIO_AMBIENT = .40
+_METAL_DIFFUSE = .18
+
+
 def _studio_diffuse(top, occlusion, facing, shadow):
     """Occlude the table's ambient term once. The shadow map attenuates direct light."""
-    ambient = torch.where(top, .40 * occlusion, .40)
+    ambient = torch.where(top, _STUDIO_AMBIENT * occlusion, _STUDIO_AMBIENT)
     return ambient + .82 * facing * (1 - .58 * shadow)
+
+
+def _panel_return(height, reflection, rough, span):
+    """Blend the dim floor and bright opposite wall across a rough reflection lobe."""
+    # In a symmetric room, the reflected ray just touches the far floor
+    # when its vertical component cancels the drop over one room span.
+    horizon = reflection[..., 2:] + height * reflection[..., 1:2].abs() / span
+    width = rough.square().clamp_min(.001)
+    return horizon * torch.rsqrt(horizon.square() + width.square())
 
 
 def _table_transmission(diffuse, grazing):
@@ -245,7 +258,7 @@ class GarmentReflection:
         steps2 = (1 - filled) + 3 * (1 - first)
         self.distance2 = (steps2 * self.pitch.square() + (1 - second)).reshape(-1)
 
-    def shade_arms(self, owner, xyz, reflection, linear, f0, metal, table, half, return_color):
+    def shade_arms(self, owner, xyz, reflection, linear, f0, metal, table, half, return_color, ambient):
         """Resolve the sky or tabletop return on the X5 dark link housings."""
         local = _local(xyz, table)
         direction = (reflection.unsqueeze(-1) * table[:3, :3]).sum(-2)
@@ -258,10 +271,11 @@ class GarmentReflection:
         covered = ((cell >= 0) & (cell <= self.upper[:2])).all(-1, keepdim=True)
         cell = torch.minimum(cell.clamp_min(0.), self.upper[:2])
         cloth = _sample(self.cover, cell[..., 1], cell[..., 0], self.size[1], self.size[0])
-        # The unoccluded housing sees both hemispheres. Use the average
-        # diffuse return of the wood for the rays blocked by the tabletop.
+        # Only the table-facing return takes on the wood colour. Preserve
+        # the housing's diffuse ambient term from the open hemisphere.
         open_light = 2 * linear
-        work = open_light * return_color + .5 * cloth * covered * self.bounce * f0 * metal
+        work = ambient + (open_light - ambient) * return_color
+        work = work + .5 * cloth * covered * self.bounce * f0 * metal
         surface = torch.where(on_table, work, open_light)
         active = self.dark_arm.index_select(0, owner.flatten()).reshape(owner.shape)
         return torch.where(active[..., None] > 0, surface, linear)
@@ -386,6 +400,10 @@ class StudioShader:
         self.floor_key = upload(normalized(.5 * light.sun + np.array(bias)))
         if ground:
             self.window = rear_aperture(meshes)
+            self.floor_z = float(ground.vertices[:, 2].max())
+            self.room_span = 2 * abs(float(self.window[0]) - layout["Room"]["default_pos"][1])
+            if not math.isfinite(self.room_span) or self.room_span <= 0:
+                raise ValueError("Expected a positive finite room span for the wood panel reflection")
             surface = ground.texture
             self.floor_uv = None
         else:
@@ -533,6 +551,9 @@ class StudioShader:
         side = normals[..., :1].abs()
         diffuse = torch.where(room, .45 + .4 * side * facing, diffuse)
         panel = .18 + .055 * reflection[..., :1] + side * (.20 + 1.2 * facing)
+        if self.floor_uv is None:
+            horizon = _panel_return(xyz[..., 2:] - self.floor_z, reflection, rough, self.room_span)
+            panel = panel + .09 * (1 - side) * horizon
         diffuse = torch.where(wood, panel, diffuse)
         if self.floor_uv is not None:
             floor = floor | (room & (xyz[..., 2:] < self.floor_z + .012))
@@ -560,11 +581,13 @@ class StudioShader:
         diffuse = torch.where(floor, ambient, diffuse)
         spec = torch.where(floor, highlight, spec)
         spec = torch.where(metal > .7, self._metal(poses, xyz, reflection, spec), spec)
-        diffuse = torch.where(metal > .7, diffuse * .18, diffuse)
-        linear = base * (1 - metal) * diffuse + spec
+        diffuse = torch.where(metal > .7, diffuse * _METAL_DIFFUSE, diffuse)
+        albedo = base * (1 - metal)
+        linear = albedo * diffuse + spec
         if self.fabric is not None:
+            ambient = albedo * torch.where(metal > .7, _STUDIO_AMBIENT * _METAL_DIFFUSE, _STUDIO_AMBIENT)
             linear = self.fabric_light.shade_arms(
-                owner, xyz, reflection, linear, f0, metal, table, self.half, self.table_return)
+                owner, xyz, reflection, linear, f0, metal, table, self.half, self.table_return, ambient)
             linear = self.fabric_light.shade(owner, xyz, reflection, linear, f0, metal, fresnel)
         bright = (linear - .46).clamp_min(0.)
         linear = linear + bright / (1 + bright / .54) - bright

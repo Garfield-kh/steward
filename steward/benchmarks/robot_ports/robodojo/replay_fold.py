@@ -1,4 +1,4 @@
-"""Run the X5 garment pilot against two public fold_clothes recordings."""
+"""Run the X5 garment pilot against three public fold_clothes recordings."""
 import argparse
 from dataclasses import dataclass
 import hashlib
@@ -16,6 +16,7 @@ from replay_demo import rgb_errors
 DEMO_SHA256 = "56604d1ae7142b2945baf4aa33e061d9f7f464383156d1d074c5f590bbc31cab"
 DEPTH_SHA256 = "539dc148444be10d496da8d01a77640b0c9df1728816963e834f63c200dd9437"
 CHECKS_DEPTH_SHA256 = "8df702a53dc25cc36d9db8ac4a498cdb1c468e961328f14a4d555dac70d61c9e"
+GREEN_DEPTH_SHA256 = "2e5117d78775b6aec281e6bbf69527e9153b47bdeee68c5c9ca3c47ed3aef620"
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 SAMPLES = (0, 41, 47, 70, 90, 153, 176, 196, 239, 255, 264, 285)
 
@@ -38,7 +39,10 @@ STARS = Recording("0000002", 306, 1, 4, (.0093459, -.12748435),
 CHECKS = Recording("0000000", 300, 0, 9, (-.01201339512489376, -.11290451632045248),
                    (.9972949047359535, .021645628558481872, .0015242593117456664, .07022831612365522),
                    "SolarPanel004")
-DEPTH_RECORDINGS = {DEPTH_SHA256: STARS, CHECKS_DEPTH_SHA256: CHECKS}
+GREEN = Recording("0000001", 302, 0, 9, (-.015877344026332535, -.09266199925489982),
+                  (.9974980318039378, .021650037297604976, .0014603037880947167, .06728164642106439),
+                  "PaintedPlaster003")
+DEPTH_RECORDINGS = {DEPTH_SHA256: STARS, CHECKS_DEPTH_SHA256: CHECKS, GREEN_DEPTH_SHA256: GREEN}
 RECORDINGS = {**DEPTH_RECORDINGS, DEMO_SHA256: STARS}
 
 
@@ -130,7 +134,7 @@ def main():
     with args.demo.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if digest not in RECORDINGS:
-        parser.error("Expected X5 fold_clothes 0000002 (7289160 RGB or ec97165 RGB-D) or 0000000 (ec97165 RGB-D)")
+        parser.error("Expected X5 fold_clothes 0000000–0000002 (ec97165 RGB-D) or 0000002 (7289160 RGB)")
     args.out.mkdir(parents=True)
     for folder in ("reference", "candidate"):
         (args.out/folder).mkdir()

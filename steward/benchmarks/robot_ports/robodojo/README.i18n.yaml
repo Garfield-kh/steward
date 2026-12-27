@@ -3,8 +3,8 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write steward/benchmarks/robot_ports/robodojo/README.md
 /robodojo-in-steward:
-  en: 095af82eef3b3252
-  zh: 46ba64a75e06634e
+  en: 02c02ccb16936ca6
+  zh: 37f27090b095631b
 /robodojo-in-steward/cpu-quick-start:
   en: 2f57ce0c0fe58a46
   zh: ed14092d2ed594b8

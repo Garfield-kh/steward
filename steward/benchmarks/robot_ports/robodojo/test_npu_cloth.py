@@ -313,7 +313,7 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
         world.close()
 
 
-def _pad_projection(points, faces, center, half, rotation):
+def _pad_projection(points, faces, center, half, rotation, *, inside_box=True):
     from types import SimpleNamespace
     from check_fold_contact import triangle_depth
     import torch
@@ -322,7 +322,7 @@ def _pad_projection(points, faces, center, half, rotation):
     torch.npu.set_device(0)
     origin = np.array([0., 0., 1.])
     world = origin + (points + center - origin) @ rotation.T
-    assert (triangle_depth(points[faces], half) > 0).all()
+    assert ((triangle_depth(points[faces], half) > 0) == inside_box).all()
     mesh = SimpleNamespace(vertices=world.astype(np.float32), faces=faces)
     layout = inputs()
     layout["Garment"]["Top_Long"][0]["physics"]["particle_material"]["gravity_scale"] = 0.
@@ -393,3 +393,68 @@ def test_overhanging_corner_clears_without_shifting_the_edge_between_the_jaws(si
     # The tip moves perpendicular to the new support plane.
     edges = result[[0, 2]] - result[1]
     np.testing.assert_allclose(edges @ shift, [0., 0.], atol=1.e-8)
+
+
+@device
+@pytest.mark.parametrize("side", [-1, 1])
+@pytest.mark.parametrize("axis", [0, 2])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_overhang_slides_clear_of_one_rim_without_moving_the_anchors(side, axis, reverse):
+    from check_fold_contact import triangle_depth
+
+    # Points 0–1 form the crossing edge. Point 1 constrains both
+    # support lines, including the face with a second overhanging point.
+    order = [axis, 1, 2-axis]
+    half = np.array([.0075, .0015, .0092])[order]
+    center = np.array([.15, -side*.0225, 1.])
+    points = np.array([[11.5, .0815, 6.9453], [5.7749, 1.6901, 6.324],
+                       [6.9894, 1.6901, 1.6859], [9.0468, 1.6392, 11.5633]])[:, order]*.001
+    points[:, 1] *= side
+    faces = np.array([[0, 1, 2], [1, 0, 3]])
+    if reverse:
+        faces = faces[::-1, ::-1].copy()
+        points[:, axis] *= -1
+    result = _pad_projection(points, faces, center, half, np.eye(3, dtype=np.float32))
+    np.testing.assert_array_equal(triangle_depth(result[faces], half), [0., 0.])
+    np.testing.assert_allclose(result[1:], points[1:], atol=1.e-6)
+    shift = result[0]-points[0]
+    assert side*shift[1] > 0 and abs(shift[2-axis]) < 1.e-6
+    normal = shift/np.linalg.norm(shift)
+    # The rotated line passes through the limiting anchor and lies
+    # one 10-micrometre skin outside the pad in the contact plane.
+    normal[2-axis] = 0.
+    clearance = result @ normal - half @ np.abs(normal)
+    np.testing.assert_allclose(clearance[:2], 1.e-5, atol=1.5e-6)
+    assert np.all(clearance[2:] > 1.e-5)
+
+
+@device
+@pytest.mark.parametrize("index", [7, 8])
+@pytest.mark.parametrize("patch", [
+    [[-2.308, -5.536, 9.938], [-7.104, -.216, 13.164], [-5.473, -5.512, 7.062]],
+    [[-10.517, 1.658, -10.702], [-9.065, 1.132, -14.466], [-11.500, -1.698, -9.538]],
+])
+def test_x5_ribs_deflect_crossing_faces_beyond_the_pad_box(index, patch):
+    from check_fold_contact import finger_crossings, finger_mesh, pad_boxes
+
+    assets = Path(os.environ["ROBODOJO_ASSETS"])
+    center, half = pad_boxes(assets)[index]
+    mesh = finger_mesh(assets, index).astype(float)-center
+    side = 1 if index == 8 else -1
+    points = np.array(patch)*[.001, side*.001, .001]
+    faces = np.array([[0, 1, 2]])
+    assert finger_crossings(points, faces, np.eye(4), mesh) > 0
+    result = _pad_projection(points, faces, np.array([.15, -side*.0225, 1.]), half,
+                             np.eye(3, dtype=np.float32), inside_box=False)
+    assert finger_crossings(result, faces, np.eye(4), mesh) == 0
+    assert np.max(np.linalg.norm(result-points, axis=1)) <= .005
+
+
+@device
+def test_x5_hollow_back_remains_open():
+    # A face can pass through the channel between the ribs.
+    points = np.array([[-14., -5., -2.], [-10., -5., 0.], [-14., -5., 2.]])*.001
+    result = _pad_projection(points, np.array([[0, 1, 2]]), np.array([.15, -.0225, 1.]),
+                             np.array([.0075, .0015, .00916396]), np.eye(3, dtype=np.float32),
+                             inside_box=False)
+    np.testing.assert_allclose(result, points, atol=1.e-6)

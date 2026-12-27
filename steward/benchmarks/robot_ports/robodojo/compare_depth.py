@@ -29,14 +29,17 @@ def garment_pixels(jpeg, recording=fold.STARS):
         raise ValueError("Expected a 640x480 head image")
     crop = np.s_[135:384, 145:498]
     b, g, r = cv2.split(image[crop].astype(np.int16))
-    if recording == fold.CHECKS:
-        # The dark checks retain a blue tint even in shadow.
-        blue = (b-r >= 12) & (b-g >= 6) & (b >= 45)
+    if recording == fold.GREEN:
+        selected = ((g-r >= 10) & (g-b >= 6) & (g >= 45)).astype(np.uint8)
     else:
-        blue = (b-r >= 28) & (g-r >= 12) & (b >= 142) & (b >= g)
-    light = (b >= 202) & (g >= 187) & (b-r >= 5) & (g-r >= -2) & (b >= g-4)
-    near = cv2.dilate(blue.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
-    selected = (blue | (light & (near != 0))).astype(np.uint8)
+        if recording == fold.CHECKS:
+            # The dark checks retain a blue tint even in shadow.
+            blue = (b-r >= 12) & (b-g >= 6) & (b >= 45)
+        else:
+            blue = (b-r >= 28) & (g-r >= 12) & (b >= 142) & (b >= g)
+        light = (b >= 202) & (g >= 187) & (b-r >= 5) & (g-r >= -2) & (b >= g-4)
+        near = cv2.dilate(blue.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+        selected = (blue | (light & (near != 0))).astype(np.uint8)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(selected)
     result = np.zeros(image.shape[:2], dtype=bool)
     result[crop] = np.isin(labels, np.flatnonzero(stats[1:, 4] >= 200)+1)

@@ -4,7 +4,9 @@ Supply trajectory.npz written by replay_fold.py. A triangle counts once per pad
 if it enters the box interior. Area is the clipped cloth area, summed over all
 such pairs. Depth is the maximum distance of any cloth point inside the pad to
 the nearest box face, capped by the smallest pad half-extent. These sampled
-poses exclude the rest of the hand, cloth thickness and motion between frames.
+poses exclude cloth thickness and motion between frames. With --finger-surfaces,
+also count strict triangle crossings against the complete link7 and link8 STLs
+on both hands, including areas outside the four pad boxes.
 """
 import argparse
 import csv
@@ -41,7 +43,7 @@ def pad_boxes(assets):
         distal = points[points[:, 0] >= points[:, 0].max() - .0151]
         lo, hi = distal.min(axis=0), distal.max(axis=0)
         if np.any(hi <= lo):
-            raise ValueError(f"Empty X5 finger pad at {path}")
+            raise ValueError(f"Empty X5 finger pad for link{index}")
         boxes[index] = ((lo+hi)/2, (hi-lo)/2)
     return boxes
 
@@ -147,7 +149,31 @@ def crossing_pairs(points, faces):
     return int(np.count_nonzero(edge_crosses_face(first, second) | edge_crosses_face(second, first)))
 
 
-def measure(vertices, faces, joints, rig, boxes):
+def finger_crossings(vertices, faces, transform, finger):
+    """Count strict cloth/STL triangle crossings, independently of the distal box."""
+    points = (vertices-transform[:3, 3]) @ transform[:3, :3]
+    lo, hi = finger.min(axis=1), finger.max(axis=1)
+    lower, upper = lo.min(axis=0), hi.max(axis=0)
+    if np.any((points.min(axis=0) > upper) | (points.max(axis=0) < lower)):
+        return 0
+    cloth = points[faces]
+    start, end = cloth.min(axis=1), cloth.max(axis=1)
+    near = np.flatnonzero(((start <= upper) & (end >= lower)).all(axis=1))
+    # Bound the temporary pair matrix even for a crumpled stack at the fingertip.
+    count = 0
+    for offset in range(0, len(near), 64):
+        ids = near[offset:offset+64]
+        mask = (start[ids, None, 0] <= hi[:, 0]) & (end[ids, None, 0] >= lo[:, 0])
+        for axis in (1, 2):
+            mask &= (start[ids, None, axis] <= hi[:, axis]) & (end[ids, None, axis] >= lo[:, axis])
+        i, j = np.nonzero(mask)
+        if len(i):
+            a, b = cloth[ids[i]], finger[j]
+            count += int(np.count_nonzero(edge_crosses_face(a, b) | edge_crosses_face(b, a)))
+    return count
+
+
+def measure(vertices, faces, joints, rig, boxes, *, fingers=None):
     """Use the renderer's X5 forward kinematics and actual left/right encoder rows."""
     if (vertices.ndim != 3 or vertices.shape[2] != 3 or not vertices.size or
             joints.shape != (len(vertices), 16) or
@@ -165,13 +191,19 @@ def measure(vertices, faces, joints, rig, boxes):
         row = dict(frame=t, pairs=0, depth_mm=0., area_mm2=0.,
                    crossing_pairs=crossing_pairs(points[ids], welded))
         for name in PADS:
-            count, depth, area = pad_contact(points, faces, rig.fk(name, q), boxes[int(name[-1])])
+            transform = rig.fk(name, q)
+            index = int(name[-1])
+            count, depth, area = pad_contact(points, faces, transform, boxes[index])
+            if fingers is not None:
+                row[name+"_stl_pairs"] = finger_crossings(points, faces, transform, fingers[index])
             row["pairs"] += count
             row["depth_mm"] = max(row["depth_mm"], depth)
             row["area_mm2"] += area
             row[name+"_pairs"] = count
             row[name+"_depth_mm"] = depth
             row[name+"_area_mm2"] = area
+        if fingers is not None:
+            row["finger_stl_pairs"] = sum(row[name+"_stl_pairs"] for name in PADS)
         rows.append(row)
     return rows
 
@@ -179,7 +211,11 @@ def measure(vertices, faces, joints, rig, boxes):
 def summarize(rows):
     """Aggregate equally weighted frames, including reset and frames without contact."""
     areas = np.array([r["area_mm2"] for r in rows])
-    return dict(frames=len(rows), frames_inside=int((areas > 0).sum()),
+    surface = {}
+    if "finger_stl_pairs" in rows[0]:
+        surface = dict(frames_crossing_fingers=sum(r["finger_stl_pairs"] > 0 for r in rows),
+                       finger_stl_pairs=sum(r["finger_stl_pairs"] for r in rows))
+    return dict(**surface, frames=len(rows), frames_inside=int((areas > 0).sum()),
                 triangle_pad_pairs=sum(r["pairs"] for r in rows),
                 frames_crossed=sum(r["crossing_pairs"] > 0 for r in rows),
                 crossing_pairs=sum(r["crossing_pairs"] for r in rows),
@@ -196,12 +232,17 @@ def main():
     parser.add_argument("--trajectory", required=True, type=Path)
     parser.add_argument("--assets", type=Path, default=os.getenv("ROBODOJO_ASSETS"))
     parser.add_argument("--out", type=Path, help="New directory for contacts.csv and report.json")
+    parser.add_argument("--finger-surfaces", action="store_true",
+                        help="Also test the complete STL surfaces of both X5 fingers on each arm")
     args = parser.parse_args()
     if not args.assets:
         parser.error("Supply --assets or ROBODOJO_ASSETS for the X5 meshes")
+    fingers = None
+    if args.finger_surfaces:
+        fingers = {i: finger_mesh(args.assets, i).astype(np.float64) for i in (7, 8)}
     with np.load(args.trajectory, allow_pickle=False) as trace:
         rows = measure(trace["vertices"], trace["faces"], trace["joints"],
-                       Rig("robodojo-arx-x5"), pad_boxes(args.assets))
+                       Rig("robodojo-arx-x5"), pad_boxes(args.assets), fingers=fingers)
     report = json.dumps(summarize(rows), indent=2, allow_nan=False)
     if args.out:
         args.out.mkdir(parents=True, exist_ok=False)

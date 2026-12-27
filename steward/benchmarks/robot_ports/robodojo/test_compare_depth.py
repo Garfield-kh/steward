@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import replay_fold as fold
 from compare_depth import DepthErrors, compare, garment_pixels, measure
 from compare_demo_views import CAMERAS
 
@@ -153,15 +154,29 @@ def test_dark_checks_use_their_own_mask_and_exclude_neutral_and_warm_surfaces():
     assert mask[200, 310] and mask.sum() == 1200
 
 
-@pytest.mark.parametrize("other", [True, False])
-def test_fold_depth_cannot_pair_with_another_recording(tmp_path, monkeypatch, other):
+def test_green_shirt_excludes_blue_checks_and_neutral_surfaces():
+    from replay_fold import CHECKS, GREEN
+
+    cv2 = pytest.importorskip("cv2")
+    image = np.zeros((480, 640, 3), dtype=np.uint8)
+    image[180:220, 300:330] = [151, 188, 144]
+    image[180:220, 330:360] = [82, 68, 54]
+    image[180:220, 360:390] = [110, 110, 110]
+    png = cv2.imencode(".png", image)[1].tobytes()
+    mask = garment_pixels(png, GREEN)
+    assert mask[200, 310] and mask.sum() == 1200
+    assert not (mask & garment_pixels(png, CHECKS)).any()
+
+
+@pytest.mark.parametrize("digest,replay", [
+    (fold.CHECKS_DEPTH_SHA256, fold.DEMO_SHA256),
+    (fold.DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
+    (fold.GREEN_DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
+])
+def test_fold_depth_cannot_pair_with_another_recording(tmp_path, monkeypatch, digest, replay):
     import json
-    from compare_depth import fold
 
     pytest.importorskip("h5py")
-    digest, replay = fold.CHECKS_DEPTH_SHA256, fold.DEMO_SHA256
-    if other:
-        digest, replay = fold.DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256
     monkeypatch.setattr("compare_depth.file_digest", lambda _: digest)
     (tmp_path/"report.json").write_text(json.dumps(dict(demo_sha256=replay)))
     with pytest.raises(ValueError, match="its own trajectory"):

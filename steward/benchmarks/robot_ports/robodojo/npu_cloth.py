@@ -85,6 +85,31 @@ def topology(vertices, faces):
     return x, mapping, model
 
 
+def finger_planes(meshes):
+    """Pack the two X5 collision hulls relative to their distal box centres."""
+    if meshes is None:
+        return np.zeros(1, dtype=np.float32)
+    from scipy.spatial import ConvexHull
+
+    result = np.zeros((2, 8 + 96*4), dtype=np.float32)
+    for row, vertices in zip(result, meshes, strict=True):
+        raw = np.asarray(vertices, dtype=float)
+        pad = raw[raw[:, 0] >= raw[:, 0].max()-.0151]
+        local = raw - (pad.max(axis=0)+pad.min(axis=0))*.5
+        hull = ConvexHull(local)
+        normals = np.unique(hull.equations[:, :3].astype(np.float32), axis=0)
+        if len(normals) > 96:
+            raise ValueError("Too many X5 hull planes")
+        support = (normals @ local.T).max(axis=1)
+        # Reject faces outside the large, flat gripping surfaces first.
+        order = np.argsort(support, kind="stable")
+        row[0] = len(normals)
+        row[1:4] = hull.min_bound
+        row[4:7] = hull.max_bound
+        row[8:8+4*len(normals)] = np.column_stack((normals, support))[order].ravel()
+    return result.ravel()
+
+
 def coefficients(layout, pads=None):
     """Convert the X5 layout to SI units and mass-normalized XPBD compliance."""
     record, = layout["Garment"]["Top_Long"]
@@ -134,7 +159,7 @@ def coefficients(layout, pads=None):
 class NpuCloth:
     """Keep positions, velocities, multipliers, spatial hash and attachments on the selected NPU."""
 
-    def __init__(self, mesh, layout, device, *, pads=None):
+    def __init__(self, mesh, layout, device, *, pads=None, hulls=None):
         import torch
 
         lib = Path(os.environ["STEWARD_NPU_DYNAMICS"]).resolve().with_name("cloth.so")
@@ -142,7 +167,7 @@ class NpuCloth:
             raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
         self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
         try:
-            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v6
+            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v7
         except AttributeError as exc:
             raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
         self.kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3
@@ -155,7 +180,8 @@ class NpuCloth:
         state[:3*self.n] = x.ravel()
         self.data = torch.from_numpy(state).to(device)
         self.scratch = torch.empty((self.stride, SCRATCH), dtype=torch.float32, device=device)
-        self.params = torch.from_numpy(coefficients(layout, pads)).to(device)
+        params = np.concatenate((coefficients(layout, pads), finger_planes(hulls)))
+        self.params = torch.from_numpy(params).to(device)
         self.feedback = torch.zeros((40, 16), device=device, dtype=torch.float32)
         self.model = torch.from_numpy(model).to(device)
         self.counts = [0, 0]

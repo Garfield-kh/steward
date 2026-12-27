@@ -313,7 +313,7 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
         world.close()
 
 
-def _pad_projection(points, faces, center, half, rotation, *, inside_box=True, with_velocity=False):
+def _pad_projection(points, faces, center, half, rotation, *, inside_box=True, with_velocity=False, hulls=None):
     from types import SimpleNamespace
     from check_fold_contact import triangle_depth
     import torch
@@ -327,7 +327,7 @@ def _pad_projection(points, faces, center, half, rotation, *, inside_box=True, w
     layout = inputs()
     layout["Garment"]["Top_Long"][0]["physics"]["particle_material"]["gravity_scale"] = 0.
     pads = [.001, .001, .15, 0., half[0], half[2], half[1]]
-    cloth = NpuCloth(mesh, layout, torch.device("npu:0"), pads=pads)
+    cloth = NpuCloth(mesh, layout, torch.device("npu:0"), pads=pads, hulls=hulls)
     try:
         # Activate the pad only at the last sample to isolate the face projection.
         pose = torch.zeros((21, 2, 16), device=cloth.device, dtype=torch.float32)
@@ -556,3 +556,131 @@ def test_sliding_at_rest_distance_does_not_generate_normal_pressure():
     move = _slide_over_edge(4.4, .5, .6, False)
     np.testing.assert_allclose(move[:, 0], 0., atol=.001)
     np.testing.assert_allclose(move[:, 1], [2., 2., 2., 0., 0., 0.], atol=.001)
+
+
+def _spoke_motion(height, rotate=False, one_face=False):
+    from types import SimpleNamespace
+    import torch
+    import torch_npu
+
+    torch.npu.set_device(0)
+    # Vertex 0 approaches edge 1--2. Two triangles share edge 2--3.
+    # Their opposite tips 0 and 1 share a bend spring but no structural bond.
+    initial = np.array([[4., height, 0.], [0., 0., 0.], [12., 0., 0.], [5., 1., 0.]], np.float32)
+    faces = np.array([[1, 2, 3], [0, 3, 2]])
+    if one_face:
+        initial = initial[:3]
+        faces = np.array([[0, 1, 2]])
+    if rotate:
+        initial[:, :2] = initial[:, [1, 0]] * [1., -1.]
+    initial *= .001
+    initial[:, 2] = 1.
+    mesh = SimpleNamespace(vertices=initial, faces=faces)
+    layout = inputs()
+    material = layout["Garment"]["Top_Long"][0]["physics"]["particle_material"]
+    material.update(gravity_scale=0., damping=0., particle_friction_scale=0.)
+    cloth = NpuCloth(mesh, layout, torch.device("npu:0"))
+    try:
+        motion = torch.zeros((3, 2, 16), dtype=torch.float32, device=cloth.device)
+        cloth.substep(motion)
+        xyz = cloth.data[:3*cloth.n].reshape(-1, 3).cpu().numpy()
+        return (xyz[cloth.mapping] - initial)*1000
+    finally:
+        cloth.close()
+
+
+@device
+@pytest.mark.parametrize("rotate", [False, True])
+def test_spokes_share_reaction_with_the_bonded_far_endpoint(rotate):
+    # The tips are 5.66 mm apart, outside particle contact. The 4 mm
+    # altitude violates edge clearance, even though vertex 2 is bonded
+    # to vertex 0 and lies 8.94 mm away, outside the 6.75 mm search.
+    move = _spoke_motion(4., rotate=rotate)
+    normal = move[:, 0 if rotate else 1]
+    assert normal[0] > .1 and normal[1] < -.1 and normal[2] < -.05
+    np.testing.assert_allclose(move.sum(0), 0., atol=.001)
+
+
+@device
+@pytest.mark.parametrize("height,one_face", [(4., True), (4.4, False)])
+def test_spokes_leave_a_single_face_and_a_resting_patch_free_of_pressure(height, one_face):
+    move = _spoke_motion(height, one_face=one_face)
+    np.testing.assert_allclose(move, 0., atol=.001)
+
+
+@device
+@pytest.mark.parametrize("index", [7, 8])
+@pytest.mark.parametrize("height, hit", [(8., False), (6.5, True), (-6., False), (-4., True)])
+def test_x5_bevel_rejects_empty_corners_and_deflects_real_contact(index, height, hit):
+    from check_fold_contact import finger_crossings, finger_mesh, pad_boxes, triangle_depth
+
+    assets = Path(os.environ["ROBODOJO_ASSETS"])
+    center, half = pad_boxes(assets)[index]
+    mesh = finger_mesh(assets, index).astype(float)-center
+    side = 1 if index == 8 else -1
+    faces = np.array([[0, 1, 2]])
+    # Both patches enter the distal box by 0.5 mm along the closing axis.
+    # Translating along local Z alone takes one through the sloped wall.
+    points = np.array([[6., 1., height], [9., 1., height], [6., 2.2, height]])*[.001, side*.001, .001]
+    np.testing.assert_allclose(triangle_depth(points[faces], half), [.0005], atol=1.e-7)
+    assert (finger_crossings(points, faces, np.eye(4), mesh) > 0) == hit
+    result = _pad_projection(points, faces, np.array([.15, -side*.0225, 1.]), half,
+                             np.eye(3, dtype=np.float32))
+    assert finger_crossings(result, faces, np.eye(4), mesh) == 0
+    if hit:
+        np.testing.assert_array_equal(triangle_depth(result[faces], half), [0.])
+        assert np.max(np.linalg.norm(result-points, axis=1)) < .0006
+    else:
+        np.testing.assert_allclose(result, points, atol=1.e-6)
+
+
+def test_finger_planes_pack_the_hull_relative_to_each_distal_pad():
+    from npu_cloth import finger_planes
+
+    # The long proximal end must not move the origin of the distal box.
+    corners = np.array([[x, y, z] for x in (-30., -7., 7.) for y in (-2., 2.) for z in (-9., 9.)])*.001
+    offsets = np.array([[.05, -.02, 0.], [.05, .02, 0.]])
+    meshes = [origin+corners for origin in offsets]
+    packed = finger_planes(meshes)
+    assert packed.dtype == np.float32
+    for row in packed.reshape(2, 8+96*4):
+        assert row[0] == 6
+        np.testing.assert_allclose(row[1:4], corners.min(0))
+        np.testing.assert_allclose(row[4:7], corners.max(0))
+        planes = row[8:8+6*4].reshape(6, 4)
+        normals, support = planes[:, :3], planes[:, 3]
+        assert set(map(tuple, normals)) == set(map(tuple, np.vstack([np.eye(3), -np.eye(3)])))
+        np.testing.assert_allclose(support, (normals @ corners.T).max(1))
+        assert np.all(np.diff(support) >= 0)
+    np.testing.assert_array_equal(finger_planes(None), [0.])
+
+
+def test_finger_planes_reject_more_facets_than_the_kernel_can_clip():
+    from npu_cloth import finger_planes
+
+    # 60 points on a sphere in general position give 116 triangular facets.
+    points = np.random.default_rng(0).normal(size=(60, 3))
+    points /= np.linalg.norm(points, axis=1, keepdims=True)
+    with pytest.raises(ValueError, match="Too many X5 hull planes"):
+        finger_planes([points, points])
+
+
+@device
+@pytest.mark.parametrize("index", [7, 8])
+def test_x5_hull_separates_a_patch_clear_of_the_pad_box_and_stl(index):
+    from scipy.spatial import ConvexHull
+    from check_fold_contact import finger_crossings, finger_hull_pairs, finger_mesh, pad_boxes
+
+    assets = Path(os.environ["ROBODOJO_ASSETS"])
+    center, half = pad_boxes(assets)[index]
+    meshes = [finger_mesh(assets, i).reshape(-1, 3) for i in (7, 8)]
+    mesh = meshes[index-7].astype(float)-center
+    hull = ConvexHull(mesh)
+    side = 1 if index == 8 else -1
+    points = np.array([[-4., -5., 9.8], [-3., -5., 10.], [-4., -4.5, 9.5]])*[.001, side*.001, .001]
+    faces = np.array([[0, 1, 2]])
+    assert finger_crossings(points, faces, np.eye(4), mesh.reshape(-1, 3, 3)) == 0
+    assert finger_hull_pairs(points, faces, np.eye(4), hull) == 1
+    result = _pad_projection(points, faces, np.array([.15, -side*.0225, 1.]), half,
+                             np.eye(3, dtype=np.float32), inside_box=False, hulls=meshes)
+    assert finger_hull_pairs(result, faces, np.eye(4), hull) == 0

@@ -1,4 +1,4 @@
-"""Run the X5 garment pilot against four public fold_clothes recordings."""
+"""Run the X5 garment pilot against five public fold_clothes recordings."""
 import argparse
 from dataclasses import dataclass
 import hashlib
@@ -18,6 +18,7 @@ DEPTH_SHA256 = "539dc148444be10d496da8d01a77640b0c9df1728816963e834f63c200dd9437
 CHECKS_DEPTH_SHA256 = "8df702a53dc25cc36d9db8ac4a498cdb1c468e961328f14a4d555dac70d61c9e"
 GREEN_DEPTH_SHA256 = "2e5117d78775b6aec281e6bbf69527e9153b47bdeee68c5c9ca3c47ed3aef620"
 STRIPES_DEPTH_SHA256 = "4110f4f6583d98c7cd7e15843a3e794b6b9072a84fb3a6c9b0b57d0486b03e1e"
+MINT_DEPTH_SHA256 = "4d9273543f66d1bc3aba09f15a8cb1d1015919c5383551ab90c0598125d514b6"
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 SAMPLES = (0, 41, 47, 70, 90, 153, 176, 196, 239, 255, 264, 285)
 
@@ -46,9 +47,13 @@ GREEN = Recording("0000001", 302, 0, 9, (-.015877344026332535, -.092661999254899
 STRIPES = Recording("0000003", 300, 0, 9, (.007580543629950868, -.09755083811704478),
                     (.9990846140440167, .021684473019359038, .0008001449955478367, .03686566666123166),
                     "ChristmasTreeOrnament003")
+MINT = Recording("0000004", 302, 1, 4, (.011482401343255122, -.11794104372811207),
+                 (.9827007445229837, .01712467034806027, .008506362031541615, .1842108416582268),
+                 "PaintedPlaster003")
 DEPTH_RECORDINGS = {
     DEPTH_SHA256: STARS, CHECKS_DEPTH_SHA256: CHECKS,
     GREEN_DEPTH_SHA256: GREEN, STRIPES_DEPTH_SHA256: STRIPES,
+    MINT_DEPTH_SHA256: MINT,
 }
 RECORDINGS = {**DEPTH_RECORDINGS, DEMO_SHA256: STARS}
 
@@ -141,7 +146,7 @@ def main():
     with args.demo.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if digest not in RECORDINGS:
-        parser.error("Expected X5 fold_clothes 0000000–0000003 (ec97165 RGB-D) or 0000002 (7289160 RGB)")
+        parser.error("Expected X5 fold_clothes 0000000–0000004 (ec97165 RGB-D) or 0000002 (7289160 RGB)")
     args.out.mkdir(parents=True)
     for folder in ("reference", "candidate"):
         (args.out/folder).mkdir()

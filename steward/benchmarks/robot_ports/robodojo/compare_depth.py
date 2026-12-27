@@ -29,7 +29,7 @@ def garment_pixels(jpeg, recording=fold.STARS):
         raise ValueError("Expected a 640x480 head image")
     crop = np.s_[135:384, 145:498]
     b, g, r = cv2.split(image[crop].astype(np.int16))
-    if recording == fold.GREEN:
+    if recording in (fold.GREEN, fold.MINT):
         selected = ((g-r >= 10) & (g-b >= 6) & (g >= 45)).astype(np.uint8)
     else:
         if recording == fold.CHECKS:

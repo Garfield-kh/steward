@@ -33,7 +33,8 @@ class NpuFold(StackScene):
             self.refresh()
             self.home = {s: self.frames[s+"_link6"] for s in "LR"}
             self.view = GarmentView(assets, layout, Rig("robodojo-arx-x5"), self.world.device)
-            self.cloth = NpuCloth(self.view.mesh, layout, self.world.device, pads=self.world.pads)
+            self.cloth = NpuCloth(self.view.mesh, layout, self.world.device, pads=self.world.pads,
+                                  hulls=self.world.finger_meshes)
             self.world.cloth = self.cloth
             self.cloth.settle()
             self.view.update(self.vertices, self.state())

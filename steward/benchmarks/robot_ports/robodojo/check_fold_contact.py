@@ -6,7 +6,8 @@ such pairs. Depth is the maximum distance of any cloth point inside the pad to
 the nearest box face, capped by the smallest pad half-extent. These sampled
 poses exclude cloth thickness and motion between frames. With --finger-surfaces,
 also count strict triangle crossings against the complete link7 and link8 STLs
-on both hands, including areas outside the four pad boxes.
+on both hands, including areas outside the four pad boxes. With --finger-hulls,
+check the convex hull of each complete finger separately from its visible shell.
 """
 import argparse
 import csv
@@ -92,7 +93,7 @@ def clipped_areas(tri, half):
 
 
 def pad_contact(vertices, faces, transform, box):
-    """Return the count, deepest point (mm) and interior surface area (mm²)."""
+    """Return the count, deepest point (mm) and interior surface area (mm虏)."""
     center, size = box
     points = ((vertices-transform[:3, 3]) @ transform[:3, :3] - center)*1000
     half = size.astype(float)*1000
@@ -173,7 +174,47 @@ def finger_crossings(vertices, faces, transform, finger):
     return count
 
 
-def measure(vertices, faces, joints, rig, boxes, *, fingers=None):
+def finger_hull_pairs(vertices, faces, transform, hull):
+    """Count garment triangles that enter the convex hull of one X5 link in metres."""
+    points = (vertices-transform[:3, 3]) @ transform[:3, :3]
+    lo, hi = hull.min_bound, hull.max_bound
+    if np.any((points.min(axis=0) >= hi) | (points.max(axis=0) <= lo)):
+        return 0
+    tri = points[faces]
+    tri = tri[((tri.min(axis=1) < hi) & (tri.max(axis=1) > lo)).all(axis=1)]
+    normal, offset = hull.equations[:, :3], hull.equations[:, 3]
+    count = 0
+    for start in range(0, len(tri), 128):
+        batch = tri[start:start+128]
+        # Match the 1e-7 mm pad test. A tangent triangle does not enter the hull.
+        distance = batch @ normal.T + offset + 1.e-10
+        possible = (distance.min(axis=1) < 0).all(axis=1)
+        inside = (distance.max(axis=2) < 0).any(axis=1)
+        count += int(inside.sum())
+        # A large triangle can cut through a finger with all three vertices outside.
+        for idx in np.flatnonzero(possible & ~inside):
+            poly = batch[idx]
+            for plane in np.flatnonzero(distance[idx].max(axis=0) > 0):
+                d = poly @ normal[plane] + offset[plane] + 1.e-10
+                keep = d < 0
+                if not keep.any():
+                    break
+                if keep.all():
+                    continue
+                clipped = []
+                for i in range(len(poly)):
+                    if keep[i-1] != keep[i]:
+                        t = d[i-1] / (d[i-1]-d[i])
+                        clipped.append(poly[i-1] + t*(poly[i]-poly[i-1]))
+                    if keep[i]:
+                        clipped.append(poly[i])
+                poly = np.asarray(clipped)
+            else:
+                count += 1
+    return count
+
+
+def measure(vertices, faces, joints, rig, boxes, *, fingers=None, hulls=None):
     """Use the renderer's X5 forward kinematics and actual left/right encoder rows."""
     if (vertices.ndim != 3 or vertices.shape[2] != 3 or not vertices.size or
             joints.shape != (len(vertices), 16) or
@@ -196,6 +237,8 @@ def measure(vertices, faces, joints, rig, boxes, *, fingers=None):
             count, depth, area = pad_contact(points, faces, transform, boxes[index])
             if fingers is not None:
                 row[name+"_stl_pairs"] = finger_crossings(points, faces, transform, fingers[index])
+            if hulls is not None:
+                row[name+"_hull_pairs"] = finger_hull_pairs(points, faces, transform, hulls[index])
             row["pairs"] += count
             row["depth_mm"] = max(row["depth_mm"], depth)
             row["area_mm2"] += area
@@ -204,6 +247,8 @@ def measure(vertices, faces, joints, rig, boxes, *, fingers=None):
             row[name+"_area_mm2"] = area
         if fingers is not None:
             row["finger_stl_pairs"] = sum(row[name+"_stl_pairs"] for name in PADS)
+        if hulls is not None:
+            row["finger_hull_pairs"] = sum(row[name+"_hull_pairs"] for name in PADS)
         rows.append(row)
     return rows
 
@@ -215,6 +260,9 @@ def summarize(rows):
     if "finger_stl_pairs" in rows[0]:
         surface = dict(frames_crossing_fingers=sum(r["finger_stl_pairs"] > 0 for r in rows),
                        finger_stl_pairs=sum(r["finger_stl_pairs"] for r in rows))
+    if "finger_hull_pairs" in rows[0]:
+        surface.update(frames_inside_hulls=sum(r["finger_hull_pairs"] > 0 for r in rows),
+                       finger_hull_pairs=sum(r["finger_hull_pairs"] for r in rows))
     return dict(**surface, frames=len(rows), frames_inside=int((areas > 0).sum()),
                 triangle_pad_pairs=sum(r["pairs"] for r in rows),
                 frames_crossed=sum(r["crossing_pairs"] > 0 for r in rows),
@@ -234,15 +282,22 @@ def main():
     parser.add_argument("--out", type=Path, help="New directory for contacts.csv and report.json")
     parser.add_argument("--finger-surfaces", action="store_true",
                         help="Also test the complete STL surfaces of both X5 fingers on each arm")
+    parser.add_argument("--finger-hulls", action="store_true",
+                        help="Also test convex hulls of the complete X5 finger meshes")
     args = parser.parse_args()
     if not args.assets:
         parser.error("Supply --assets or ROBODOJO_ASSETS for the X5 meshes")
     fingers = None
     if args.finger_surfaces:
         fingers = {i: finger_mesh(args.assets, i).astype(np.float64) for i in (7, 8)}
+    hulls = None
+    if args.finger_hulls:
+        from scipy.spatial import ConvexHull
+        meshes = fingers or {i: finger_mesh(args.assets, i) for i in (7, 8)}
+        hulls = {i: ConvexHull(mesh.reshape(-1, 3)) for i, mesh in meshes.items()}
     with np.load(args.trajectory, allow_pickle=False) as trace:
         rows = measure(trace["vertices"], trace["faces"], trace["joints"],
-                       Rig("robodojo-arx-x5"), pad_boxes(args.assets), fingers=fingers)
+                       Rig("robodojo-arx-x5"), pad_boxes(args.assets), fingers=fingers, hulls=hulls)
     report = json.dumps(summarize(rows), indent=2, allow_nan=False)
     if args.out:
         args.out.mkdir(parents=True, exist_ok=False)

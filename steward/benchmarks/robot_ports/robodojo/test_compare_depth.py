@@ -154,18 +154,17 @@ def test_dark_checks_use_their_own_mask_and_exclude_neutral_and_warm_surfaces():
     assert mask[200, 310] and mask.sum() == 1200
 
 
-def test_green_shirt_excludes_blue_checks_and_neutral_surfaces():
-    from replay_fold import CHECKS, GREEN
-
+@pytest.mark.parametrize("recording", [fold.GREEN, fold.MINT])
+def test_green_shirt_excludes_blue_checks_and_neutral_surfaces(recording):
     cv2 = pytest.importorskip("cv2")
     image = np.zeros((480, 640, 3), dtype=np.uint8)
     image[180:220, 300:330] = [151, 188, 144]
     image[180:220, 330:360] = [82, 68, 54]
     image[180:220, 360:390] = [110, 110, 110]
     png = cv2.imencode(".png", image)[1].tobytes()
-    mask = garment_pixels(png, GREEN)
+    mask = garment_pixels(png, recording)
     assert mask[200, 310] and mask.sum() == 1200
-    assert not (mask & garment_pixels(png, CHECKS)).any()
+    assert not (mask & garment_pixels(png, fold.CHECKS)).any()
 
 
 @pytest.mark.parametrize("digest,replay", [
@@ -173,6 +172,7 @@ def test_green_shirt_excludes_blue_checks_and_neutral_surfaces():
     (fold.DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
     (fold.GREEN_DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
     (fold.STRIPES_DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
+    (fold.MINT_DEPTH_SHA256, fold.GREEN_DEPTH_SHA256),
 ])
 def test_fold_depth_cannot_pair_with_another_recording(tmp_path, monkeypatch, digest, replay):
     import json

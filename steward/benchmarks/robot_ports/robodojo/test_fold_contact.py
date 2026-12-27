@@ -61,6 +61,66 @@ def test_finger_surface_checks_include_the_link_outside_the_pad_and_ignore_box_o
     assert "finger_stl_pairs" not in summarize(measure(*args))
 
 
+@pytest.fixture
+def cube_hull():
+    from itertools import product
+    from scipy.spatial import ConvexHull
+
+    return ConvexHull(list(product((-.01, .01), repeat=3)))
+
+
+def test_finger_hull_counts_buried_and_spanning_triangles_once_each(cube_hull):
+    from check_fold_contact import finger_hull_pairs
+
+    embedded = CLOTH*.04
+    spanning = CLOTH + [0., .005, 0.]
+    pose = np.array([[0., -1., 0., .3], [1., 0., 0., -.1], [0., 0., 1., .8], [0., 0., 0., 1.]])
+    world = np.vstack([embedded, spanning]) @ pose[:3, :3].T + pose[:3, 3]
+    faces = np.arange(6).reshape(2, 3)
+    assert finger_hull_pairs(world, faces, pose, cube_hull) == 2
+
+
+def test_finger_hull_rejects_tangency_and_overlapping_bounds_at_a_corner(cube_hull):
+    from check_fold_contact import finger_hull_pairs
+
+    # The triangle bounds overlap the cube on every axis. Its nearest
+    # edge lies on x+z = 20 mm or entirely beyond the cube corner.
+    for x in (.005, .006):
+        points = np.array([[x, 0., .015], [.015, 0., x], [.015, 0., .015]])
+        assert finger_hull_pairs(points, FACE, np.eye(4), cube_hull) == 0
+    assert finger_hull_pairs(CLOTH+[0., .01, 0.], FACE, np.eye(4), cube_hull) == 0
+
+
+def test_hull_totals_count_each_finger_and_preserve_optional_surface_fields(cube_hull):
+    class Rig:
+        def fk(self, link, joints):
+            transform = np.eye(4)
+            transform[1, 3] = joints[link.replace("link", "joint")]
+            return transform
+
+    # This patch is inside the solid hull but clear of both its shell and the pad.
+    vertices = np.stack([CLOTH*.04 + [0., .004, 0.]]*3)
+    joints = np.full((3, 16), .02)
+    joints[0, 6] = 0.
+    joints[:2, 15] = 0.
+    args = (vertices, FACE, joints, Rig(), {7: PAD, 8: PAD})
+    hulls = {7: cube_hull, 8: cube_hull}
+    rows = measure(*args, hulls=hulls)
+    assert [r["finger_hull_pairs"] for r in rows] == [2, 1, 0]
+    assert [r["L_link7_hull_pairs"] for r in rows] == [1, 0, 0]
+    assert [r["R_link8_hull_pairs"] for r in rows] == [1, 1, 0]
+    report = summarize(rows)
+    assert report["frames_inside_hulls"] == 2 and report["finger_hull_pairs"] == 3
+    assert {"frames_crossing_fingers", "finger_stl_pairs"}.isdisjoint(report)
+    shell = cube_hull.points[cube_hull.simplices]
+    both = summarize(measure(*args, fingers={7: shell, 8: shell}, hulls=hulls))
+    assert both["finger_hull_pairs"] == 3
+    assert both["frames_inside"] == both["frames_crossing_fingers"] == both["finger_stl_pairs"] == 0
+    plain = measure(*args)
+    assert "finger_hull_pairs" not in plain[0] and "R_link8_hull_pairs" not in plain[0]
+    assert {"frames_inside_hulls", "finger_hull_pairs"}.isdisjoint(summarize(plain))
+
+
 def test_mixed_encoders_and_clear_frames_count_towards_the_mean():
     class Rig:
         def fk(self, link, joints):

@@ -12,8 +12,8 @@ pytest.importorskip("cv2")
 import npu_garment as garment
 from npu_normals import LinkNormals
 from npu_surface import (
-    GarmentReflection, HandOcclusion, StudioShader, _attributes, _fabric_atlas,
-    _fabric_lod, _fabric_mips, _fibre, _minify_fabric, _sky, _studio_diffuse,
+    GarmentReflection, HandOcclusion, StudioShader, _arm_lobe, _attributes, _dome_filter, _fabric_atlas,
+    _fabric_lod, _fabric_mips, _fibre, _METAL_RETURN, _minify_fabric, _sky, _studio_diffuse,
     _table_lobes, _table_masking, _table_transmission,
 )
 from port import Rig
@@ -428,3 +428,35 @@ def test_smith_visibility_is_bounded_and_unit_at_normal_incidence():
     assert (torch.diff(result, dim=1) <= 1.e-6).all()
     torch.testing.assert_close(result[-1], torch.ones(4))
     torch.testing.assert_close(result[:, -1], nv[:, 0])
+
+
+def test_dark_finish_keeps_uniform_room_radiance():
+    room = np.broadcast_to(np.float32([.1, .4, 1.3]), (128, 256, 3))
+    np.testing.assert_allclose(_arm_lobe(room, .2), room, atol=3e-6)
+
+
+def test_specular_light_rotates_with_source_and_retains_direct_energy():
+    room = np.zeros((128, 256, 3), np.float32)
+    room[64, 192] = [20., 40., 70.]
+    result = _arm_lobe(room, .2)
+    assert np.unravel_index(result[..., 0].argmax(), (128, 256)) == (64, 128)
+    narrow = _dome_filter(room)(.2)[64, 192]
+    wide = _dome_filter(room)(.5)[64, 192]
+    np.testing.assert_allclose(_METAL_RETURN * result[64, 128],
+                               narrow - wide + _METAL_RETURN * wide, rtol=1.e-5)
+    np.testing.assert_allclose(_arm_lobe(np.roll(room, 128, axis=1), .2),
+                               np.roll(result, 128, axis=1), atol=1.e-6)
+
+
+def test_housing_offset_preserves_sky_and_wood():
+    room = np.zeros((128, 256, 3), np.float32)
+    room[64, 192] = [20., 40., 70.]
+    paints = _arm_lobe(room, .2)
+    atlas = torch.tensor(np.concatenate([np.full_like(paints, 1.), np.full_like(paints, 2.), paints]))
+    rows = torch.cat((atlas, atlas), dim=-1).reshape(-1, 6)
+    directions = torch.tensor([[0., 1., 0.]] * 3)
+    output = _sky(rows, directions, torch.arange(3) * 32768.)
+    torch.testing.assert_close(output[0], torch.ones(6))
+    torch.testing.assert_close(output[1], torch.full((6,), 2.))
+    torch.testing.assert_close(output[2, :3], torch.tensor(paints[63:65, 128].mean(0)))
+    torch.testing.assert_close(output[2, :3], output[2, 3:])

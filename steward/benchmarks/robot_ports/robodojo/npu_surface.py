@@ -92,6 +92,7 @@ def _fibre(base, shadow, nv):
 
 _STUDIO_AMBIENT = .40
 _METAL_DIFFUSE = .18
+_METAL_RETURN = .295
 
 
 def _studio_diffuse(top, occlusion, facing, shadow):
@@ -109,8 +110,8 @@ def _panel_return(height, reflection, rough, span):
     return horizon * torch.rsqrt(horizon.square() + width.square())
 
 
-def _table_lobes(sky, orm):
-    """Prefilter the dome at both ends of the tabletop roughness range."""
+def _dome_filter(sky):
+    """Build the projected GGX prefilter for an equirectangular HDR dome."""
     h, w = sky.shape[:2]
     # Equirectangular texels represent less solid angle near either pole.
     area = np.sin((np.arange(h, dtype=np.float32) + .5) * (math.pi / h))[:, None, None]
@@ -127,6 +128,23 @@ def _table_lobes(sky, orm):
         blur = cv2.GaussianBlur(source, (0, 0), sigma)[:, w // 2:w // 2 + w]
         return blur[..., :3] / blur[..., 3:]
 
+    return lobe
+
+
+def _arm_lobe(sky, roughness):
+    """Resolve the narrow studio lights separately from indirect metal return."""
+    # Convert the source dome's longitude origin to the +Y azimuth used by _sky.
+    lobe = _dome_filter(np.roll(sky, -(sky.shape[1] // 4), axis=1))
+    housing = lobe(roughness)
+    # The reflected room is attenuated by _metal. Keep direct light above
+    # the broad satin return at full strength after that attenuation.
+    direct = np.maximum(housing - lobe(.5), 0.)
+    return housing + (1 / _METAL_RETURN - 1) * direct
+
+
+def _table_lobes(sky, orm):
+    """Prefilter the dome at both ends of the tabletop roughness range."""
+    lobe = _dome_filter(sky)
     rough = orm[..., 1]
     low, high = float(rough.min()) / 255, float(rough.max()) / 255
     return np.concatenate((lobe(low), lobe(high)), axis=2), low, 1 / max(high - low, 1 / 255)
@@ -452,7 +470,12 @@ class StudioShader:
         broad = cv2.GaussianBlur(sky, (0, 0), 13.)
         coating, self.rough_low, self.rough_scale = _table_lobes(sky, finish.orm)
         dome = np.concatenate((sharp, broad), axis=2)
-        self.environment = upload(np.concatenate((dome, coating), axis=0).reshape(-1, 6))
+        maps = [dome, coating]
+        if self.fabric is not None:
+            # All dark X5 housings share the same USD finish.
+            arm = _arm_lobe(light.sky, meshes["L_link2"].roughness)
+            maps.append(np.concatenate((arm, arm), axis=2))
+        self.environment = upload(np.concatenate(maps, axis=0).reshape(-1, 6))
         self.overhead = upload(sky[:12].mean(axis=(0, 1)) * [1., 1., .79])
         self.sun = upload(light.sun)
         bias = [0., .5, .12] if ground else [.10, .52, .14]
@@ -536,7 +559,7 @@ class StudioShader:
         """Approximate nearby blocks as glossy reflectors with their mean linear albedo."""
         bounce = .004 * self.tint * (-reflection[..., 2:]).clamp_min(0.)
         if self.fabric is not None:
-            return spec * .295 + bounce
+            return spec * _METAL_RETURN + bounce
         centers = poses.index_select(0, self.block_ids)[:, :3, 3]
         delta = centers - xyz[..., None, :]
         distance2 = (delta * delta).sum(-1)
@@ -546,7 +569,7 @@ class StudioShader:
         cover = ((radius2 - (distance2 - along.square())) / (spread + 1.e-6) + .5).clamp(0, 1)
         cover = cover * (radius2 / (radius2 + spread)) * (along > 0).float()
         near = (.08**2 / (.08**2 + distance2)).amax(-1, keepdim=True)
-        ambient = (spec * .295 + bounce) * (1 - .94 * near)
+        ambient = (spec * _METAL_RETURN + bounce) * (1 - .94 * near)
         return ambient + (cover[..., None] * self.paint).sum(-2) * .018
 
     def shade(self, depth, triangles, batch, mirrored):
@@ -595,6 +618,9 @@ class StudioShader:
         # Approximate the finite studio light's parallax over the work surface.
         probe = F.normalize(reflection + .15 * (xyz - table[:3, 3]) + .16 * self.sun, dim=-1)
         start = top[..., 0].float() * (256 * 128)
+        if self.fabric is not None:
+            housing = self.fabric_light.dark_arm.index_select(0, owner.flatten()).reshape(owner.shape)
+            start = start + housing * (2 * 256 * 128)
         fine, broad = _sky(self.environment, torch.where(top, probe, reflection), start).chunk(2, dim=-1)
         coat = (rough - self.rough_low) * self.rough_scale
         blend = torch.where(top, coat, (rough - .18) / .17).clamp(0., 1.)

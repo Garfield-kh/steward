@@ -150,6 +150,7 @@ class NpuWorld:
             self.params = params
             if self.trace is not None:
                 self.pads = pad_geometry(params)
+                self.finger_meshes = [link["hull"] for link in links[-2:]]
             return
         if params != self.params:
             raise ValueError("The two X5 arms must use the same mass properties and colliders")

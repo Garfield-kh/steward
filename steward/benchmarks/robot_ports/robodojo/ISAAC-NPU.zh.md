@@ -58,7 +58,9 @@ python "$port/language_rollout.py" --backend isaac-npu --out "$build/ordered-npu
 PYTHONPATH="$build:$PYTHONPATH" python "$port/language_rollout.py" --backend isaac-cpu --out "$build/ordered-cpu"
 ```
 
-种子 0、布局 0 下，两端都在第 379 步完成蓝、黄、橙的堆叠。379 组指令完全相同。含初始状态的 [380 个时刻](isaac-language-0.csv)共 1,140 组方块中心位置，CPU 与 NPU 的距离均值 1.190 毫米，P95 为 8.977 毫米，最大 10.954 毫米。终止时黄色方块相差 8.867 毫米。24 对画面的 RGB 平均绝对差为 6.262/255，深度为 0.613 毫米。NPU 记录了 3,790 个物理子步和 24 张图。轨迹使用布局位姿，并选择能避开自碰的左臂逆解。这只检验一条已知轨迹的后端表现，未使用策略或 GPU 参照。
+种子 0、布局 0 下，两端都在第 379 步完成蓝、黄、橙的堆叠。379 组指令完全相同。含初始状态的 [380 个时刻](isaac-language-0.csv)共 1,140 组方块中心位置，CPU 与 NPU 的距离均值 0.750 毫米，P95 为 4.810 毫米，最大 6.465 毫米。终止时黄色方块相差 4.795 毫米。24 对画面的 RGB 平均绝对差为 6.201/255，深度为 0.588 毫米。NPU 记录了 3,790 个物理子步和 24 张图。轨迹使用布局位姿，并选择能避开自碰的左臂逆解。这只检验一条已知轨迹的后端表现，未使用策略或 GPU 参照。
+
+原有指垫碰撞盒漏掉了第 259–261 步右指杆与黄色方块的接触。在完全相同的动作下，这对手指与方块的最大穿入从 1.778 毫米降至零。扫描[全部 4,560 个手指与方块组合](isaac-language-contacts.csv)后，左手最大穿入 0.00416 毫米，右手 0.00075 毫米。CPU 最大为 0.12332 毫米。[检查脚本](audit_stacking.py)按 25 Hz 采样，用实际关节角变换四根手指的完整 STL，在每个尖角方块中检测三角形内部的穿入深度。若 NPU 值超过 0.15 毫米，回归测试失败。此检查不覆盖子步及连续运动。原积木演示的 267 步回放仍在 1e-6 绝对容差内与存档位姿相符。
 
 ## 在昇腾上折衣
 
@@ -236,7 +238,7 @@ PYTHONPATH="$build:$PWD/src:$PYTHONPATH" STEWARD_TEST_NPU_VIEW=1 STEWARD_TEST_SH
 
 每个物理子步中，[RoboDojo 控制器](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/robot_manager/control_manager.py#L22-L48)将两指共同目标限制在第七关节实测值的 ±10.8 毫米内。下一条指令从上次限幅后的目标开始。每个 4 毫秒子步分 8 次各 0.5 毫秒的时间迭代，计算耦合关节冲量、速度相关惯性力和接触面摩擦。实现参考 [PhysX 驱动公式](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/lowleveldynamics/shared/DyCpuGpuArticulation.h#L74-L89)。同一子步内，NPU 固定质量矩阵和接触雅可比矩阵。
 
-桌面、方块、连杆和指尖之间的接触使用有向包围盒。自碰撞和双臂互碰使用从每个 USD 连杆网格选出的 24 个凸包顶点和 44 个面，排除直接父子连杆。求解器检测两侧面法线、连杆局部轴和局部轴的叉积，每对连杆生成一个接触点。它没有穷举所有棱对，也没有复现原生凸分解。模型及状态缓冲区均有变化，请重编 `dynamics.so`。加载旧库会在仿真前报错。
+求解器先用有向包围盒检测桌面、方块、连杆和指垫接触。若方块和指垫没有接触，再用含 24 个顶点、44 个面的手指凸包检测方块，测试双方的面法线和全部棱叉积，生成一个冲量接触点。该凸包近似可能填平手指凹槽。连杆互碰排除直接父子连杆，检测双方的面法线、局部轴和局部轴叉积，未穷举所有棱对，未复现原生凸分解。请用 `build_dynamics.sh` 重编 `dynamics.so`。旧 v4 动态库仍能加载，但缺少指杆接触。
 
 夹爪夹住慢速移动的积木时，积木的唤醒计时器可能归零。计时器按平动和转动能量以及接触数量更新。失去最后一个接触且计时器归零时，内核保留上一子步的位姿，清零速度，下一子步恢复积分。这近似了[PhysX 的休眠处理](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/lowleveldynamics/src/DySleep.cpp#L168-L235)，仅处理单个积木脱离接触的情形。
 

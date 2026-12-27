@@ -146,6 +146,10 @@ def main():
         rollout(backend, rig, path, args.out)
     finally:
         backend.close()
+    if args.backend == "isaac-npu":
+        from audit_stacking import check_npu_stack
+        peak = check_npu_stack(args.out / "motion.npz", assets, rig)
+        print(f"Peak sampled finger intrusion {peak:.6f} mm")
 
 
 if __name__ == "__main__":

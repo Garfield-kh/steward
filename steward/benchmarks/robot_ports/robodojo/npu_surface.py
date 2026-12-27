@@ -385,6 +385,65 @@ class GarmentReflection:
         return torch.where(pads[..., None] > 0, inner, linear)
 
 
+def _rounded_box(vertices):
+    """Estimate the local box and fillet from axial and diagonal mesh supports."""
+    lo, hi = vertices.min(0), vertices.max(0)
+    center, half = (lo + hi) * .5, (hi - lo) * .5
+    diagonal = np.abs(vertices - center).sum(-1).max()
+    radius = (half.sum() - diagonal) / (3 - math.sqrt(3))
+    return center, half, np.clip(radius, 0., half.min())
+
+
+def _pad_return(boxes, center, half, bevel, paint, sun, xyz, direction, normal, rough):
+    """Trace the reflected lobe into moving rounded boxes in their local frames."""
+    rotation = boxes[:, :3, :3]
+    p = _local(xyz[..., None, :], boxes) - center
+    ray = (direction[..., None, :, None] * rotation).sum(-2)
+    rate = ray.abs()
+    along = -(p * ray).sum(-1)
+    # A parallel slab cannot provide a forward entry. Its lateral distance
+    # is still tested by the projected silhouette, including the soft rim.
+    entry = (-p * ray.sign() - half) / rate.clamp_min(1.e-6)
+    entry = torch.where(rate > 1.e-6, entry, -1.e6).amax(-1)
+    travel = entry.clamp_min(0.)
+
+    # The projected box has three pairs of parallel edges. Measure the
+    # signed distance to each pair in the plane perpendicular to the ray.
+    core = half - bevel[..., None]
+
+    def margin(i, j):
+        width = rate[..., i] * core[:, j] + rate[..., j] * core[:, i]
+        cross = (ray[..., i] * p[..., j] - ray[..., j] * p[..., i]).abs()
+        length2 = rate[..., i].square() + rate[..., j].square()
+        gap = (width - cross) * torch.rsqrt(length2.clamp_min(1.e-12))
+        return torch.where(length2 > 1.e-12, gap, 1.e6)
+
+    distance = torch.minimum(torch.minimum(margin(0, 1), margin(1, 2)), margin(2, 0)) + bevel
+    cone = (rough.square() * travel).clamp_min(1.e-5)
+    coverage = (.5 + distance / (2 * cone)).clamp(0., 1.) * ((entry >= 0) & (along > 0))
+    # A partial front silhouette only removes its own fraction of the
+    # reflected lobe. Resolve exact depth ties in mesh order.
+    index = torch.arange(boxes.shape[0], dtype=torch.int32, device=boxes.device)
+    a, b = travel[..., None, :], travel[..., :, None]
+    front = (a < b) | ((a == b) & (index < index[:, None]))
+    transmission = 1 - coverage[..., None, :] * front
+    coverage = coverage * transmission.prod(-1)
+
+    # An opposing finger blocks more of the hemisphere as the gap closes.
+    point = p + travel[..., None] * ray
+    inset = half - bevel.clamp_min(1.e-6)[..., None]
+    face = F.normalize(point.sign() * (point.abs() - inset).clamp_min(0.), dim=-1)
+    world = _rotate(face, boxes)
+    facing = (world * sun).sum(-1).clamp_min(0.)
+    opposed = -(world * normal[..., None, :]).sum(-1).clamp_max(0.)
+    radius = half.amax(-1)
+    visibility = 1 - opposed.clamp_max(1.) * radius / (radius + travel)
+    # Keep the original finite-source attenuation for distant blocks.
+    falloff = radius.square() / (radius.square() + (.25 * along).square())
+    light = (_STUDIO_AMBIENT + .82 * facing) * visibility * falloff
+    return ((coverage * light)[..., None] * paint).sum(-2)
+
+
 class StudioShader:
     """Device texture atlas and material constants from the same USD/MDL inputs as StudioView."""
 
@@ -445,7 +504,12 @@ class StudioShader:
             blocks = [meshes[f"block_{i}"] for i in range(3)]
             self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
                                              dtype=torch.int32, device=device)
-            self.radii = upload([np.ptp(m.vertices, axis=0).max() * .5 for m in blocks])
+            centers, extents, bevels = zip(*(_rounded_box(m.vertices) for m in blocks), strict=True)
+            self.centers = upload(centers)
+            self.extents = upload(extents)
+            self.bevels = upload(bevels)
+            self.radii = self.extents.amax(-1)
+            self.pads = upload([key in {"L_link7", "L_link8", "R_link7", "R_link8"} for key in meshes])
             self.paint = upload([np.mean((m.texture / 255.) ** 2.2, (0, 1)) for m in blocks])
         self.materials = upload(records)
         self.colors = upload(np.concatenate(atlas))
@@ -555,12 +619,13 @@ class StudioShader:
         mask = sharp * (1 - blend) + broad * blend
         return (1 - .91 * mask * (.004 / (.004 + gap.square())))[..., None]
 
-    def _metal(self, poses, xyz, reflection, spec):
+    def _metal(self, poses, xyz, reflection, spec, owner, normal, rough, fresnel):
         """Approximate nearby blocks as glossy reflectors with their mean linear albedo."""
         bounce = .004 * self.tint * (-reflection[..., 2:]).clamp_min(0.)
         if self.fabric is not None:
             return spec * _METAL_RETURN + bounce
-        centers = poses.index_select(0, self.block_ids)[:, :3, 3]
+        boxes = poses.index_select(0, self.block_ids)
+        centers = boxes[:, :3, 3]
         delta = centers - xyz[..., None, :]
         distance2 = (delta * delta).sum(-1)
         along = (delta * reflection[..., None, :]).sum(-1)
@@ -570,7 +635,16 @@ class StudioShader:
         cover = cover * (radius2 / (radius2 + spread)) * (along > 0).float()
         near = (.08**2 / (.08**2 + distance2)).amax(-1, keepdim=True)
         ambient = (spec * _METAL_RETURN + bounce) * (1 - .94 * near)
-        return ambient + (cover[..., None] * self.paint).sum(-2) * .018
+        broad = (cover[..., None] * self.paint).sum(-2) * .018
+        pads = self.pads.index_select(0, owner.flatten()).reshape(owner.shape)
+        sample = _pad_return(boxes, self.centers, self.extents, self.bevels, self.paint, self.sun,
+                             xyz[::2, ::2], reflection[::2, ::2], normal[::2, ::2], rough[::2, ::2])
+        # Filter premultiplied radiance, excluding pixels outside the metal pads.
+        weight = pads[::2, ::2, None]
+        data = torch.cat((sample * weight, weight), dim=-1).permute(2, 0, 1)[None]
+        data = F.interpolate(data, size=owner.shape, mode="bilinear", align_corners=False)[0].permute(1, 2, 0)
+        reflected = fresnel * data[..., :3] / data[..., 3:].clamp_min(.01)
+        return ambient + torch.where(pads[..., None] > 0, reflected, broad)
 
     def shade(self, depth, triangles, batch, mirrored):
         """Reconstruct positions on the winning triangles and shade in linear RGB."""
@@ -667,7 +741,8 @@ class StudioShader:
             highlight = (.34 * torch.exp(-falloff.square()) + .025 * cosine.pow(3.)) * grain[..., 7:8]
         diffuse = torch.where(floor, ambient, diffuse)
         spec = torch.where(floor, highlight, spec)
-        spec = torch.where(metal > .7, self._metal(poses, xyz, reflection, spec), spec)
+        reflected_metal = self._metal(poses, xyz, reflection, spec, owner, normals, rough, fresnel)
+        spec = torch.where(metal > .7, reflected_metal, spec)
         diffuse = torch.where(metal > .7, diffuse * _METAL_DIFFUSE, diffuse)
         albedo = base * (1 - metal)
         linear = albedo * diffuse + spec

@@ -272,16 +272,16 @@ This RGB file stores the next arm measurements and gripper commands as action ta
 
 ## Lighting check on blocks
 
-[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) was used to compare wood panel reflections. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 12.05 for NPU.
+[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) was used to compare wood panel reflections. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 12.03 for NPU.
 
 | View | CPU MAE | NPU MAE | CPU PSNR (dB) | NPU PSNR (dB) |
 |---|---:|---:|---:|---:|
 | Head | 13.44 | 11.50 | 21.87 | 23.14 |
 | Left wrist | 11.96 | 10.54 | 23.94 | 24.49 |
-| Right wrist | 15.73 | 14.09 | 21.72 | 22.18 |
-| All | 13.71 | 12.04 | 22.40 | 23.17 |
+| Right wrist | 15.73 | 14.03 | 21.72 | 22.23 |
+| All | 13.71 | 12.02 | 22.40 | 23.19 |
 
-We rendered [804 pairs](isaac-views-0000001-coat.csv) again. NPU RGB was closer to the official JPEG than CPU in 756 views. Changing the tabletop reflections reduced NPU error in 558 views relative to the [previous run](isaac-views-0000001.csv). Mean absolute RGB difference between backends rose from 5.62 to 6.14. Replay and lighting differences contribute to the errors.
+For the [804 pairs](isaac-views-0000001-fingers.csv), both runs reuse the same CPU images and official JPEGs. The NPU shader estimates the block edges and corner radius from mesh vertices. On the inner fingers it projects each moving block into the reflection cone, allows partial occlusion and approximates the opposing finger's shadow. Against the [previous version](isaac-views-0000001-coat.csv), overall MAE fell from 12.045 to 12.023. Of 804 views, 405 improved, 288 regressed and 111 tied. Right wrist MAE fell from 17.137 to 16.327 at frame 51 but increased by 0.321 at frame 198. The NPU beat the CPU in 760 views. All NPU depth pixels were unchanged. The reflection alone cannot establish penetration.
 
 Using gripper targets as finger positions previously gave 17.13 mm maximum pad box overlap. With synchronized poses, four fingers and three 35 mm cubes at 268 samples produced [110 overlaps](isaac-views-0000001-contacts.csv) in 3,216 tests. The separating-axis test gave a maximum pad box overlap of 0.0143 mm. We transformed the full finger STLs into each cube's coordinates and measured the deepest surface point inside the cube with `triangle_depth`. The left hand peaked at 0.0141 mm at frame 132 and the right at 0.0133 mm at frame 51. This check excludes intermediate substeps.
 

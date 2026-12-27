@@ -1,0 +1,101 @@
+"""CPU coverage for the device-side rounded-box reflection helper."""
+
+import itertools
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("cv2")
+pytest.importorskip("pxr")
+from npu_surface import _pad_return, _rounded_box, StudioShader
+
+
+def test_box_support_recovers_mesh_center_half_lengths_and_fillet():
+    center = np.array([.010, .020, -.005])
+    half = np.array([.013, .018, .023])
+    radius = .003
+    corners = np.array(list(itertools.product((-1., 1.), repeat=3)))
+    diagonal = corners * (half - radius + radius / np.sqrt(3))
+    axial = np.concatenate([np.diag(half), -np.diag(half)])
+    shape = _rounded_box(np.concatenate([diagonal, axial]) + center)
+    np.testing.assert_allclose(shape[0], center, atol=1.e-7)
+    np.testing.assert_allclose(shape[1], half, atol=1.e-7)
+    assert shape[2] == pytest.approx(radius)
+
+
+def sample(boxes, colors, points, directions, normals, rough=.2, sun=(0., 0., 1.)):
+    count = len(boxes)
+    half = torch.tensor([[.02, .01, .015]]).expand(count, 3)
+    return _pad_return(boxes, torch.zeros(count, 3), half, torch.full((count,), .002),
+                       torch.tensor(colors), torch.tensor(sun), torch.tensor(points),
+                       torch.tensor(directions), torch.tensor(normals), torch.tensor([[rough]]))
+
+
+def test_projected_corners_rotate_with_the_object_and_reject_backward_hits():
+    box = torch.eye(4)[None]
+    # This off-axis reflection misses the old sphere with a 20 mm radius.
+    points = [[.0195, .008, .04]] * 2
+    rays = [[0., 0., -1.], [0., 0., 1.]]
+    normals = [[1., 0., 0.]] * 2
+    first = sample(box, [[1., .1, .2]], points, rays, normals)
+    assert first[0, 0] > .5 and not first[1].any()
+    box[0, :2, :2] = torch.tensor([[0., -1.], [1., 0.]])
+    assert not sample(box, [[1., .1, .2]], points, rays, normals).any()
+
+
+def test_nearest_box_supplies_its_own_dye_and_opposing_finger_dims_it():
+    boxes = torch.eye(4)[None].repeat(2, 1, 1)
+    boxes[0, 2, 3] = -.04
+    colors = [[.8, 0., 0.], [0., .7, 0.]]
+    points = [[0., 0., .019]] * 2
+    rays = [[0., 0., -1.]] * 2
+    normals = [[1., 0., 0.], [0., 0., -1.]]
+    answer = sample(boxes, colors, points, rays, normals)
+    assert not answer[:, [0, 2]].any()
+    assert 0 < answer[1, 1] < answer[0, 1]
+    boxes[1, 0, 3] = .08
+    moved = sample(boxes, colors, points, rays, normals)
+    assert moved[0, 0] > 0 and not moved[:, 1:].any()
+
+
+def test_cloth_keeps_existing_metal_falloff_and_table_bounce():
+    shader = SimpleNamespace(fabric=object(), tint=torch.tensor([.7, .5, .3]))
+    spec = torch.tensor([.05, .1, .2])
+    reflection = torch.tensor([0., 0., -1.])
+    result = StudioShader._metal(shader, None, None, reflection, spec, None, None, None, None)
+    torch.testing.assert_close(result, spec * .295 + .004 * shader.tint)
+
+
+def test_parallel_slabs_and_behind_intersections_keep_rays_finite_and_forward():
+    box = torch.eye(4)[None]
+    # Ray 0 intersects the extended line behind its origin despite a positive center dot.
+    points = [[.0201, -.007, 0.], [0., 0., .005], [0., 0., .04],
+              [.02, 0., .04], [.035, 0., .04]]
+    rays = [[.25, .968246, 0.]] + [[0., 0., -1.]] * 4
+    rgb = sample(box, [[1., 1., 1.]], points, rays, [[1., 0., 0.]] * 5)
+    assert torch.isfinite(rgb).all()
+    assert not rgb[:2].any() and not rgb[4].any()
+    assert 0 < rgb[3, 0] < rgb[2, 0]
+
+
+def test_partial_occlusion_transmits_the_uncovered_part_of_the_lobe():
+    boxes = torch.eye(4)[None].repeat(2, 1, 1)
+    boxes[1, 2, 3] = -.04
+    boxes[1, 0, 3] = .020
+    colors = [[1., 0., 0.], [0., 1., 0.]]
+    points = [[x, 0., .04] for x in (.017, .020, .023)]
+    rays = [[0., 0., -1.]] * 3
+    normals = [[1., 0., 0.]] * 3
+    rgb = sample(boxes, colors, points, rays, normals)
+    assert rgb[0, 0] > rgb[1, 0] > 0 and rgb[2, 0] == 0
+    assert rgb[2, 1] > rgb[1, 1] > 0 and rgb[0, 1] == 0
+    torch.testing.assert_close(sample(boxes.flip(0), colors[::-1], points, rays, normals), rgb)
+
+
+def test_coplanar_returns_use_mesh_order_for_exact_ties():
+    boxes = torch.eye(4)[None].repeat(2, 1, 1)
+    rgb = sample(boxes, [[1., 0., 0.], [0., 1., 0.]], [[0., 0., .04]],
+                 [[0., 0., -1.]], [[1., 0., 0.]])
+    assert rgb[0, 0] > 0 and rgb[0, 1] == 0

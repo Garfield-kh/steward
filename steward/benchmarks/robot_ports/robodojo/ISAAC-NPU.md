@@ -133,6 +133,20 @@ The first mint replay passed at step 295. Across 888 RGB-D pairs, left wrist pix
 
 Full and sparse rendering used the same build on all five clips. Joints, garment vertices, attachment counts and camera transforms matched exactly at every sampled step. Times exclude the first four samples, physics, scene updates and disk writes. Mask IoU uses color masks before erosion. Heights cover only the common visible cloth. Folding and returning home can pass with different wrinkles. The five replays cannot establish policy success rates or stepwise equivalence to GPU dynamics.
 
+### Finger height during folding
+
+Use [compare_grasp.py](compare_grasp.py) with the five RGB-D files and the corresponding `replay_fold.py` outputs. Repeat `--pair` for each recording. The command checks file hashes, action alignment, camera poses and simulation steps. The nominal tip is the midpoint of the two distal pad faces in link 6. The estimate combines X5 geometry and recorded flange poses with the fitted table plane. It cannot recover the contact force.
+
+```bash
+python "$port/compare_grasp.py" --assets "$ROBODOJO_ASSETS" \
+  --pair "$demo0" "$run0" --pair "$demo1" "$run1" --pair "$demo2" "$run2" \
+  --pair "$demo3" "$run3" --pair "$demo4" "$run4"
+```
+
+Among 278 hand samples within 8 mm of the table in the recordings, the median tip height was 1.415 mm in the recording and 8.729 mm on Ascend. The median paired difference was +7.441 mm. In each clip the mean flange distance was lowest at zero lag among offsets of −1, 0 and +1 frames. Where the simulation attached cloth and closed to 2 mm or less, 567 samples had stable estimates from wrist depth. Their median gap was 0.810 mm in the recording and 0.807 mm on Ascend. Unstable right finger edges on stripes excluded that clip from gap statistics only.
+
+[Contact trials](isaac-fold-support.csv) used the same five inputs and 25 Hz sampling. Letting both contact layers compress and estimating extra support from the difference in normal multipliers (`Loaded`) lowered median tip bias to +5.689 mm. All five folds passed, but cloth self-intersection counts rose from 505 to 663. Two cloth triangles crossed the right finger STL at frame 261 on stars, with one finger hull overlap. Letting only the pad yield against a rigid table (`Pad`) passed four folds with a median tip bias of +7.416 mm. The green fold failed at the end of the recording. These are offline experiments. The shipped solver retains v7 and its fixed support.
+
 ### X5 shared edges
 
 The five per-frame CSVs above use the previous T2 vendor. For the new vendor, re-render the same trajectories with `--shared-edges` enabled at build time. Stage 04 widens candidate spans. Stage 06 checks each oriented edge directly and keeps the old depth interpolation for nonnegative weights. If the residual weight is negative, the kernel clamps it to zero and normalizes the other two. Both windings of a thin triangle at 2.5 m then give 2.5 m. Uncovered background stays empty.

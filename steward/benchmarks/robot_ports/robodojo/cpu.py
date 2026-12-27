@@ -6,18 +6,12 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
 
 def vector(values):
     return " ".join(map(str, values))
-
-
-PALETTE = {
-    1: ("blue", ".12 .24 .92 1"), 2: ("green", ".08 .68 .16 1"),
-    3: ("red", ".88 .09 .08 1"), 7: ("yellow", ".99 .90 .08 1"),
-    8: ("orange", "1 .42 .03 1"), 9: ("cyan", ".06 .90 .96 1"),
-}
 
 
 def scene(profile, assets, layout, ordered, task=None):
@@ -129,7 +123,7 @@ class Cpu:
 
     def __init__(self, profile, assets, task, layout):
         self.ordered = task == "stack_blocks_by_language"
-        from dojo_tasks import CONFIGS
+        from dojo_tasks import CONFIGS, language_stack
         if task not in CONFIGS:
             raise ValueError(f"Unknown CPU task {task}")
         saved = json.loads(layout.read_bytes())
@@ -142,9 +136,7 @@ class Cpu:
             self.model, (items, self.limit, self.instruction) = scene(profile, assets, saved, False, base)
             self.goal = Goal(base, items)
         if self.ordered:
-            self.limit = 400
-            self.instruction = ("Stack the blocks from bottom to top in this order, " + ", ".join(colors)
-                                + ". Release the stack and return both arms to their initial poses.")
+            self.limit, self.instruction = language_stack(colors)
         self.data = mj.MjData(self.model)
         self.arm = profile["arms"][0]
         self.scale = profile["gripper"]["scale"]

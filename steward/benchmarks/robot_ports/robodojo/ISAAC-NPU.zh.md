@@ -2,7 +2,7 @@
 
 [English](ISAAC-NPU.md) | 中文
 
-`--bench-set backend=isaac-npu` 在单张昇腾卡上运行双臂 X5 的 `stack_blocks` 和 `fold_clothes` 试验场景。打过补丁的 Isaac Sim 5.1 SimulationApp 管理 OpenUSD 场景，Steward 提供 AscendC 求解器和渲染器。该模式无需 Kit、CUDA 或 RTX，结果仅供开发验证。
+`--bench-set backend=isaac-npu` 在单张昇腾卡上运行双臂 X5 的 `stack_blocks`、`stack_blocks_by_language` 和 `fold_clothes` 试验场景。打过补丁的 Isaac Sim 5.1 SimulationApp 管理 OpenUSD 场景，Steward 提供 AscendC 求解器和渲染器。该模式无需 Kit、CUDA 或 RTX，结果仅供开发验证。
 
 ## 构建和启动
 
@@ -46,6 +46,19 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
 ```
 
 预期渲染器为 `ascend-t2-isaac-npu`。交互运行时改用 `--bench-mode serve`。若算子库加载失败，检查 CANN 版本、算子包目录及动态库搜索路径。缺少 NPU 资源会使启动或渲染失败，不会自动切换至 CPU 渲染。
+
+## 按颜色堆叠
+
+通过 `--bench-set task=stack_blocks_by_language` 选择无杂物的三方块 X5 场景。自下而上按 `block_0`、`block_1`、`block_2` 排列。每份 USDZ 中有两套重合的碰撞体。两端核验它们均为居中的 35 毫米立方体后，按布局质量建立单个盒体，并读取可见网格的材质。开发判定要求相邻方块中心的水平距离不超过 17.5 毫米，按指定顺序逐层升高至少 5 毫米，且双臂在 400 步内归位。没有部分得分。
+
+每个后端在独立进程执行[已知位姿回归](language_rollout.py)。CPU 命令需要[构建 PhysX](README.zh.md) 和 CPU 光栅扩展。每次运行保存 `eval.json`、`motion.npz`，以及初始、六个中间时刻和终止时的三路 RGB-D。
+
+```bash
+python "$port/language_rollout.py" --backend isaac-npu --out "$build/ordered-npu"
+PYTHONPATH="$build:$PYTHONPATH" python "$port/language_rollout.py" --backend isaac-cpu --out "$build/ordered-cpu"
+```
+
+种子 0、布局 0 下，两端都在第 379 步完成蓝、黄、橙的堆叠。379 组指令完全相同。含初始状态的 [380 个时刻](isaac-language-0.csv)共 1,140 组方块中心位置，CPU 与 NPU 的距离均值 1.190 毫米，P95 为 8.977 毫米，最大 10.954 毫米。终止时黄色方块相差 8.867 毫米。24 对画面的 RGB 平均绝对差为 6.262/255，深度为 0.613 毫米。NPU 记录了 3,790 个物理子步和 24 张图。轨迹使用布局位姿，并选择能避开自碰的左臂逆解。这只检验一条已知轨迹的后端表现，未使用策略或 GPU 参照。
 
 ## 在昇腾上折衣
 

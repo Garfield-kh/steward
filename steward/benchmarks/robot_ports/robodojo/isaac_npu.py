@@ -35,7 +35,6 @@ class IsaacNpu(KitFree):
             from npu_fold import NpuFold
             factory = NpuFold
         super().__init__(profile, assets, task, path, "StewardNPU", partial(factory, device=device))
-        self.limit, self.instruction = self.engine.limit, self.engine.instruction
 
     def cloth_grasps(self):
         """Report actual attached particles by hand, or no override for the rigid solver."""

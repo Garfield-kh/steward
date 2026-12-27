@@ -162,3 +162,17 @@ def describe(task, items):
 if __name__ == "__main__":
     for name in CONFIGS:
         print(f"{name:42} {TASKS[name.removesuffix('_random')][0]:4} steps")
+
+
+PALETTE = {
+    1: ("blue", ".12 .24 .92 1"), 2: ("green", ".08 .68 .16 1"),
+    3: ("red", ".88 .09 .08 1"), 7: ("yellow", ".99 .90 .08 1"),
+    8: ("orange", "1 .42 .03 1"), 9: ("cyan", ".06 .90 .96 1"),
+}
+
+
+def language_stack(colors):
+    """Return the action budget and bottom-to-top order for the labeled cubes."""
+    instruction = ("Stack the blocks from bottom to top in this order, " + ", ".join(colors)
+                   + ". Release the stack and return both arms to their initial poses.")
+    return TASKS["stack_blocks_by_language"][0], instruction

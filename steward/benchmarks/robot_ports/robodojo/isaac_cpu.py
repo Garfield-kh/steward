@@ -9,7 +9,7 @@ import sys
 import numpy as np
 from pxr import Gf, Usd, UsdGeom, Vt
 
-from physx_stack import PhysxStack, matrix, stand_path
+from physx_stack import PhysxStack, block_path, matrix, stack_blocks, stand_path
 
 
 def load_application(renderer):
@@ -67,10 +67,11 @@ class Scene:
                 # The deformable solver emits world coordinates, already including the USD transform.
                 self.cloth.ClearXformOpOrder()
                 self.cloth.SetResetXformStack(True)
-            for block in layout.get("Rigid", {}).get("block", []):
-                key = block["label"]
-                file = assets / "Object/RoboDojo/Rigid/block" / f"{block['category_idx']:05d}" / "object.usdz"
-                self.ops[key] = UsdGeom.Xformable(self.reference(key, file)).MakeMatrixXform()
+            if self.cloth is None:
+                for block in stack_blocks(layout, task):
+                    key = block["label"]
+                    prim = self.reference(key, block_path(assets, block))
+                    self.ops[key] = UsdGeom.Xformable(prim).MakeMatrixXform()
             stand = layout["Geometry"]["camera_stand"][0]
             mount = UsdGeom.Xformable(self.reference("camera_stand", stand_path(assets, stand)))
             self.ops["camera_stand"] = mount.MakeMatrixXform()
@@ -129,8 +130,6 @@ class Scene:
 class KitFree:
     """Kit-free SimulationApp lifecycle, with no native RTX or Isaac Lab reward claims."""
     official = False
-    limit = PhysxStack.limit
-    instruction = PhysxStack.instruction
 
     def __init__(self, profile, assets, task, path, renderer, factory):
         application, rotations = load_application(renderer)
@@ -140,6 +139,7 @@ class KitFree:
             "scene_factory": lambda: Scene(profile, assets, task, path, rotations, factory),
         })
         self.engine = self.application.app.engine
+        self.limit, self.instruction = self.engine.limit, self.engine.instruction
 
     @property
     def success(self):

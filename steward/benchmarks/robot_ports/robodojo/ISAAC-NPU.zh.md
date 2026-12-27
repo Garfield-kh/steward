@@ -24,11 +24,13 @@ export STEWARD_NPU_DYNAMICS="$build/dynamics.so"
 
 要复用兼容的 [T2 算子包](../../../npu/ascendsim/common/npu_ascriptor_t2/README.md)，将 `STEWARD_NPU_TEX_VENDOR` 设为它的绝对目录。从源码构建时使用保留可执行权限的 Linux 检出目录和全新的输出目录。
 
+下方构建命令启用 X5 共享边修正。复用算子包时可在 `build_record.json` 的 `shared_edge_sha256` 中确认两份头文件的摘要。旧包仍可使用，可能在共边处漏绘。仅在使用新包时启用共享边测试。
+
 ```bash
 t2="$PWD/npu/ascendsim/common/npu_ascriptor_t2"
 python -m pip install decorator psutil attrs protobuf cloudpickle six absl-py ml_dtypes
 PYTHONPATH="$t2/src_tree/src:$PYTHONPATH" python -m proxy2real_render.custom_op.build \
-  --cann-path "$ASCEND_HOME_PATH" --output "$build/t2"
+  --cann-path "$ASCEND_HOME_PATH" --shared-edges --output "$build/t2"
 export STEWARD_NPU_TEX_VENDOR="$build/t2/custom_op/vendors/customize"
 ```
 
@@ -118,6 +120,14 @@ python "$port/compare_depth.py" --fold-surface --assets "$ROBODOJO_ASSETS" --dem
 
 五段的全帧渲染与稀疏渲染使用相同版本，逐步核对关节、布料顶点、附着数和相机位姿。五段均逐项相同。计时排除前四次采集、物理、场景更新和写盘。轮廓使用内缩前的颜色掩码，高度只取共同可见的布面。折叠和归位判定无法反映全部衣褶差异。这五段录像无法给出策略成功率，也无法核验与 GPU 求解器逐步一致。
 
+### X5 共享边
+
+上方五份逐帧记录使用原版 T2。构建时加 `--shared-edges` 可用新版算子重新渲染相同轨迹。阶段 04 扩大候选行跨度，阶段 06 直接判断三条有向边。非负权重保留原深度插值。第三个权重因减法舍入变成负数时，将它截到零并将另外两个权重归一化。正反两种顶点顺序的薄三角形测试都得到预期的 2.5 米，未覆盖的背景保持空白。
+
+910B3 固定轨迹复测 4,428 对 RGB-D，1,360,281,600 个深度像素全部有效。先前漏绘的墙面像素恢复为 2,478 毫米，同一画面中另一个像素 (0, 191) 从 2,343 变为 2,313 毫米。薄荷绿衫已用于修复验证，后续按回归样本处理。[825 张有变化的画面](isaac-fold-shared-edges.csv)共涉及 11,261 个 RGB 像素和 1,234 个深度像素。CSV 按三通道求颜色绝对误差之和，按共同有效像素求深度绝对误差之和，单位为毫米。补回的像素误差为零。深度平均绝对误差从 4.172238 降至 4.172149 毫米。RGB 平均绝对误差从 14.716337 微升到 14.716339（满量程 255），202 张改善、610 张退步。五段各自的三机位渲染读回中位数为 491–506 毫秒。本轮重绘固定了物理轨迹。
+
+[12 次昇腾接触试验](isaac-fold-contact-trials.csv)沿用 v7 的布局和动作。绿衫、条纹衫、薄荷绿衫原有 61、146、158 对自交。仅将粒子间的结构邻点排除改为 [PhysX 静止距离判定](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu#L1119)，分别增至 277、235、386 对。增加 0.6 毫米点面间距只改善条纹衫。指垫改用圆角法向后，条纹衫到第 299 步仍未通过。允许指垫接触余量受压时，薄荷绿衫在第 139–151 帧的自交从 146 对降到 24 对，全程反增到 183 对。接触层减至 0.01 毫米后，薄荷绿衫末帧仍有 2 对。统计只覆盖采样时刻。发布版本保留 v7 求解器。
+
 | 薄荷绿衫第 153 帧右腕 | 第 295 帧头部 |
 |---|---|
 | ![右指夹住衣袖](examples/isaac-mint-right-wrist-153.png) | ![双臂归位](examples/isaac-mint-head-295.png) |
@@ -180,7 +190,7 @@ python "$port/compare_depth.py" --fold-surface --assets "$ROBODOJO_ASSETS" --dem
 ```bash
 bash "$port/build_raster.sh" "$build"
 bash "$port/build_physx.sh" "$build"
-PYTHONPATH="$build:$PWD/src:$PYTHONPATH" STEWARD_TEST_NPU_VIEW=1 python -m pytest -qs "$port/test_npu_view.py"
+PYTHONPATH="$build:$PWD/src:$PYTHONPATH" STEWARD_TEST_NPU_VIEW=1 STEWARD_TEST_SHARED_EDGES=1 python -m pytest -qs "$port/test_npu_view.py"
 ```
 
 在昇腾 910B3、CANN 9.1.0、PyTorch 2.10.0 和 `torch-npu` 2.10.0.post6 上，测试场景含 981,328 个三角形，共读回 76 张图像，生成 52 张阴影图和 76 张反射图。三路总耗时中位数为 342.9 毫秒，95 分位为 343.3 毫秒。头部相机最先运行，耗时包含两次光照投影。相同计时方法下，增加反射与法线插值前的三路中位数为 223.4 毫秒。
@@ -274,6 +284,8 @@ python "$port/replay_demo.py" --backend isaac-npu --assets "$ROBODOJO_ASSETS" \
 重新渲染[804 组画面](isaac-views-0000001-coat.csv)，756 组的 NPU 结果比 CPU 更接近官方 JPEG。与[上版](isaac-views-0000001.csv)相比，桌面反射更新让 558 张图的 NPU 误差下降，两端平均色差从 5.62 增至 6.14。对照误差包含回放和光照差异。
 
 先前用夹爪指令代替手指位置时，指垫盒与方块最大重叠 17.13 毫米。改用同步位姿后，268 帧、四根手指、三个 35 毫米立方体共 3,216 组中有 [110 组重叠](isaac-views-0000001-contacts.csv)。分离轴法测得指垫盒最大重叠 0.0143 毫米。再把完整手指 STL 变换到各方块坐标系，用 `triangle_depth` 计算手指表面侵入方块的最大深度，左手第 132 帧为 0.0141 毫米，右手第 51 帧为 0.0133 毫米。未检查相邻帧间的子步。
+
+用独立观测内核从每个动作开始时的状态副本重放这 267 条动作。每条动作结束时的 416 个浮点状态值与原内核逐位一致，268 个控制时刻的物体和相机位姿与冻结轨迹完全相同。每 4 毫秒检查一次，含初始状态共 2,671 个时刻、32,052 组指块组合。[1,119 条记录](isaac-views-0000001-substeps.csv)包含指垫盒或网格重叠超过 0.000001 毫米的全部组合。完整网格有 1,117 组进入方块。右指在第 509 个子步（2.036 秒）穿入最深，距第 51 帧还有一个子步，深度为 0.01545 毫米。左指峰值为第 1,319 个子步的 0.01663 毫米。指垫盒最大重叠为 0.01680 毫米。相邻子步间没有连续扫掠检查，录像也缺少 GPU 方块位姿。
 
 在 NPU 环境中加载 CPU 光栅扩展和 `h5py`。加 `--frames 35 52 145 210` 可快速试跑。默认只渲染。加 `--verify-replay` 可在渲染前重放 267 条动作，校验全部物体和相机位姿。旧版档案缺少同步相机数据，请用随代码提供的新版档案。
 

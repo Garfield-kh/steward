@@ -24,11 +24,13 @@ export STEWARD_NPU_DYNAMICS="$build/dynamics.so"
 
 Reuse a compatible [T2 vendor](../../../npu/ascendsim/common/npu_ascriptor_t2/README.md) by setting `STEWARD_NPU_TEX_VENDOR` to its absolute directory. To build one from source, use a Linux checkout that preserves executable bits and a fresh output directory.
 
+The command below enables shared-edge coverage for X5. When reusing a build, look for the two header hashes in `build_record.json` under `shared_edge_sha256`. Older vendors still work but can miss pixels along an edge. Run the shared-edge test only with the new vendor.
+
 ```bash
 t2="$PWD/npu/ascendsim/common/npu_ascriptor_t2"
 python -m pip install decorator psutil attrs protobuf cloudpickle six absl-py ml_dtypes
 PYTHONPATH="$t2/src_tree/src:$PYTHONPATH" python -m proxy2real_render.custom_op.build \
-  --cann-path "$ASCEND_HOME_PATH" --output "$build/t2"
+  --cann-path "$ASCEND_HOME_PATH" --shared-edges --output "$build/t2"
 export STEWARD_NPU_TEX_VENDOR="$build/t2/custom_op/vendors/customize"
 ```
 
@@ -118,6 +120,14 @@ The first mint replay passed at step 295. Across 888 RGB-D pairs, left wrist pix
 
 Full and sparse rendering used the same build on all five clips. Joints, garment vertices, attachment counts and camera transforms matched exactly at every sampled step. Times exclude the first four samples, physics, scene updates and disk writes. Mask IoU uses color masks before erosion. Heights cover only the common visible cloth. Folding and returning home can pass with different wrinkles. The five replays cannot establish policy success rates or stepwise equivalence to GPU dynamics.
 
+### X5 shared edges
+
+The five per-frame CSVs above use the previous T2 vendor. For the new vendor, re-render the same trajectories with `--shared-edges` enabled at build time. Stage 04 widens candidate spans. Stage 06 checks each oriented edge directly and keeps the old depth interpolation for nonnegative weights. If the residual weight is negative, the kernel clamps it to zero and normalizes the other two. Both windings of a thin triangle at 2.5 m then give 2.5 m. Uncovered background stays empty.
+
+On 910B3 all 1,360,281,600 depth samples across 4,428 RGB-D pairs were valid. The previously missing wall pixel now reads 2,478 mm. Pixel (0, 191) in that view also changed, from 2,343 to 2,313 mm. Mint is a regression case after this fix. [The 825 changed views](isaac-fold-shared-edges.csv) cover 11,261 changed RGB pixels and 1,234 changed depths. The CSV sums absolute RGB errors over all three channels and depth errors over common valid pixels in millimetres. The recovered pixel adds zero error. Depth MAE fell from 4.172238 to 4.172149 mm. RGB MAE rose from 14.716337 to 14.716339 on a 255 scale, improving in 202 views and worsening in 610. Median readback for all three views ranged from 491 to 506 ms per clip. This replay holds physics fixed.
+
+[Twelve experimental Ascend replays](isaac-fold-contact-trials.csv) used the same layouts and actions as v7. For green, stripes and mint, replacing the structural point exclusions with the [PhysX rest-distance test](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu#L1119) increased self-intersecting face pairs from 61/146/158 to 277/235/386. A 0.6 mm point-to-face clearance helped stripes but hurt green and mint. Rounded pad normals failed to fold stripes by step 299. Allowing pad clearance to yield on mint reduced pairs at frames 139–151 from 146 to 24 but raised the full count to 183. With a 0.01 mm contact layer the final mint frame still had two pairs. These experiments use sampled contact geometry. The solver stays at v7.
+
 | Mint at frame 153, right wrist | Head at frame 295 |
 |---|---|
 | ![Right fingers grasping cloth](examples/isaac-mint-right-wrist-153.png) | ![Arms at home](examples/isaac-mint-head-295.png) |
@@ -180,7 +190,7 @@ The optional image regression requires the separate CPU reference extensions, CM
 ```bash
 bash "$port/build_raster.sh" "$build"
 bash "$port/build_physx.sh" "$build"
-PYTHONPATH="$build:$PWD/src:$PYTHONPATH" STEWARD_TEST_NPU_VIEW=1 python -m pytest -qs "$port/test_npu_view.py"
+PYTHONPATH="$build:$PWD/src:$PYTHONPATH" STEWARD_TEST_NPU_VIEW=1 STEWARD_TEST_SHARED_EDGES=1 python -m pytest -qs "$port/test_npu_view.py"
 ```
 
 On an Ascend 910B3 with CANN 9.1.0, PyTorch 2.10.0 and `torch-npu` 2.10.0.post6, the regression read 76 images and ran 52 shadow passes and 76 reflection passes for 981,328 triangles. The median total for three views was 342.9 ms and the 95th percentile was 343.3 ms. The head camera runs first and includes both light passes. Before reflection passes and normal interpolation the median for the same test was 223.4 ms.
@@ -274,6 +284,8 @@ This RGB file stores the next arm measurements and gripper commands as action ta
 We rendered [804 pairs](isaac-views-0000001-coat.csv) again. NPU RGB was closer to the official JPEG than CPU in 756 views. Changing the tabletop reflections reduced NPU error in 558 views relative to the [previous run](isaac-views-0000001.csv). Mean absolute RGB difference between backends rose from 5.62 to 6.14. Replay and lighting differences contribute to the errors.
 
 Using gripper targets as finger positions previously gave 17.13 mm maximum pad box overlap. With synchronized poses, four fingers and three 35 mm cubes at 268 samples produced [110 overlaps](isaac-views-0000001-contacts.csv) in 3,216 tests. The separating-axis test gave a maximum pad box overlap of 0.0143 mm. We transformed the full finger STLs into each cube's coordinates and measured the deepest surface point inside the cube with `triangle_depth`. The left hand peaked at 0.0141 mm at frame 132 and the right at 0.0133 mm at frame 51. This check excludes intermediate substeps.
+
+A separate Ascend observer replayed the same 267 actions from copies of the input state. All 416 state floats at each action end matched the uninstrumented kernel bit for bit. All 268 control samples matched the frozen body and camera transforms exactly. Checking every 4 ms including reset gives 2,671 samples and 32,052 finger–cube tests. [The 1,119 rows](isaac-views-0000001-substeps.csv) include every pad or mesh overlap over 0.000001 mm. The full mesh entered a cube in 1,117 tests. The right peak was 0.01545 mm at tick 509 (2.036 s), one tick before frame 51. The left peak was 0.01663 mm at tick 1,319. The maximum pad box overlap was 0.01680 mm. These are discrete samples, with no continuous sweep or measured GPU cube poses.
 
 Use the NPU environment with the CPU raster extension and `h5py`. Add `--frames 35 52 145 210` for a short run. The default only renders. Add `--verify-replay` to replay 267 actions and check every body and camera pose before rendering. Use the updated archive supplied with the code. The earlier one lacks synchronized cameras.
 

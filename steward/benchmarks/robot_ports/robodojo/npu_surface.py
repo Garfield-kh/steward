@@ -109,6 +109,35 @@ def _panel_return(height, reflection, rough, span):
     return horizon * torch.rsqrt(horizon.square() + width.square())
 
 
+def _table_lobes(sky, orm):
+    """Prefilter the dome at both ends of the tabletop roughness range."""
+    h, w = sky.shape[:2]
+    # Equirectangular texels represent less solid angle near either pole.
+    area = np.sin((np.arange(h, dtype=np.float32) + .5) * (math.pi / h))[:, None, None]
+    source = np.concatenate((sky * area, np.broadcast_to(area, (h, w, 1))), axis=2)
+    source = np.pad(source, ((0, 0), (w // 2, w // 2), (0, 0)), mode="wrap")
+    theta = (np.arange(h) + .5) * (math.pi / (2 * h))
+
+    def lobe(roughness):
+        # Match the projected variance of the cosine-weighted GGX reflection
+        # at normal incidence. The half-vector has angle theta / 2.
+        denom = np.sin(theta / 2)**2 + roughness**4 * np.cos(theta / 2)**2
+        weight = np.cos(theta) * np.sin(theta) / denom**2
+        sigma = h / math.pi * math.sqrt(.5 * np.average(np.sin(theta)**2, weights=weight))
+        blur = cv2.GaussianBlur(source, (0, 0), sigma)[:, w // 2:w // 2 + w]
+        return blur[..., :3] / blur[..., 3:]
+
+    rough = orm[..., 1]
+    low, high = float(rough.min()) / 255, float(rough.max()) / 255
+    return np.concatenate((lobe(low), lobe(high)), axis=2), low, 1 / max(high - low, 1 / 255)
+
+
+def _table_masking(nv, rough):
+    """Height-correlated Smith visibility for the mirror pair with equal zenith angles."""
+    cosine2 = nv.square()
+    return nv * torch.rsqrt((cosine2 + rough.square().square() * (1 - cosine2)).clamp_min(1.e-12))
+
+
 def _table_transmission(diffuse, grazing):
     """Normalize transmission through the coating to unit cosine-weighted mean."""
     # For a Schlick term (1 - cos(theta))^5 the mean reflected fraction is 1/21.
@@ -153,11 +182,11 @@ def _sample(pixels, x, y, w, h, start=0):
     return top * (1 - dy) + bottom * dy
 
 
-def _sky(image, direction):
+def _sky(image, direction, start=0):
     x, y, z = direction.unbind(-1)
     u = torch.atan2(x, y) * (128 / math.pi) + 128
     v = 63.5 - torch.asin(z.clamp(-1, 1)) * (127 / math.pi)
-    return _sample(image, u, v, 256, 128)
+    return _sample(image, u, v, 256, 128, start)
 
 
 def _local(xyz, pose):
@@ -421,7 +450,9 @@ class StudioShader:
         self.sky = upload(sky.reshape(-1, 3))
         sharp = cv2.GaussianBlur(sky, (0, 0), 1.1)
         broad = cv2.GaussianBlur(sky, (0, 0), 13.)
-        self.environment = upload(np.concatenate((sharp, broad), axis=2).reshape(-1, 6))
+        coating, self.rough_low, self.rough_scale = _table_lobes(sky, finish.orm)
+        dome = np.concatenate((sharp, broad), axis=2)
+        self.environment = upload(np.concatenate((dome, coating), axis=0).reshape(-1, 6))
         self.overhead = upload(sky[:12].mean(axis=(0, 1)) * [1., 1., .79])
         self.sun = upload(light.sun)
         bias = [0., .5, .12] if ground else [.10, .52, .14]
@@ -563,8 +594,10 @@ class StudioShader:
         reflection = 2 * nv * normals - view
         # Approximate the finite studio light's parallax over the work surface.
         probe = F.normalize(reflection + .15 * (xyz - table[:3, 3]) + .16 * self.sun, dim=-1)
-        fine, broad = _sky(self.environment, torch.where(top, probe, reflection)).chunk(2, dim=-1)
-        blend = ((rough - .18) / .17).clamp(0., 1.)
+        start = top[..., 0].float() * (256 * 128)
+        fine, broad = _sky(self.environment, torch.where(top, probe, reflection), start).chunk(2, dim=-1)
+        coat = (rough - self.rough_low) * self.rough_scale
+        blend = torch.where(top, coat, (rough - .18) / .17).clamp(0., 1.)
         env = fine * (1 - blend) + broad * blend
         shadow = self._shadow(xyz, owner)
         facing = (normals * self.sun).sum(-1, keepdim=True).clamp_min(0.)
@@ -592,7 +625,7 @@ class StudioShader:
         fresnel = f0 + (torch.maximum(1 - rough, f0) - f0) * grazing
         spec = fresnel * env * (1 - .47 * shadow) * .30
         pole = .06 * self.overhead * reflection[..., 2:].clamp_min(0).pow(6) * (1 - .5 * shadow)
-        table_spec = (spec * self.polish + pole) * self._table_visibility(mirrored, depth)
+        table_spec = (spec * self.polish * _table_masking(nv, rough) + pole) * self._table_visibility(mirrored, depth)
         spec = torch.where(top, table_spec, spec)
         spec = torch.where(room, spec * .45, spec)
         spec = torch.where(block, spec * .42, spec)

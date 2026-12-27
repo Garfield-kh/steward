@@ -497,3 +497,62 @@ def test_two_faces_meeting_on_a_rib_clear_both_sides_without_a_tangential_kick(i
     np.testing.assert_allclose(result[1:], points[1:], atol=1.e-6)
     tangent = normals[1] - normals[0]*(normals[1] @ normals[0])
     assert abs(velocity[0] @ tangent) < .001
+
+
+
+def _slide_over_edge(distance, speed, friction, reverse):
+    """Two separated triangles. The vertex hits the long edge between its particle spheres."""
+    from types import SimpleNamespace
+    import torch
+    import torch_npu
+
+    torch.npu.set_device(0)
+    initial = np.array([[distance, 0., 0.], [14., 0., 0.], [14., 12., 0.],
+                        [0., -4., 0.], [0., 8., 0.], [-12., -4., 0.]], dtype=np.float32)
+    initial *= .001
+    initial[:, 2] = 1.
+    if reverse:
+        initial[:, 1] *= -1.
+    mesh = SimpleNamespace(vertices=initial, faces=np.array([[0, 1, 2], [3, 4, 5]]))
+    layout = inputs()
+    material = layout["Garment"]["Top_Long"][0]["physics"]["particle_material"]
+    material.update(gravity_scale=0., damping=0., particle_friction_scale=friction)
+    cloth = NpuCloth(mesh, layout, torch.device("npu:0"))
+    try:
+        motion = torch.zeros((3, 2, 16), dtype=torch.float32, device=cloth.device)
+        velocity = cloth.data[3*cloth.stride:3*(cloth.stride+cloth.n)].reshape(-1, 3)
+        for i in cloth.mapping[:3]:
+            velocity[int(i), 1] = speed
+        cloth.substep(motion)
+        xyz = cloth.data[:3*cloth.n].reshape(-1, 3).cpu().numpy()
+        return (xyz[cloth.mapping] - initial)*1000
+    finally:
+        cloth.close()
+
+
+@device
+@pytest.mark.parametrize("reverse", [False, True])
+def test_edge_far_endpoint_receives_reaction_beyond_search_radius(reverse):
+    # The near and far endpoints start 5.66 and 8.94 mm from the probe.
+    # Both must share the reaction even though the hash radius is 6.75 mm.
+    move = _slide_over_edge(4., 0., 0., reverse)
+    assert move[0, 0] > 0.1 and move[4, 0] < -0.1
+    np.testing.assert_allclose(move.sum(0), 0., atol=.001)
+
+
+@device
+@pytest.mark.parametrize("speed", [-.1, .1])
+def test_loaded_edge_resists_sliding_without_changing_total_motion(speed):
+    free = _slide_over_edge(4., speed, 0., False)
+    loaded = _slide_over_edge(4., speed, .6, False)
+    for move in (free, loaded):
+        np.testing.assert_allclose(move.sum(0), [0., 12*speed, 0.], atol=.002)
+    assert abs(loaded[:3, 1].mean()) < abs(free[:3, 1].mean())-.015
+
+
+@device
+def test_sliding_at_rest_distance_does_not_generate_normal_pressure():
+    # Tangential travel of one millimetre per microstep leaves the normal gap unchanged.
+    move = _slide_over_edge(4.4, .5, .6, False)
+    np.testing.assert_allclose(move[:, 0], 0., atol=.001)
+    np.testing.assert_allclose(move[:, 1], [2., 2., 2., 0., 0., 0.], atol=.001)

@@ -13,7 +13,8 @@ import npu_garment as garment
 from npu_normals import LinkNormals
 from npu_surface import (
     GarmentReflection, HandOcclusion, StudioShader, _attributes, _fabric_atlas,
-    _fabric_lod, _fabric_mips, _fibre, _minify_fabric, _studio_diffuse, _table_transmission,
+    _fabric_lod, _fabric_mips, _fibre, _minify_fabric, _sky, _studio_diffuse,
+    _table_lobes, _table_masking, _table_transmission,
 )
 from port import Rig
 
@@ -384,3 +385,46 @@ def test_white_fabric_has_no_additional_absorption_or_broad_fill():
     field = GarmentReflection({"target": mesh}, "cpu")
     torch.testing.assert_close(field.absorbed, torch.zeros(3))
     torch.testing.assert_close(field.fill, torch.zeros(3))
+
+
+def test_prefilter_preserves_constant_radiance_and_single_roughness():
+    image = np.full((128, 256, 3), [2., .1, 4.], np.float32)
+    orm = np.full((16, 16, 3), 110, np.uint8)
+    lobes, low, scale = _table_lobes(image, orm)
+    assert np.isfinite(scale) and low == 110 / 255
+    np.testing.assert_allclose(lobes[..., :3], image, atol=1.e-5)
+    np.testing.assert_array_equal(lobes[..., :3], lobes[..., 3:])
+
+
+def test_prefilter_wraps_across_the_seam_and_spreads_rough_reflections():
+    image = np.zeros((128, 256, 3), np.float32)
+    image[64, 0, 0] = 1.
+    orm = np.array([[[255, 96, 0], [255, 124, 0]]], np.uint8)
+    lobes, low, scale = _table_lobes(image, orm)
+    assert low == 96 / 255 and abs((124 / 255 - low) * scale - 1) < 1.e-6
+    assert lobes[64, 0, 0] > lobes[64, 0, 3] > 0
+    assert lobes[64, 34, 0] < lobes[64, 34, 3]
+    np.testing.assert_allclose(lobes[:, 1], lobes[:, -1], atol=1.e-8)
+
+
+def test_directional_lookup_uses_separate_atlas_rows_for_wood():
+    rng = np.random.default_rng(1)
+    original = torch.tensor(rng.random((128*256, 6), dtype=np.float32))
+    other = original + 2.
+    atlas = torch.cat((original, other))
+    points = torch.tensor([[[0., 0., 1.], [0., 1., 0.]], [[-1., 0., 0.], [1., 0., 0.]]])
+    starts = torch.tensor([[0., 32768.], [32768., 0.]])
+    values = _sky(atlas, points, starts)
+    torch.testing.assert_close(values, _sky(original, points) + 2. * (starts > 0)[..., None])
+
+
+def test_smith_visibility_is_bounded_and_unit_at_normal_incidence():
+    nv = torch.linspace(0., 1., 257)[:, None]
+    roughness = torch.tensor([[0., .25, .5, 1.]])
+    result = _table_masking(nv, roughness)
+    assert torch.isfinite(result).all()
+    assert result.min() == 0 and result.max() <= 1.000001
+    assert (torch.diff(result, dim=0) >= -1.e-6).all()
+    assert (torch.diff(result, dim=1) <= 1.e-6).all()
+    torch.testing.assert_close(result[-1], torch.ones(4))
+    torch.testing.assert_close(result[:, -1], nv[:, 0])

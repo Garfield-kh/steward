@@ -1,4 +1,4 @@
-"""Measure optical depth and wrist motion against the two pinned RoboDojo X5 recordings.
+"""Measure optical depth and wrist motion against pinned RoboDojo X5 recordings.
 
 Provide the official depth HDF5 and the original replay output folder. For
 stack_blocks also pass the matching frozen --poses and choose --backend.
@@ -20,8 +20,8 @@ import replay_fold as fold
 import wrist_gap
 
 
-def garment_pixels(jpeg):
-    """Estimate the blue shirt and nearby white trim in a head image."""
+def garment_pixels(jpeg, recording=fold.STARS):
+    """Estimate the shirt and adjacent light trim in a head image."""
     import cv2
 
     image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
@@ -29,7 +29,11 @@ def garment_pixels(jpeg):
         raise ValueError("Expected a 640x480 head image")
     crop = np.s_[135:384, 145:498]
     b, g, r = cv2.split(image[crop].astype(np.int16))
-    blue = (b-r >= 28) & (g-r >= 12) & (b >= 142) & (b >= g)
+    if recording == fold.CHECKS:
+        # The dark checks retain a blue tint even in shadow.
+        blue = (b-r >= 12) & (b-g >= 6) & (b >= 45)
+    else:
+        blue = (b-r >= 28) & (g-r >= 12) & (b >= 142) & (b >= g)
     light = (b >= 202) & (g >= 187) & (b-r >= 5) & (g-r >= -2) & (b >= g-4)
     near = cv2.dilate(blue.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
     selected = (blue | (light & (near != 0))).astype(np.uint8)
@@ -112,12 +116,13 @@ def surface_row(projection, reference, actual, recorded_mask, rendered_mask):
         raise ValueError("Insufficient shared shirt pixels")
     a = origin + ray_z[hits] * reference[hits]
     b = origin + ray_z[hits] * actual[hits]
-    return dict(pixels=int(hits.sum()), reference_p95_mm=float(np.percentile(a, 95)),
+    iou = np.count_nonzero(recorded_mask & rendered_mask) / np.count_nonzero(recorded_mask | rendered_mask)
+    return dict(pixels=int(hits.sum()), mask_iou=iou, reference_p95_mm=float(np.percentile(a, 95)),
                 simulated_p95_mm=float(np.percentile(b, 95)), height_mae_mm=float(np.abs(b-a).mean()),
                 height_bias_mm=float((b-a).mean()))
 
 
-def measure(h5, folder, frames, *, garment, projection=None):
+def measure(h5, folder, frames, *, garment, projection=None, recording=fold.STARS):
     """Match the JPEG saved by each render before using the recording's depth."""
     import cv2
 
@@ -140,10 +145,10 @@ def measure(h5, folder, frames, *, garment, projection=None):
             pooled.add(reference, actual)
             rows.append(dict(frame=t, camera=name, **row))
             if garment and name == "cam_head":
-                mask = garment_pixels(jpeg)
+                mask = garment_pixels(jpeg, recording)
                 roi = shirt.add(reference, actual, mask)
                 if projection is not None:
-                    rendered = garment_pixels((folder/"candidate"/(stem+".png")).read_bytes())
+                    rendered = garment_pixels((folder/"candidate"/(stem+".png")).read_bytes(), recording)
                     heights.append(dict(frame=t, **surface_row(projection, reference, actual, mask, rendered)))
                 rows.append(dict(frame=t, camera="head_shirt_estimate", **roi))
     depths = dict(overall=pooled.summary(), cameras={name: item.summary() for name, item in errors.items()})
@@ -173,14 +178,15 @@ def compare(demo, run, poses, backend, *, assets=None, fold_surface=False):
     raw = (run/"report.json").read_bytes()
     report = json.loads(raw)
     digest = file_digest(demo)
-    garment = digest == fold.DEPTH_SHA256
+    recording = fold.DEPTH_RECORDINGS.get(digest)
+    garment = recording is not None
     if fold_surface and not garment:
         raise ValueError("The surface profile requires a fold_clothes recording")
     if garment:
-        if poses is not None or backend != "npu" or report["demo_sha256"] not in (fold.DEMO_SHA256, digest):
+        if poses is not None or backend != "npu" or fold.RECORDINGS.get(report["demo_sha256"]) != recording:
             raise ValueError("Expected a fold_clothes NPU replay and its own trajectory")
         folder, frames = run, report["samples"]
-        if frames != list(range(report["transitions"]+1)):
+        if frames != list(range(report["transitions"]+1)) or not 0 < len(frames) <= recording.states:
             raise ValueError("Run replay_fold.py with --all-frames")
         trajectory = np.load(run/"trajectory.npz", allow_pickle=False)
     elif digest == stack.DEPTH_SHA256:
@@ -202,7 +208,7 @@ def compare(demo, run, poses, backend, *, assets=None, fold_surface=False):
         if fold_surface:
             projection = head_projection(h5["vision/cam_head"], data["cameras"][:, 0],
                                          run/"layout.json", report["layout_sha256"])
-        depth, rows = measure(h5, folder, frames, garment=garment, projection=projection)
+        depth, rows = measure(h5, folder, frames, garment=garment, projection=projection, recording=recording)
         if assets is not None:
             motion["wrist_gap"], openings = wrist_gap.measure(h5, assets, data)
         else:

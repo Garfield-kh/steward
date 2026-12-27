@@ -126,6 +126,7 @@ def test_surface_uses_pixel_centers_and_table_relative_vertical_distances(tmp_pa
     actual[102, 120] = 65535
     ref[106, 111] = 0
     row = surface_row(projection, ref, actual, mask, np.roll(mask, 2, axis=1))
+    assert row["mask_iou"] == pytest.approx(18/22)
     assert row["pixels"] == 18*16-1
     assert row["reference_p95_mm"] == 50 and row["simulated_p95_mm"] == 40
     assert row["height_mae_mm"] == 10 and row["height_bias_mm"] == -10
@@ -136,3 +137,32 @@ def test_surface_uses_pixel_centers_and_table_relative_vertical_distances(tmp_pa
     poses[0, 0, 3] = .001
     with pytest.raises(ValueError, match="aligned"):
         head_projection(stream, poses, path, digest)
+
+
+def test_dark_checks_use_their_own_mask_and_exclude_neutral_and_warm_surfaces():
+    from replay_fold import CHECKS
+
+    cv2 = pytest.importorskip("cv2")
+    image = np.zeros((480, 640, 3), np.uint8)
+    image[180:220, 300:330] = [82, 68, 54]
+    image[180:220, 330:360] = [72, 72, 72]
+    image[180:220, 360:390] = [55, 74, 99]
+    png = cv2.imencode(".png", image)[1].tobytes()
+    assert not garment_pixels(png).any()
+    mask = garment_pixels(png, CHECKS)
+    assert mask[200, 310] and mask.sum() == 1200
+
+
+@pytest.mark.parametrize("other", [True, False])
+def test_fold_depth_cannot_pair_with_another_recording(tmp_path, monkeypatch, other):
+    import json
+    from compare_depth import fold
+
+    pytest.importorskip("h5py")
+    digest, replay = fold.CHECKS_DEPTH_SHA256, fold.DEMO_SHA256
+    if other:
+        digest, replay = fold.DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256
+    monkeypatch.setattr("compare_depth.file_digest", lambda _: digest)
+    (tmp_path/"report.json").write_text(json.dumps(dict(demo_sha256=replay)))
+    with pytest.raises(ValueError, match="its own trajectory"):
+        compare(tmp_path/"demo.hdf5", tmp_path, None, "npu")

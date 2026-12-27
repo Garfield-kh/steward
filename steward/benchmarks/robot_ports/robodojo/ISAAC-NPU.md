@@ -74,6 +74,39 @@ python "$port/compare_depth.py" --fold-surface --assets "$ROBODOJO_ASSETS" --dem
 
 The replay stops at the first terminal state. Omitting `--all-frames` saves selected views and prevents full depth comparison. Inspect `layout.json`, `eval.json`, `trajectory.npz`, the original JPEGs in `reference/`, RGB and millimetre depth PNGs in `candidate/` and per-camera RGB errors in `report.json`. `compare_depth.py` requires the RGB-D edition, checks each camera, frame index and JPEG and writes `depth.csv` and a separate `report.json`.
 
+### Two X5 shirts on Ascend
+
+For [episode 0000000](https://modelscope.cn/api/v1/datasets/RoboDojo-Benchmark/RoboDojo/repo?Revision=ec971650b4949d81893d5daa0f30f2ae744f9548&FilePath=data/RoboDojo_depth/fold_clothes/arx_x5/data/episode_0000000.hdf5), repeat the commands with `episode_0000000.hdf5` and fresh output paths. The script recognizes the RGB-D digest, copies template 0 and places shirt 00009 with the SolarPanel004 material. The reset estimate uses only frame 0. The best settled silhouette among shirts 00001, 00004 and 00009 reached 96.76% IoU against the head depth silhouette. Neither recording includes a layout file. The comparator rejects a mismatched replay even if the two cameras have identical calibration.
+
+Both runs stop at the first local terminal state. All 299 usable actions in 0000000 match the next state at 25 Hz. The table coating attenuates grazing diffuse light while preserving the cosine-weighted mean. Testing the dark checks revealed a grey veil from constant fibre light. The shader now scales scatter by the strongest linear dye channel and downsamples the garment texture in linear light. The final shader used both recordings for development. The table revision was frozen before inspecting the replay on 0000000.
+
+Seven contact variants on the star pattern raised strict self-crossings above 95 pairs. For instance, a compliant fingertip increased final projected IoU from 84.03% to 85.56% but raised the count to 183 pairs. The two-shirt comparison uses the original spring damping solver.
+
+The baseline uses spring damping. For 0000000 the replay adapter also supplies the new recording and reset estimate. Only shading differs between the three versions. The CSV prefix `previous_` identifies baseline RGB errors and `table_only_` identifies errors with only the coating change.
+
+| Per-frame data | [Stars 0000002](isaac-fold-stars.csv) | [Checks 0000000](isaac-fold-checks.csv) |
+|---|---:|---:|
+| First development pass / RGB-D views | 298 / 897 | 292 / 879 |
+| RGB MAE (0–255), baseline / table only / final | 16.02 / 15.84 / 15.84 | 22.17 / 22.00 / 17.67 |
+| Final RGB MAE, head / left wrist / right wrist | 12.42 / 17.30 / 17.81 | 13.79 / 19.09 / 20.13 |
+| Full optical depth MAE / p95 (mm) | 3.87 / 16 | 4.01 / 18 |
+| Within 5 mm / head shirt depth MAE (mm) | 85.80% / 4.83 | 85.33% / 4.10 |
+| Wrist camera centre / optical axis | 1.661 mm / 0.285° | 1.695 mm / 0.299° |
+| Finger gap MAE from wrist depth (mm) | 0.327 | 0.465 |
+| Visible height MAE (mm), frame mean | 4.10 | 4.24 |
+| Final p95 height, reference / simulated (mm) | 58.69 / 46.85 | 60.93 / 48.30 |
+| Pad intrusion frames / peak depth (mm) | 0 / 0 | 3 / 0.0176 |
+| Self-crossing frames / triangle pairs | 27 / 95 | 90 / 817 |
+| Three-view readback median / p90 (ms) | 403 / 424 | 416 / 435 |
+
+Timing excludes the first four captures, physics, stage updates and disk writes. For each recording the previous and final runs have identical trajectories and depth errors. RGB MAE improved on 876/897 and 684/879 views respectively. For the checks, the head error rose from 13.41 to 13.79 even as both wrist errors fell. The 9,625 particles in 0000000 took 6,240 microsteps. The left pad intersected the shirt at frames 62, 65 and 67. Crossings peaked at 67 pairs at frame 239 and cleared before the last frame. `mask_iou` uses two estimated colour masks before erosion. Each pattern uses its own blue threshold. Shading changes can affect the mask and the visible height sample.
+
+| Checks, left wrist at step 65 | Checks, head at step 292 |
+|---|---|
+| ![Left sleeve](examples/isaac-checks-left-wrist-65.png) | ![Folded checks](examples/isaac-checks-head-292.png) |
+
+### Solver results for the star pattern (0000002)
+
 All 305 usable actions equal the following state. Each arm's six joint positions and flange pose are [simulated measurements](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/observation_manager/obs_manager.py#L141-L211). Each gripper field holds the [previous command](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/robot_manager/robot_manager.py#L140-L185). We use the first 298 actions as targets. Independent 250 Hz drive commands, finger measurements, contacts and cloth vertex trajectories are unavailable. This fitted replay measures tracking and visible surfaces. It cannot measure policy success or establish GPU physics equivalence.
 
 On a 910B3 the development check passed at step 298. Both arms returned home with open grippers. The 9,455 particles took 6,360 microsteps including 0.8 s of settling. The full run and a second run rendering only 13 steps produced identical joints, mesh vertices, attachment counts and camera transforms at all 299 states. Three-view RGB-D rendering and readback took a median 390 ms and p90 407 ms after four warm-up sets, excluding dynamics, stage updates and file writes.
@@ -107,7 +140,7 @@ With `--assets`, `compare_depth.py` also writes `wrist_gap.csv` and `motion.wris
 
 The mean absolute gap error across 598 hand observations changed from 0.326 to 0.327 mm. It remained 0.150 mm on the 144 estimates within 0.5 mm of the closed stop. Of the 598 differences, 93 exceeded the per-sample sensitivity. The largest was 6.58 mm at left step 40. At right step 153 the estimated gap was 0.81 mm and the simulated gap was 1.85 mm. At step 176 the same hand reached 0.81 mm against an estimate of 0.83 mm.
 
-| Right wrist at step 153 | Head at step 298 |
+| Current right wrist at step 153 | Head at step 298 |
 |---|---|
 | ![Simulated pinch](examples/isaac-fold-right-wrist-153.png) | ![Simulated fold](examples/isaac-fold-head-298.png) |
 
@@ -204,16 +237,16 @@ This RGB file stores the next arm measurements and gripper commands as action ta
 
 ## Independent lighting check
 
-[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) did not inform lighting changes. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 12.66 for NPU.
+[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) did not inform lighting changes. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 12.45 for NPU.
 
 | View | CPU MAE | NPU MAE | CPU PSNR (dB) | NPU PSNR (dB) |
 |---|---:|---:|---:|---:|
-| Head | 13.44 | 12.19 | 21.87 | 22.78 |
-| Left wrist | 11.96 | 11.18 | 23.94 | 24.27 |
-| Right wrist | 15.73 | 14.57 | 21.72 | 22.09 |
-| All | 13.71 | 12.65 | 22.40 | 22.95 |
+| Head | 13.44 | 12.10 | 21.87 | 22.82 |
+| Left wrist | 11.96 | 10.92 | 23.94 | 24.42 |
+| Right wrist | 15.73 | 14.30 | 21.72 | 22.20 |
+| All | 13.71 | 12.44 | 22.40 | 23.05 |
 
-NPU had lower RGB MAE against the official JPEGs in 788 of [804 views](isaac-views-0000001.csv). CPU and NPU differed by 3.41 RGB levels on average. The earlier run that rounded both depths to the nearest millimetre had a mean difference of 0.00045 mm. Errors against the recording include replay and lighting differences. The previous archive used gripper targets as finger positions. Synchronizing poses cut maximum overlap between four pad boxes and three blocks from 17.13 to 0.0143 mm across 268 frames. This check excludes intermediate substeps.
+NPU had lower RGB MAE against the official JPEGs in 789 of [804 views](isaac-views-0000001.csv). CPU and NPU differed by 3.75 RGB levels on average. The coating change lowered NPU MAE on 771 of 804 views compared with the previous coating. Errors against the recording include replay and lighting differences. The previous archive used gripper targets as finger positions. Synchronizing poses cut maximum overlap between four pad boxes and three blocks from 17.13 to 0.0143 mm across 268 frames. This check excludes intermediate substeps.
 
 Use the NPU environment with the CPU raster extension and `h5py`. Add `--frames 35 52 145 210` for a short run. The default only renders. Add `--verify-replay` to replay 267 actions and check every body and camera pose before rendering. Use the updated archive supplied with the code. The earlier one lacks synchronized cameras.
 

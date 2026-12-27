@@ -12,6 +12,24 @@ from physx_light import normalized
 from physx_surface import TableFinish
 
 
+def _fabric_atlas(texture, edge):
+    """Average fine threads in linear light before packing the colour atlas."""
+    linear = (texture.astype(np.float32) / 255)**2.2
+    filtered = cv2.resize(linear, (edge, edge), interpolation=cv2.INTER_AREA)
+    return np.rint(255*filtered**(1/2.2)).astype(np.uint8)
+
+
+def _fibre(base, shadow, nv):
+    """Scale diffuse fibre scatter by peak dye reflectance. Keep the grazing sheen separate."""
+    return .205 * base.amax(-1, keepdim=True) * (1 - .62 * shadow) + .05 * (1 - nv).square()
+
+
+def _table_transmission(diffuse, grazing):
+    """Normalize transmission through the coating to unit cosine-weighted mean."""
+    # For a Schlick term (1 - cos(theta))^5 the mean reflected fraction is 1/21.
+    return diffuse * (21 / 20) * (1 - grazing)
+
+
 def _attributes(mesh):
     """Bake a local position-to-UV affine map per triangle, preserving face-varying seams."""
     a, b, c = np.asarray(mesh.vertices, np.float64)[mesh.faces].transpose(1, 0, 2)
@@ -236,6 +254,8 @@ class StudioShader:
             if key not in slots:
                 if texture is None:
                     texture = np.rint(np.array(mesh.color) * 255).reshape(1, 1, 3)
+                elif name == "target":
+                    texture = _fabric_atlas(texture, 512)
                 elif not name.startswith("room_"):
                     edge = 768 if name == "table" else 512
                     texture = cv2.resize(texture, (edge, edge), interpolation=cv2.INTER_AREA)
@@ -427,7 +447,8 @@ class StudioShader:
         shadow = self._shadow(xyz, owner)
         facing = (normals * self.sun).sum(-1, keepdim=True).clamp_min(0.)
         diffuse = .40 + .82 * facing * (1 - .58 * shadow)
-        diffuse = torch.where(top, diffuse * 2.72, diffuse)
+        grazing = (1 - nv).pow(5)
+        diffuse = torch.where(top, _table_transmission(diffuse * 2.72, grazing), diffuse)
         block, wood, floor = (x[..., None] > 0 for x in (block, wood, floor))
         room = (owner > self.table_id)[..., None]
         diffuse = torch.where(block, .66 + .62 * facing * (1 - .4 * shadow), diffuse)
@@ -441,7 +462,7 @@ class StudioShader:
         grain = _sample(self.floor_maps, uv[..., 0] * 1024 - .5, (1 - uv[..., 1]) * 1024 - .5, 1024, 1024)
         base = torch.where(floor, grain[..., :3].pow(2.2), base)
         f0 = .04 * (1 - metal) + base * metal
-        fresnel = f0 + (torch.maximum(1 - rough, f0) - f0) * (1 - nv).pow(5)
+        fresnel = f0 + (torch.maximum(1 - rough, f0) - f0) * grazing
         spec = fresnel * env * (1 - .47 * shadow) * .30
         pole = .06 * self.overhead * reflection[..., 2:].clamp_min(0).pow(6) * (1 - .5 * shadow)
         table_spec = (spec * self.polish + pole) * self._table_visibility(mirrored, depth)
@@ -472,7 +493,7 @@ class StudioShader:
         if self.fabric is not None:
             # Two-sided diffuse and fibre highlights calibrated on flat fabric.
             cloth_light = .85 + .69 * facing * (1 - .57 * shadow)
-            fibre = .205 * (1 - .62 * shadow) + .05 * (1 - nv).square()
+            fibre = _fibre(base, shadow, nv)
             cloth = base * cloth_light + fibre + spec
             excess = (cloth - .74).clamp_min(0.)
             cloth = cloth - excess + excess / (1 + excess / .26)

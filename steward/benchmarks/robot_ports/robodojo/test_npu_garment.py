@@ -11,7 +11,7 @@ pytest.importorskip("cv2")
 
 import npu_garment as garment
 from npu_normals import LinkNormals
-from npu_surface import GarmentReflection, HandOcclusion, StudioShader, _attributes
+from npu_surface import GarmentReflection, HandOcclusion, StudioShader, _attributes, _fabric_atlas, _fibre, _table_transmission
 from port import Rig
 
 
@@ -239,3 +239,23 @@ def test_arm_housing_reflects_table_and_moving_fabric_without_relighting_fingers
     shifted = light.shade_arms(*args)
     torch.testing.assert_close(shifted[:, 0], 2*wood*base[:, 0])
     torch.testing.assert_close(shifted[:, 1], result[:, 0])
+
+
+def test_table_coating_reduces_grazing_return_without_adding_diffuse_energy():
+    cosines = torch.linspace(0., 1., 8193)
+    transmission = _table_transmission(1., (1-cosines).pow(5))
+    assert transmission[0] == 0 and transmission[-1] == pytest.approx(1.05)
+    assert (transmission[1:] >= transmission[:-1]).all()
+    assert torch.trapezoid(2*cosines*transmission, cosines) == pytest.approx(1., abs=1.e-6)
+
+
+def test_fabric_filters_in_linear_light_and_dark_dye_retains_only_the_grazing_sheen():
+    grid = np.array([[[0, 0, 255], [255, 0, 255]], [[255, 0, 255], [0, 0, 255]]], np.uint8)
+    packed = _fabric_atlas(grid, 1)
+    np.testing.assert_array_equal(packed, [[[186, 0, 255]]])
+    assert packed.dtype == np.uint8
+    base = torch.tensor([[0., 0., 0.], [.1, .2, .4], [1., 0., .5]])
+    shadow = torch.tensor([[0.], [0.], [1.]])
+    diffuse = torch.tensor([[0.], [.205*.4], [.205*.38]])
+    torch.testing.assert_close(_fibre(base, shadow, torch.ones_like(shadow)), diffuse)
+    torch.testing.assert_close(_fibre(base, shadow, torch.zeros_like(shadow)), diffuse+.05)

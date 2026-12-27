@@ -1,5 +1,6 @@
-"""Run the X5 garment pilot against the public fold_clothes episode 0000002."""
+"""Run the X5 garment pilot against two public fold_clothes recordings."""
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -14,31 +15,54 @@ from replay_demo import rgb_errors
 
 DEMO_SHA256 = "56604d1ae7142b2945baf4aa33e061d9f7f464383156d1d074c5f590bbc31cab"
 DEPTH_SHA256 = "539dc148444be10d496da8d01a77640b0c9df1728816963e834f63c200dd9437"
+CHECKS_DEPTH_SHA256 = "8df702a53dc25cc36d9db8ac4a498cdb1c468e961328f14a4d555dac70d61c9e"
 CAMERAS = ("cam_head", "cam_left_wrist", "cam_right_wrist")
 SAMPLES = (0, 41, 47, 70, 90, 153, 176, 196, 239, 255, 264, 285)
 
 
-def fitted_layout(assets):
-    """Estimate the initial shirt pose and material for this recording only."""
-    layout = json.loads(layout_file(assets, "fold_clothes", 0, 1).read_bytes())
+@dataclass(frozen=True)
+class Recording:
+    """Fixed reset estimate for an X5 recording. Quaternions are scalar first."""
+    episode: str
+    states: int
+    template: int
+    shirt: int
+    xy: tuple[float, float]
+    orientation: tuple[float, float, float, float]
+    material: str
+
+
+STARS = Recording("0000002", 306, 1, 4, (.0093459, -.12748435),
+                  (.9935537135334741, .018865264532844945, .0031167809751683397, -.11173811254134319),
+                  "ChristmasTreeOrnament003")
+CHECKS = Recording("0000000", 300, 0, 9, (-.01201339512489376, -.11290451632045248),
+                   (.9972949047359535, .021645628558481872, .0015242593117456664, .07022831612365522),
+                   "SolarPanel004")
+DEPTH_RECORDINGS = {DEPTH_SHA256: STARS, CHECKS_DEPTH_SHA256: CHECKS}
+RECORDINGS = {**DEPTH_RECORDINGS, DEMO_SHA256: STARS}
+
+
+def fitted_layout(assets, recording=STARS):
+    """Copy a matching shirt template and apply the pose and material estimated at reset."""
+    layout = json.loads(layout_file(assets, "fold_clothes", 0, recording.template).read_bytes())
     item, = layout["Garment"]["Top_Long"]
-    if item["category_idx"] != 4:
-        raise ValueError("Expected the Top_Long/00004 template at seed 0, layout 1")
-    item["default_pos"][:2] = [.0093459, -.12748435]
-    item["default_ori"] = [.9935537135334741, .018865264532844945, .0031167809751683397, -.11173811254134319]
-    item["visual"]["visual_usd_path"] = "$Robodojo_ASSETS/Material/Garment/train/ChristmasTreeOrnament003_1K_JPG.usd"
+    if item["category_idx"] != recording.shirt:
+        raise ValueError(f"Expected Top_Long/{recording.shirt:05d} at seed 0, layout {recording.template}")
+    item["default_pos"][:2] = recording.xy
+    item["default_ori"] = list(recording.orientation)
+    item["visual"]["visual_usd_path"] = f"$Robodojo_ASSETS/Material/Garment/train/{recording.material}_1K_JPG.usd"
     return layout
 
 
-def targets(h5):
+def targets(h5, recording=STARS):
     """The recording contains next-state targets, not independent actuator inputs."""
     def rows(group):
         return np.concatenate([h5[group+"/"+key+"s"][:] for key in FIELDS], axis=1)
 
     actions, states = rows("action"), rows("state")
-    if (h5["additional_info/frequency"][()] != 25 or actions.shape != (306, 14)
+    if (h5["additional_info/frequency"][()] != 25 or actions.shape != (recording.states, 14)
             or states.shape != actions.shape or not np.array_equal(actions[:-1], states[1:])):
-        raise ValueError("Expected 305 aligned X5 transitions at 25 Hz")
+        raise ValueError(f"Expected {recording.states-1} aligned X5 transitions at 25 Hz")
     return actions[:-1]
 
 
@@ -46,8 +70,9 @@ def run(backend, profile, h5, out, all_frames, *, demo_sha256):
     from PIL import Image
 
     layout_hash = hashlib.sha256((out/"layout.json").read_bytes()).hexdigest()
-    port = Port(backend, profile, out, "fold_clothes", None, "fitted-demo-0000002", layout_hash)
-    targets_25hz = targets(h5)
+    recording = RECORDINGS[demo_sha256]
+    port = Port(backend, profile, out, "fold_clothes", None, f"fitted-demo-{recording.episode}", layout_hash)
+    targets_25hz = targets(h5, recording)
     views = backend.engine.view
     records, captures, times = [], [], []
     names = ("L_link6", "R_link6")
@@ -104,13 +129,13 @@ def main():
     args = parser.parse_args()
     with args.demo.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if digest not in (DEMO_SHA256, DEPTH_SHA256):
-        parser.error("Expected X5 fold_clothes 0000002 from 7289160 (RGB) or ec97165 (RGB-D)")
+    if digest not in RECORDINGS:
+        parser.error("Expected X5 fold_clothes 0000002 (7289160 RGB or ec97165 RGB-D) or 0000000 (ec97165 RGB-D)")
     args.out.mkdir(parents=True)
     for folder in ("reference", "candidate"):
         (args.out/folder).mkdir()
     path = args.out/"layout.json"
-    path.write_text(json.dumps(fitted_layout(args.assets), indent=2)+"\n", encoding="utf8")
+    path.write_text(json.dumps(fitted_layout(args.assets, RECORDINGS[digest]), indent=2)+"\n", encoding="utf8")
     profile = Rig("robodojo-arx-x5").profile
     with h5py.File(args.demo, "r") as h5:
         backend = IsaacNpu(profile, args.assets, "fold_clothes", path)

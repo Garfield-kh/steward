@@ -313,7 +313,7 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
         world.close()
 
 
-def _pad_projection(points, faces, center, half, rotation, *, inside_box=True):
+def _pad_projection(points, faces, center, half, rotation, *, inside_box=True, with_velocity=False):
     from types import SimpleNamespace
     from check_fold_contact import triangle_depth
     import torch
@@ -336,7 +336,11 @@ def _pad_projection(points, faces, center, half, rotation, *, inside_box=True):
         pose[:, 0, 12:15] = .020
         pose[-1, 0, 15] = 1.
         cloth.advance(pose)
-        return (cloth.vertices - origin) @ rotation + origin - center
+        result = (cloth.vertices - origin) @ rotation + origin - center
+        if with_velocity:
+            velocity = cloth.data[3*cloth.stride:3*(cloth.stride+cloth.n)].cpu().numpy().reshape(-1, 3)
+            return result, velocity[cloth.mapping] @ rotation
+        return result
     finally:
         cloth.close()
 
@@ -458,3 +462,38 @@ def test_x5_hollow_back_remains_open():
                              np.array([.0075, .0015, .00916396]), np.eye(3, dtype=np.float32),
                              inside_box=False)
     np.testing.assert_allclose(result, points, atol=1.e-6)
+
+
+@device
+@pytest.mark.parametrize("index", [7, 8])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("rotated", [False, True])
+def test_two_faces_meeting_on_a_rib_clear_both_sides_without_a_tangential_kick(index, reverse, rotated):
+    from check_fold_contact import finger_crossings, finger_mesh, pad_boxes
+
+    # Only vertex zero lies behind both support planes. Clearing the
+    # deeper plane alone leaves the second triangle inside the bevel.
+    points = np.array([[-12., -5.90582, -10.16467], [-8., .19004, -10.41039],
+                       [-16., -2.42710, -13.32467], [-8., -6.12286, -4.02468],
+                       [-16., -8.74001, -6.93896]])*.001
+    faces = np.array([[0, 1, 2], [0, 3, 4]])
+    if reverse:
+        faces = faces[::-1, ::-1].copy()
+    side = 1 if index == 8 else -1
+    points[:, 1] *= side
+    assets = Path(os.environ["ROBODOJO_ASSETS"])
+    center, half = pad_boxes(assets)[index]
+    mesh = finger_mesh(assets, index).astype(float)-center
+    assert finger_crossings(points, faces, np.eye(4), mesh) > 0
+    rotation = np.eye(3, dtype=np.float32)
+    if rotated:
+        rotation[:2, :2] = [[.6, -.8], [.8, .6]]
+    result, velocity = _pad_projection(points, faces, np.array([.15, -side*.0225, 1.]), half,
+                                       rotation, inside_box=False, with_velocity=True)
+    assert finger_crossings(result, faces, np.eye(4), mesh) == 0
+    normals = np.array([[.34228186, 0., -.93959732], [.31092757, -side*.95043361, 0.]])
+    clearance = normals @ result[0] - [.006043319, .002331956]
+    np.testing.assert_allclose(clearance, 1.e-5, atol=1.e-6)
+    np.testing.assert_allclose(result[1:], points[1:], atol=1.e-6)
+    tangent = normals[1] - normals[0]*(normals[1] @ normals[0])
+    assert abs(velocity[0] @ tangent) < .001

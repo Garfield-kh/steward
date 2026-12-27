@@ -172,6 +172,7 @@ def test_green_shirt_excludes_blue_checks_and_neutral_surfaces():
     (fold.CHECKS_DEPTH_SHA256, fold.DEMO_SHA256),
     (fold.DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
     (fold.GREEN_DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
+    (fold.STRIPES_DEPTH_SHA256, fold.CHECKS_DEPTH_SHA256),
 ])
 def test_fold_depth_cannot_pair_with_another_recording(tmp_path, monkeypatch, digest, replay):
     import json

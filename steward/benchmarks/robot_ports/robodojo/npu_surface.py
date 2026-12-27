@@ -220,6 +220,12 @@ class GarmentReflection:
         # Rough interreflection uses the average albedo of the two-sided material.
         color = np.mean((mesh.texture.astype(np.float32) / 255.) ** 2.2, axis=(0, 1), dtype=np.float64)
         self.bounce = torch.as_tensor(color**2, dtype=torch.float32, device=device)
+        # Estimate the broad two-sided return from the remaining dye
+        # response and a neutral 4% dielectric reflection at the fibres.
+        peak = color.max()
+        fill = 2 * color * (1 - peak) + .04 * peak * (1 - color)
+        self.fill = torch.as_tensor(fill, dtype=torch.float32, device=device)
+        self.absorbed = torch.as_tensor(1 - color, dtype=torch.float32, device=device)
         self.probes = torch.tensor([.014, .034, .066, .12, .21, .34], device=device, dtype=torch.float32)
         self.scale2 = (.008 + .18 * self.probes).square()
         self.envelope = .18**2 / (.18**2 + self.probes.square())
@@ -227,6 +233,8 @@ class GarmentReflection:
         nx, ny, nz = self.size
         self.upper = torch.tensor([nx-1, ny-1, nz-1], dtype=torch.float32, device=device)
         self.strides = torch.tensor([ny*nz, nz, 1], dtype=torch.float32, device=device)
+        self.corners = torch.tensor([i*ny*nz + j*nz + k for i in (0, 1) for j in (0, 1) for k in (0, 1)],
+                                    dtype=torch.int32, device=device)
         self.update(torch.as_tensor(mesh.vertices, dtype=torch.float32, device=device))
 
     @staticmethod
@@ -253,10 +261,29 @@ class GarmentReflection:
         cells = F.max_pool2d(filled.amax(-1)[:, None], 3, 1, 1)
         self.cover = F.avg_pool2d(cells, 3, 1, 1).reshape(-1, 1)
         first = self._dilate(filled)
+        # A separable box filter estimates solid coverage in a small cone.
+        yz = F.avg_pool2d(first, 3, 1, 1)
+        xyz = F.avg_pool2d(yz.transpose(1, 2).contiguous(), (3, 1), 1, (1, 0))
+        self.fold_cover = xyz.transpose(1, 2).reshape(-1)
         second = self._dilate(first)
         # Squared distances are 0, 1 or 4 grid units. Unreached cells never reflect.
         steps2 = (1 - filled) + 3 * (1 - first)
         self.distance2 = (steps2 * self.pitch.square() + (1 - second)).reshape(-1)
+
+    def fold_occlusion(self, xyz, normal):
+        """Probe nearby cloth 3.5 cells along the visible normal, beyond the filtered sheet."""
+        # Allow half a cell for rounding the source vertex to its voxel.
+        point = (xyz - self.origin) / self.pitch + 3.5 * normal
+        point = torch.minimum(point.clamp_min(0.), self.upper)
+        corner = torch.minimum(point.floor(), self.upper - 1)
+        index = (corner * self.strides).sum(-1, keepdim=True).int() + self.corners
+        samples = self.fold_cover.index_select(0, index.flatten()).reshape(index.shape)
+        # Trilinear interpolation avoids popping as the particle bounds move.
+        x, y, z = (point - corner).unbind(-1)
+        for fraction in (z, y, x):
+            lower, upper = samples.reshape(*samples.shape[:-1], -1, 2).unbind(-1)
+            samples = lower + (upper - lower) * fraction[..., None]
+        return samples
 
     def shade_arms(self, owner, xyz, reflection, linear, f0, metal, table, half, return_color, ambient):
         """Resolve the sky or tabletop return on the X5 dark link housings."""
@@ -366,6 +393,7 @@ class StudioShader:
             self.fabric_height, self.fabric_width = roughness.shape
             self.hand = HandOcclusion(meshes, device)
             self.fabric_light = GarmentReflection(meshes, device)
+            self.cloth_fill = self.fabric_light.fill * (1 - meshes["target"].roughness**2)
         else:
             blocks = [meshes[f"block_{i}"] for i in range(3)]
             self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
@@ -592,16 +620,21 @@ class StudioShader:
         bright = (linear - .46).clamp_min(0.)
         linear = linear + bright / (1 + bright / .54) - bright
         if self.fabric is not None:
-            # Two-sided diffuse and fibre highlights calibrated on flat fabric.
-            cloth_light = .85 + .69 * facing * (1 - .57 * shadow)
-            fibre = _fibre(base, shadow, nv)
-            cloth = base * cloth_light + fibre + spec
+            # Nearby folds occlude the diffuse hemisphere. Keep the direct
+            # term on the light-space shadow map to avoid counting it twice.
+            visible = self.hand.visibility(poses, xyz)
+            upward = normals[..., 2:].clamp(0., 1.).square()
+            key = 1 - .57 * shadow
+            fill = self.cloth_fill * upward * visible.square() * key
+            ambient = .85 * base + _fibre(base, shadow, nv) + fill
+            cover = self.fabric_light.fold_occlusion(xyz, normals)
+            ambient = ambient * (1 - .5 * cover * self.fabric_light.absorbed)
+            cloth = ambient + .69 * base * facing * key + spec
             excess = (cloth - .74).clamp_min(0.)
             cloth = cloth - excess + excess / (1 + excess / .26)
             # A tilted fold receives more of its indirect light through
             # neighbouring fabric. Retain the dye colour under the hands.
-            visible = self.hand.visibility(poses, xyz)
-            tilt = 1 - normals[..., 2:].clamp(0., 1.).square()
+            tilt = 1 - upward
             cloth = cloth * visible * (1 - (1 - base) * (1 - visible) * tilt)
             linear = torch.where((owner == 0)[..., None], cloth, linear)
         linear = torch.where(miss[..., None], _sky(self.sky, -view), linear)

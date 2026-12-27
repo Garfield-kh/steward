@@ -337,3 +337,50 @@ def test_rough_panel_has_a_soft_horizon():
     assert (broad[[0, 2]].abs() < data[[0, 2]].abs()).all()
     sharp = _panel_return(samples, direction, torch.tensor(0.), 4.)
     assert torch.isfinite(sharp).all() and (sharp.abs() <= 1).all()
+
+
+def test_flat_sheet_only_occludes_the_side_with_a_second_layer_and_follows_deformation():
+    xy = np.mgrid[-10:11, -10:11].reshape(2, -1).T * .008
+    base = np.column_stack((xy, np.zeros(len(xy)))).astype(np.float32)
+    mesh = SimpleNamespace(texture=np.full((1, 1, 3), [64, 128, 192], np.uint8), vertices=base)
+    field = GarmentReflection({"target": mesh}, "cpu")
+    xyz = torch.zeros((1, 2, 3))
+    normal = torch.tensor([[[0., 0., 1.], [0., 0., -1.]]])
+    flat = field.fold_occlusion(xyz, normal)
+    assert flat.shape == (1, 2, 1) and flat.max() < .01
+    raised = base + np.array([[0., 0., .024]], np.float32)
+    stack = torch.tensor(np.vstack((base, raised)))
+    field.update(stack)
+    cover = field.fold_occlusion(xyz, normal)
+    assert cover[0, 0, 0] > .8 and cover[0, 1, 0] < .01
+    shifted = torch.tensor([.017, -.07, .3])
+    field.update(stack + shifted)
+    torch.testing.assert_close(cover, field.fold_occlusion(xyz + shifted, normal))
+    field.update(torch.tensor(base))
+    torch.testing.assert_close(flat, field.fold_occlusion(xyz, normal))
+    assert field.absorbed[0] > field.absorbed[2]
+    color = (torch.tensor([64., 128., 192.])/255).pow(2.2)
+    peak = color.max()
+    torch.testing.assert_close(field.fill, 2*color*(1-peak) + .04*peak*(1-color))
+
+
+def test_subvoxel_motion_interpolates_without_wrapping_to_the_other_edge():
+    mesh = SimpleNamespace(texture=np.zeros((1, 1, 3), np.uint8),
+                           vertices=np.array([[0., 0., 0.]], np.float32))
+    field = GarmentReflection({"target": mesh}, "cpu")
+    volume = torch.zeros(field.size)
+    volume[18, 15, 10] = 1.
+    field.fold_cover = volume.flatten()
+    point = torch.tensor([[18., 15., 10.], [17.5, 14.5, 9.5], [19., 16., 11.], [-1., 15., 10.]])
+    normal = torch.tensor([0., 0., 1.]).expand_as(point)
+    xyz = field.origin + field.pitch * (point - 3.5 * normal)
+    values = field.fold_occlusion(xyz, normal)
+    torch.testing.assert_close(values[:, 0], torch.tensor([1., .125, 0., 0.]), atol=4.e-6, rtol=0.)
+
+
+def test_white_fabric_has_no_additional_absorption_or_broad_fill():
+    mesh = SimpleNamespace(texture=np.full((1, 1, 3), 255, np.uint8),
+                           vertices=np.array([[0., 0., 0.]], np.float32))
+    field = GarmentReflection({"target": mesh}, "cpu")
+    torch.testing.assert_close(field.absorbed, torch.zeros(3))
+    torch.testing.assert_close(field.fill, torch.zeros(3))

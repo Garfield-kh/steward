@@ -1,4 +1,4 @@
-"""Sampled X5 finger-shell intrusion for the 35 mm language stacking regression."""
+"""Sampled X5 finger-shell intrusion against sharp, oriented stacking cubes."""
 import numpy as np
 
 from check_fold_contact import JOINTS, PADS, finger_mesh, triangle_depth
@@ -9,17 +9,25 @@ def max_finger_depth_mm(motion, assets, rig):
     with np.load(motion, allow_pickle=False) as trace:
         joints, blocks = trace["joints"], trace["blocks"]
         n = len(trace["controls"]) + 1
-    if (n < 2 or joints.shape != (n, 16) or blocks.shape != (n, 3, 4, 4)
-            or not np.isfinite(joints).all() or not np.isfinite(blocks).all()):
+    if n < 2 or len(joints) != n:
         raise ValueError("Expected a finite X5 language rollout with reset and one sample per action")
-    half = np.full(3, .0175)
+    return sampled_finger_depth_mm(joints, blocks, assets, rig, np.full((3, 3), .0175))
+
+
+def sampled_finger_depth_mm(joints, blocks, assets, rig, half_extents):
+    """Check all four finger meshes at the supplied ticks, using the USD half sizes in metres."""
+    if (len(joints) == 0 or joints.shape != (len(joints), 16)
+            or blocks.shape != (len(joints), 3, 4, 4) or half_extents.shape != (3, 3)
+            or not all(np.isfinite(a).all() for a in (joints, blocks, half_extents))
+            or np.any(half_extents <= 0)):
+        raise ValueError("Expected finite X5 samples and positive block half extents")
     meshes = {i: finger_mesh(assets, i).astype(np.float64) for i in (7, 8)}
     peak = 0.
     for name in PADS:
         mesh = meshes[int(name[-1])]
         lo, hi = mesh.min(axis=(0, 1)), mesh.max(axis=(0, 1))
         finger = np.stack([rig.fk(name, dict(zip(JOINTS, q, strict=True))) for q in joints])
-        for cube in blocks.transpose(1, 0, 2, 3):
+        for cube, half in zip(blocks.transpose(1, 0, 2, 3), half_extents, strict=True):
             inverse = cube[:, :3, :3].transpose(0, 2, 1)
             rotation = inverse @ finger[:, :3, :3]
             translation = (inverse @ (finger[:, :3, 3]-cube[:, :3, 3])[:, :, None])[:, :, 0]

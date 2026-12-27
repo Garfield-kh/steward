@@ -131,6 +131,21 @@ def _dome_filter(sky):
     return lobe
 
 
+def _overhead_axis(sky, exponent):
+    """Return the luminance centroid within the overhead lobe's half-power cone."""
+    h, w = sky.shape[:2]
+    theta = (np.arange(h) + .5) * (math.pi / h)
+    theta = theta[theta <= math.acos(.5 ** (1 / exponent))]
+    phi = ((np.arange(w) + .5) / w - .5) * (2 * math.pi)
+    # The panorama is in _sky's +Y convention. Solid angle per row
+    # decreases towards the pole, even for an equally bright HDR texel.
+    radius = np.sin(theta)
+    power = (sky[:len(theta)] @ np.array([.2126, .7152, .0722])) * radius[:, None]
+    xy = radius @ power
+    axis = np.array([xy @ np.sin(phi), xy @ np.cos(phi), np.cos(theta) @ power.sum(axis=1)])
+    return normalized(axis) if axis[2] > 0 else np.array([0., 0., 1.])
+
+
 def _arm_lobe(sky, roughness):
     """Resolve the narrow studio lights separately from indirect metal return."""
     # Convert the source dome's longitude origin to the +Y azimuth used by _sky.
@@ -148,6 +163,36 @@ def _table_lobes(sky, orm):
     rough = orm[..., 1]
     low, high = float(rough.min()) / 255, float(rough.max()) / 255
     return np.concatenate((lobe(low), lobe(high)), axis=2), low, 1 / max(high - low, 1 / 255)
+
+
+def _room_bounds(meshes):
+    """Return the lateral limits and roof height of the static USD room."""
+    walls = [m.vertices for k, m in meshes.items() if k.startswith("room_") and k != "room_ground"]
+    vertices = np.concatenate(walls)
+    return [vertices[:, 0].min(), vertices[:, 0].max(), vertices[:, 2].max()]
+
+
+def _table_wall_visibility(xyz, reflection, rough, bounds):
+    """Attenuate the studio reflection where the side walls intercept its rough lobe."""
+    left, right, roof = bounds.unbind()
+    width = .5 * (right - left)
+    height = roof - xyz[..., 2:]
+    offset = xyz[..., :1] - .5 * (left + right)
+    x = reflection[..., :1]
+    lateral = height * torch.cat((x, -x), dim=-1)
+    spread2 = 4 * rough.square().square()
+
+    def visible(distance):
+        # Project each upper edge onto the reflection cone. A GGX slope
+        # distribution of width alpha gives reflected slopes of width 2 alpha.
+        p = distance * reflection[..., 2:] + lateral
+        v = (distance.square() + height.square()) * spread2
+        cdf = 1 + p * torch.rsqrt((p.square() + v).clamp_min(1.e-12))
+        return cdf[..., :1] * cdf[..., 1:]
+
+    # The existing dome's reference return is at the room centre.
+    local = visible(width + torch.cat((offset, -offset), dim=-1))
+    return local / visible(width).clamp_min(1.e-4)
 
 
 def _table_masking(nv, rough):
@@ -541,7 +586,9 @@ class StudioShader:
             maps.append(np.concatenate((arm, arm), axis=2))
         self.environment = upload(np.concatenate(maps, axis=0).reshape(-1, 6))
         self.overhead = upload(sky[:12].mean(axis=(0, 1)) * [1., 1., .79])
+        self.overhead_axis = upload(_overhead_axis(sky, 6))
         self.sun = upload(light.sun)
+        self.room_bounds = upload(_room_bounds(meshes))
         bias = [0., .5, .12] if ground else [.10, .52, .14]
         self.floor_key = upload(normalized(.5 * light.sun + np.array(bias)))
         if ground:
@@ -724,8 +771,10 @@ class StudioShader:
         f0 = .04 * (1 - metal) + base * metal
         fresnel = f0 + (torch.maximum(1 - rough, f0) - f0) * grazing
         spec = fresnel * env * (1 - .47 * shadow) * .30
-        pole = .06 * self.overhead * reflection[..., 2:].clamp_min(0).pow(6) * (1 - .5 * shadow)
-        table_spec = (spec * self.polish * _table_masking(nv, rough) + pole) * self._table_visibility(mirrored, depth)
+        cosine = (reflection * self.overhead_axis).sum(-1, keepdim=True).clamp(0., 1.)
+        pole = .06 * self.overhead * cosine.pow(6) * (1 - .5 * shadow)
+        masking = _table_masking(nv, rough) * _table_wall_visibility(xyz, reflection, rough, self.room_bounds)
+        table_spec = (spec * self.polish * masking + pole) * self._table_visibility(mirrored, depth)
         spec = torch.where(top, table_spec, spec)
         spec = torch.where(room, spec * .45, spec)
         spec = torch.where(block, spec * .42, spec)

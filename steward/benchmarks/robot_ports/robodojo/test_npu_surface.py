@@ -1,4 +1,4 @@
-"""CPU coverage for the device-side rounded-box reflection helper."""
+"""CPU checks for X5 reflections, environment lighting and room visibility."""
 
 import itertools
 from types import SimpleNamespace
@@ -9,7 +9,9 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("cv2")
 pytest.importorskip("pxr")
-from npu_surface import _pad_return, _rounded_box, StudioShader
+from npu_surface import (
+    _overhead_axis, _pad_return, _room_bounds, _rounded_box, _table_wall_visibility, StudioShader,
+)
 
 
 def test_box_support_recovers_mesh_center_half_lengths_and_fillet():
@@ -99,3 +101,79 @@ def test_coplanar_returns_use_mesh_order_for_exact_ties():
     rgb = sample(boxes, [[1., 0., 0.], [0., 1., 0.]], [[0., 0., .04]],
                  [[0., 0., -1.]], [[1., 0., 0.]])
     assert rgb[0, 0] > 0 and rgb[0, 1] == 0
+
+
+def test_neutral_dome_or_black_cap_keeps_vertical_axis():
+    sky = np.ones((128, 256, 3), np.float32)
+    np.testing.assert_allclose(_overhead_axis(sky, 6), [0, 0, 1], atol=1.e-7)
+    sky[:] = 0
+    sky[100, 75] = 1000
+    np.testing.assert_array_equal(_overhead_axis(sky, 6), [0, 0, 1])
+
+
+def test_radiance_gain_does_not_change_direction():
+    sky = np.random.default_rng(1).random((128, 256, 3), dtype=np.float32)
+    v = _overhead_axis(sky, 6)
+    np.testing.assert_allclose(np.linalg.norm(v), 1.)
+    np.testing.assert_allclose(_overhead_axis(sky * 8, 6), v)
+    np.testing.assert_allclose(_overhead_axis(np.roll(sky, 64, axis=1), 6), [v[1], -v[0], v[2]])
+
+
+def test_one_emitter_uses_positive_y_longitude_and_north_pole():
+    sky = np.zeros((128, 256, 3), np.float32)
+    sky[13, 159] = 8.
+    sky[24, 60] = 1.e6
+    theta, phi = np.pi * 13.5 / 128, np.pi * 31.5 / 128
+    expected = [np.sin(theta) * np.sin(phi), np.sin(theta) * np.cos(phi), np.cos(theta)]
+    np.testing.assert_allclose(_overhead_axis(sky, 6), expected)
+
+
+def test_two_emitters_use_texel_solid_angle_and_rec709_luminance():
+    sky = np.zeros((128, 256, 3), np.float32)
+    sky[2, 102, 0] = 1.
+    sky[17, 230, 1] = 1.
+    v = np.zeros(3)
+    for row, col, weight in ((2, 102, .2126), (17, 230, .7152)):
+        t, p = np.pi * (row + .5) / 128, np.pi * (col + .5 - 128) / 128
+        v += weight * np.sin(t) * np.array([np.sin(t) * np.sin(p), np.sin(t) * np.cos(p), np.cos(t)])
+    np.testing.assert_allclose(_overhead_axis(sky, 6), v / np.linalg.norm(v))
+
+
+def test_room_limits_exclude_large_floor_and_foreground():
+    def part(points):
+        return SimpleNamespace(vertices=np.asarray(points, dtype=float))
+
+    meshes = {
+        "room_l": part([[-2., 0., 0.], [-2., 0., 3.]]),
+        "room_r": part([[2., 0., 0.], [2., 0., 3.]]),
+        "room_ground": part([[-20., -20., 0.], [20., 20., 0.]]),
+        "table": part([[-3., -3., 0.], [3., 3., 0.]]),
+    }
+    np.testing.assert_equal(_room_bounds(meshes), [-2., 2., 3.])
+
+
+def test_symmetric_walls_occlude_oblique_rays_without_darkening_center():
+    bounds = torch.tensor([-2., 2., 2.])
+    x = torch.linspace(-.7, .7, 11)
+    points = torch.stack((x, torch.zeros_like(x), torch.full_like(x, .7)), dim=1)
+    rays = torch.tensor([[.8, 0., .6]]).expand_as(points)
+    rough = torch.full_like(points[:, :1], .4)
+    visibility = _table_wall_visibility(points, rays, rough, bounds)
+    assert visibility[5, 0].item() == pytest.approx(1.)
+    assert visibility[0, 0] > 1 > visibility[-1, 0] > 0
+    assert (visibility[:-1] >= visibility[1:]).all()
+    mirror = torch.tensor([-1., 1., 1.])
+    reflected = _table_wall_visibility(points * mirror, rays * mirror, rough, bounds)
+    torch.testing.assert_close(visibility, reflected)
+
+
+def test_room_origin_can_move_and_degenerate_rays_stay_finite():
+    bounds = torch.tensor([-2., 2., 2.])
+    xyz = torch.tensor([[0., 0., 2.], [1., 0., 1.]])
+    rays = torch.tensor([[1., 0., 0.], [0., 0., 1.]])
+    rough = torch.tensor([[0.], [.4]])
+    expected = _table_wall_visibility(xyz, rays, rough, bounds)
+    assert torch.isfinite(expected).all()
+    actual = _table_wall_visibility(xyz + torch.tensor([3., 0., 1.]), rays, rough,
+                                    bounds + torch.tensor([3., 3., 1.]))
+    torch.testing.assert_close(expected, actual)

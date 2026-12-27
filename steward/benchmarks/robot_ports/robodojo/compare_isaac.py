@@ -156,7 +156,7 @@ class GpuProbe:
         return active
 
 
-def validate_evidence(kind, evidence, steps, frames):
+def validate_evidence(kind, evidence, steps, frames, *, garment=False):
     if type(evidence["physics_steps"]) is not int or evidence["physics_steps"] != steps * 10:
         raise ValueError("Expected ten 4 ms physics substeps per 25 Hz action")
     if kind == "isaac":
@@ -165,9 +165,15 @@ def validate_evidence(kind, evidence, steps, frames):
                 or not isinstance(evidence["gpu"], str) or not evidence["gpu"].strip()):
             raise ValueError("Missing native GPU evidence")
     else:
+        if garment:
+            cloth = evidence["cloth"]
+            if (type(cloth["microsteps"]) is not int or cloth["device"] != "npu:0"
+                    or not re.fullmatch("[0-9a-f]{64}", cloth["kernel_sha256"])
+                    or cloth["microsteps"] != 20*(steps+20) or cloth["microstep_s"] != .002):
+                raise ValueError("Expected 400 settle microsteps and 20 garment microsteps per control")
         view = evidence["view"]
         if (evidence["physics_device"] != "npu:0" or evidence["render_device"] != "npu:0"
-                or evidence["solver"] != "ascendc-x5-impulses"
+                or evidence["solver"] != ("ascendc-x5-garment" if garment else "ascendc-x5-impulses")
                 or not re.fullmatch("[0-9a-f]{64}", evidence["kernel_sha256"])
                 or view["device"] != "npu:0" or view["raster"] != "ascendc-t2"
                 or type(evidence["render_frames"]) is not int or view["frames"] != evidence["render_frames"]

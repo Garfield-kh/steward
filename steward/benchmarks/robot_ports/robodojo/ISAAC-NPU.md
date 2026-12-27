@@ -155,6 +155,19 @@ The five per-frame CSVs above use the previous T2 vendor. For the new vendor, re
 
 On 910B3 all 1,360,281,600 depth samples across 4,428 RGB-D pairs were valid. The previously missing wall pixel now reads 2,478 mm. Pixel (0, 191) in that view also changed, from 2,343 to 2,313 mm. Mint is a regression case after this fix. [The 825 changed views](isaac-fold-shared-edges.csv) cover 11,261 changed RGB pixels and 1,234 changed depths. The CSV sums absolute RGB errors over all three channels and depth errors over common valid pixels in millimetres. The recovered pixel adds zero error. Depth MAE fell from 4.172238 to 4.172149 mm. RGB MAE rose from 14.716337 to 14.716339 on a 255 scale, improving in 202 views and worsening in 610. Median readback for all three views ranged from 491 to 506 ms per clip. This replay holds physics fixed.
 
+### Room reflections on fixed X5 poses
+
+The overhead light follows the HDR luminance centroid within its half-power cone, weighted by solid angle. The table shader projects a rough reflection cone past the two lateral walls using the static USD meshes. It assumes the supported axis-aligned X5 room and wood material. This approximates visibility and indirect light. The supported paths still use T2 rasterization.
+
+[Per-camera results](isaac-x5-lighting.csv) compare the same 5,232 views with the previous overhead lighting on a 910B3. MAE fell from 14.302 to 13.703 on a 255 scale. Of these views, 4,736 improved, 486 regressed and 10 tied. The largest increase was 0.680. Neither the camera nor the garment trajectory changed.
+
+| Scene | Views | Head MAE before / after | Left wrist | Right wrist | All |
+|---|---:|---:|---:|---:|---:|
+| Five shirts | 4,428 | 11.471 / 11.012 | 15.976 / 15.199 | 16.702 / 16.315 | 14.716 / 14.175 |
+| Blocks 0000001 | 804 | 11.501 / 10.762 | 10.540 / 9.328 | 14.029 / 13.216 | 12.023 / 11.102 |
+
+All 1,360,281,600 clothing depths matched the previous renderer exactly. The median render and readback time per set of three 640 × 480 views ranged from 498 to 507 ms across the five clips, excluding simulation and PNG encoding. For the blocks only aggregate CPU to NPU depth errors were checked against the previous run. Both had a mean of 0.492921 mm, so the per-image depth change field is empty. These are comparisons with released images. They do not establish agreement with a live GPU run.
+
 [Twelve experimental Ascend replays](isaac-fold-contact-trials.csv) used the same layouts and actions as v7. For green, stripes and mint, replacing the structural point exclusions with the [PhysX rest-distance test](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu#L1119) increased self-intersecting face pairs from 61/146/158 to 277/235/386. A 0.6 mm point-to-face clearance helped stripes but hurt green and mint. Rounded pad normals failed to fold stripes by step 299. Allowing pad clearance to yield on mint reduced pairs at frames 139–151 from 146 to 24 but raised the full count to 183. With a 0.01 mm contact layer the final mint frame still had two pairs. These experiments use sampled contact geometry. The solver stays at v7.
 
 | Mint at frame 153, right wrist | Head at frame 295 |
@@ -238,7 +251,7 @@ The host decodes the USD joint frames, mass properties and collider dimensions, 
 
 The [RoboDojo controller](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/robot_manager/control_manager.py#L22-L48) limits both fingers to within 10.8 mm of the measured seventh joint at every tick. The next action starts from the last limited command. Each 4 ms tick uses eight 0.5 ms temporal iterations with coupled joint impulses, velocity-dependent inertial forces and patch friction. The [PhysX drive equations](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/lowleveldynamics/shared/DyCpuGpuArticulation.h#L74-L89) guide the implementation. The NPU holds the mass matrix and contact Jacobians fixed during a tick.
 
-The kernel tests oriented boxes for table, block, link and finger pad contacts. When a cube has no pad contact it also tests the 24-vertex, 44-face finger hull against the cube along both shapes' face normals and all edge cross products, then applies one impulse contact. This convex approximation can bridge grooves in the finger. Link-to-link collisions skip direct parent-child pairs and use both hulls' face normals, local axes and their cross products. They omit some edge pairs and native convex decomposition. Rebuild `dynamics.so` with `build_dynamics.sh`. Earlier v4 libraries still load but lack shaft contacts.
+The kernel tests oriented boxes for the table, blocks, links and finger pads. For each finger and cube it also checks a 24-vertex, 44-face hull. A pad within the 2 mm prediction margin can hide a collision farther up the finger. Prefer the clipped pad contacts unless the hull penetrates more than 0.1 mm deeper. For an edge pair with a unique supporting segment, use the closest point on the cube edge to locate the impulse. The hull can bridge grooves. Link collisions skip direct parent-child pairs and use both hulls' face normals, local axes and their cross products. Some edge pairs and native convex decomposition are missing. Rebuild `dynamics.so` with `build_dynamics.sh`. The v4 symbol alone cannot identify the contact algorithm.
 
 The wake timer can expire on a slowly moving block while a gripper keeps it active. The kernel updates the timer from translational and rotational energy and the number of contacts. When a block with an expired timer loses its last contact, it keeps the previous pose, clears velocities and resumes integration on the next tick. This approximates [PhysX sleep](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/lowleveldynamics/src/DySleep.cpp#L168-L235) only for a newly isolated block.
 
@@ -301,16 +314,16 @@ This RGB file stores the next arm measurements and gripper commands as action ta
 
 ## Lighting check on blocks
 
-[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) was used to compare wood panel reflections. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 12.03 for NPU.
+[Episode 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5) was used to compare wood panel reflections. Both views use recorded intrinsics and [synchronized transforms](examples/episode_0000001-poses.npz). Each frame takes all links, fingers, blocks and camera mounts from one Ascend replay tick. We estimated the 35 mm blocks from the head view at reset and wrist silhouettes at frames 35, 118 and 197. The recording lacks block poses. Excluding those four timestamps leaves 792 views with RGB MAE of 13.72 for CPU and 11.10 for NPU.
 
 | View | CPU MAE | NPU MAE | CPU PSNR (dB) | NPU PSNR (dB) |
 |---|---:|---:|---:|---:|
-| Head | 13.44 | 11.50 | 21.87 | 23.14 |
-| Left wrist | 11.96 | 10.54 | 23.94 | 24.49 |
-| Right wrist | 15.73 | 14.03 | 21.72 | 22.23 |
-| All | 13.71 | 12.02 | 22.40 | 23.19 |
+| Head | 13.44 | 10.76 | 21.87 | 23.37 |
+| Left wrist | 11.96 | 9.33 | 23.94 | 25.09 |
+| Right wrist | 15.73 | 13.22 | 21.72 | 22.56 |
+| All | 13.71 | 11.10 | 22.40 | 23.55 |
 
-For the [804 pairs](isaac-views-0000001-fingers.csv), both runs reuse the same CPU images and official JPEGs. The NPU shader estimates the block edges and corner radius from mesh vertices. On the inner fingers it projects each moving block into the reflection cone, allows partial occlusion and approximates the opposing finger's shadow. Against the [previous version](isaac-views-0000001-coat.csv), overall MAE fell from 12.045 to 12.023. Of 804 views, 405 improved, 288 regressed and 111 tied. Right wrist MAE fell from 17.137 to 16.327 at frame 51 but increased by 0.321 at frame 198. The NPU beat the CPU in 760 views. All NPU depth pixels were unchanged. The reflection alone cannot establish penetration.
+The table above uses the [current room lighting](isaac-x5-lighting.csv). Earlier finger reflection measurements follow. For the [804 pairs](isaac-views-0000001-fingers.csv), both runs reuse the same CPU images and official JPEGs. The NPU shader estimates the block edges and corner radius from mesh vertices. On the inner fingers it projects each moving block into the reflection cone, allows partial occlusion and approximates the opposing finger's shadow. Against the [previous version](isaac-views-0000001-coat.csv), overall MAE fell from 12.045 to 12.023. Of 804 views, 405 improved, 288 regressed and 111 tied. Right wrist MAE fell from 17.137 to 16.327 at frame 51 but increased by 0.321 at frame 198. The NPU beat the CPU in 760 views. All NPU depth pixels were unchanged. The reflection alone cannot establish penetration.
 
 Using gripper targets as finger positions previously gave 17.13 mm maximum pad box overlap. With synchronized poses, four fingers and three 35 mm cubes at 268 samples produced [110 overlaps](isaac-views-0000001-contacts.csv) in 3,216 tests. The separating-axis test gave a maximum pad box overlap of 0.0143 mm. We transformed the full finger STLs into each cube's coordinates and measured the deepest surface point inside the cube with `triangle_depth`. The left hand peaked at 0.0141 mm at frame 132 and the right at 0.0133 mm at frame 51. This check excludes intermediate substeps.
 
@@ -348,29 +361,49 @@ done
 
 ## Executed action replay
 
-The [third-party Hybrid records](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) separate each executed control from the next observation. Both backends replay the original 14 targets per tick from layout group 0. Each stops at a stack with both arms home, the end of the record or 550 controls. CPU uses the drive settings of `--match-x5`. Arm RMS covers the 12 measured joints over the executed prefix, excluding reset. The [eight replays](isaac-hybrid.csv) report the NPU gripper command error separately because the recorded openings are rate-limited commands.
+The [Hybrid records](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb) are third-party simulations. Each 14-D action differs from the next observation. Group 0 layouts 0–3 for each task give 12 independent open-loop inputs. Fixed limits are 500 controls for folding, 550 for stacking and 400 for ordering. The recordings allowed 200 more per task. Keep the original order and stop at local termination or the end of the input. The conversion checks the Parquet hash, tick numbers and terminal markers. Replay verifies the control, state and flag arrays. Optional video checks cover all three SHA-256 hashes, cadence, dimensions and complete decoded lengths, including unused suffixes.
 
-| Layout | Episode | Replayed / available | CPU (rad) | NPU (rad) | Recorded success | Stack and return on CPU / NPU |
-|---|---:|---:|---:|---:|---|---|
-| 0 | 116 | 550 / 750 | 0.004832 | 0.002891 | No | No / No |
-| 1 | 117 | 247 / 247 | 0.001639 | 0.002804 | Yes | No / No |
-| 2 | 118 | 428 / 428 | 0.001846 | 0.002131 | Yes | No / No |
-| 3 | 211 | 271 / 271 | 0.000159 | 0.000151 | Yes | Yes / Yes |
+[All 20 runs](isaac-hybrid.csv) cover 12 NPU and 8 CPU cases. CPU uses `--match-x5` on the two rigid tasks. NPU comparison covers 4,427 controls and 579 images. The three views are paired by control index at reset, every 25 controls and at the last local sample. The 25 Hz H.264 streams contain no depth. The times cover the action loop including sampled RGB and file writes, excluding reset and suffix validation.
 
-Both backends reproduced only layout 3 of the three recorded successes. On layout 1 the NPU joint error peaked at 0.05471 rad during the first grasp at step 35. The records used a 750-step limit. The native environment settles the scene before reset observations, while the local pilot starts directly from the layout. These traces lack block poses, contacts and GPU physics evidence. Open-loop replay cannot measure closed-loop policy success or establish GPU parity.
+| Task | Episodes in layout order | Recorded successes | Reproduced on NPU | Arm RMS (rad) | RGB MAE |
+|---|---|---|---|---:|---:|
+| Fold | 035, 036, 037, 154 | 035, 154 | 035 | 0.002076 | 20.879 |
+| Stack | 116, 117, 118, 211 | 117, 118, 211 | 211 | 0.002647 | 21.966 |
+| Order | 119, 120, 191, 192 | 119, 192 | 119 | 0.002149 | 21.919 |
 
-Only conversion requires PyArrow. Download the four Parquet files under `data/chunk-000` at the linked revision and set `records` to that directory. Use an environment with both extensions built.
+Seven recordings end in success. Six finish within the local limits and three of those six also pass locally. Episode 192 ends at 586 controls, beyond the 400-control limit. Episodes 036, 116, 120 and 191 also stop early. These are development checks. There is no closed-loop policy or verified GPU solver, and no recorded block poses. The two reported openings are rate-limited commands. RMS covers the 12 arm joints at the end of each executed control, excluding reset.
+
+In 154 both arms returned with open grippers and the sleeves passed. The left hem relative to its shoulder reached −99.46 mm along the garment Y axis, missing the −95 mm lower bound by 4.46 mm. In 036 and 037 the hems and right arm return both failed at the last local step. All four garment trajectories and arm measurements matched the previous NPU version exactly. At 232 hand samples with the recorded tip within 8 mm of the table, the simulated tip was higher in every case. Median paired difference was +6.553 mm, using the recorded arm pose for forward kinematics. This is a different sample from the five demonstrations above.
+
+| 035 at control 291, passed | 154 at control 302, hem outside limit |
+|---|---|
+| ![035](examples/hybrid-npu-035.png) | ![154](examples/hybrid-npu-154.png) |
+
+[Changes from the pad-first solver and previous lighting](isaac-hybrid-delta.csv) show the limits of the improvements. On the 579 Hybrid images, mean RGB error rose from 21.508 to 21.574. The same-index comparison includes timing, lossy compression and motion differences. On the eight rigid recordings arm RMS rose from 0.002397 to 0.002419 rad. In 117 it fell from 0.006316 to 0.002805, but in 192 it increased from 0.000991 to 0.003962. CPU arm RMS was 0.002550 rad and RGB MAE was 25.315 across 378 views. Both backends completed 211 and 119 only.
+
+For the rigid recordings the peak finger depth at the end of each control fell from 9.601 to 0.037 mm. Use the actual USD half extents, including 30 mm blocks in 118 and 211. A separate diagnostic build saved joints and block transforms after each 4 ms tick. Every tenth sample matched the corresponding uninstrumented rollout exactly. At these 28,970 ticks the maximum fell from 10.557 mm in 120 to 0.396 mm in 192. This discrete check still misses motion within a tick. Keeping eight temporal iterations and the original table friction avoids the larger penetrations measured with 16 iterations or reduced friction. The 379-action ordered regression passed with peak sampled depth 0.00416 mm. All 268 archived transforms for the earlier stacking demonstration matched within 1e-6.
+
+Set `records` to the dataset root. For each [listed episode](hybrid-records.json) keep `data/chunk-000/file-NNN.parquet` and `videos/observation.images.{cam_high,cam_left_wrist,cam_right_wrist}/chunk-000/file-NNN.mp4`. Only conversion needs PyArrow. Build both backends first. Omit both video options for state-only replay. Set `STEWARD_TEST_HYBRID="$build"` for the optional 38-control shaft regression in `test_isaac_npu.py`.
 
 ```bash
 python -m pip install pyarrow==20.0.0
-episodes=(116 117 118 211)
-for layout in 0 1 2 3; do
-  file="$records/file-${episodes[$layout]}.parquet"
-  record="$build/hybrid-$layout.npz"
-  python "$port/hybrid_reference.py" "$file" --layout "$layout" --out "$record"
-  for backend in isaac-cpu isaac-npu; do
-    PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/replay_hybrid.py" "$record" \
-      --layout "$layout" --backend "$backend" --out "$build/$backend-$layout"
+for task in fold_clothes stack_blocks stack_blocks_by_language; do
+  case "$task" in
+    fold_clothes) episodes=(035 036 037 154) ;;
+    stack_blocks) episodes=(116 117 118 211) ;;
+    stack_blocks_by_language) episodes=(119 120 191 192) ;;
+  esac
+  for layout in 0 1 2 3; do
+    id="${episodes[$layout]}"
+    record="$build/trace$id.npz"
+    python "$port/hybrid_reference.py" "$records/data/chunk-000/file-$id.parquet" \
+      --task "$task" --layout "$layout" --out "$record"
+    for backend in isaac-npu isaac-cpu; do
+      if [[ "$task" == fold_clothes && "$backend" == isaac-cpu ]]; then continue; fi
+      PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/replay_hybrid.py" "$record" \
+        --task "$task" --layout "$layout" --video-root "$records" --every 25 \
+        --backend "$backend" --out "$build/$backend-$id"
+    done
   done
 done
 ```

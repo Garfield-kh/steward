@@ -35,3 +35,14 @@ def test_spanning_finger_triangle_at_an_intermediate_sample(monkeypatch):
     assert sample(.14) == pytest.approx(.14)
     with pytest.raises(AssertionError, match="0.160000 mm"):
         sample(.16)
+
+    # The same position can be inside a 35 mm cube and clear of a 30 mm one.
+    joints = np.zeros((3, 16))
+    joints[:, 14] = .016
+    half = np.full((3, 3), .0175)
+    assert audit.sampled_finger_depth_mm(joints, blocks, None, Rig(), half) == pytest.approx(1.5)
+    half[1] = .015
+    assert audit.sampled_finger_depth_mm(joints, blocks, None, Rig(), half) == 0.
+    half[1, 2] = np.nan
+    with pytest.raises(ValueError, match="positive block"):
+        audit.sampled_finger_depth_mm(joints, blocks, None, Rig(), half)

@@ -155,6 +155,19 @@ python "$port/compare_grasp.py" --assets "$ROBODOJO_ASSETS" \
 
 910B3 固定轨迹复测 4,428 对 RGB-D，1,360,281,600 个深度像素全部有效。先前漏绘的墙面像素恢复为 2,478 毫米，同一画面中另一个像素 (0, 191) 从 2,343 变为 2,313 毫米。薄荷绿衫已用于修复验证，后续按回归样本处理。[825 张有变化的画面](isaac-fold-shared-edges.csv)共涉及 11,261 个 RGB 像素和 1,234 个深度像素。CSV 按三通道求颜色绝对误差之和，按共同有效像素求深度绝对误差之和，单位为毫米。补回的像素误差为零。深度平均绝对误差从 4.172238 降至 4.172149 毫米。RGB 平均绝对误差从 14.716337 微升到 14.716339（满量程 255），202 张改善、610 张退步。五段各自的三机位渲染读回中位数为 491–506 毫秒。本轮重绘固定了物理轨迹。
 
+### 固定 X5 位姿下的房间反射
+
+顶部补光方向由 HDR 半功率锥内的亮度重心决定，按立体角加权。桌面着色器读取静态 USD 侧墙的边界，估计粗糙反射锥受两侧墙体遮挡的比例。该近似适用于本次轴对齐的 X5 房间和木桌材质。间接光仍是近似计算，底层用 T2 光栅化。
+
+[逐相机结果](isaac-x5-lighting.csv)在 910B3 上与上一版顶部补光比较同一批 5,232 张图。RGB MAE 按 255 量程从 14.302 降到 13.703，4,736 张改善、486 张退步、10 张持平，单张最大退步 0.680。相机和服装轨迹保持不变。
+
+| 场景 | 图像数 | 头部 MAE，改动前 / 后 | 左腕 | 右腕 | 整体 |
+|---|---:|---:|---:|---:|---:|
+| 五件上衣 | 4,428 | 11.471 / 11.012 | 15.976 / 15.199 | 16.702 / 16.315 | 14.716 / 14.175 |
+| 积木 0000001 | 804 | 11.501 / 10.762 | 10.540 / 9.328 | 14.029 / 13.216 | 12.023 / 11.102 |
+
+折衣的 1,360,281,600 个深度值与前版逐个相同。五段录像分别计时，每组三路 640 × 480 渲染和读回的中位耗时为 498–507 毫秒，不含仿真和 PNG 编码。积木只核对了前后两版深度相对 CPU 的汇总误差，均为 0.492921 毫米，表中逐图深度变化一栏留空。以上对照使用已发布的录像，仍缺少同输入的原生 GPU 运行证据。
+
 [12 次昇腾接触试验](isaac-fold-contact-trials.csv)沿用 v7 的布局和动作。绿衫、条纹衫、薄荷绿衫原有 61、146、158 对自交。仅将粒子间的结构邻点排除改为 [PhysX 静止距离判定](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/gpusimulationcontroller/src/CUDA/particlesystem.cu#L1119)，分别增至 277、235、386 对。增加 0.6 毫米点面间距只改善条纹衫。指垫改用圆角法向后，条纹衫到第 299 步仍未通过。允许指垫接触余量受压时，薄荷绿衫在第 139–151 帧的自交从 146 对降到 24 对，全程反增到 183 对。接触层减至 0.01 毫米后，薄荷绿衫末帧仍有 2 对。统计只覆盖采样时刻。发布版本保留 v7 求解器。
 
 | 薄荷绿衫第 153 帧右腕 | 第 295 帧头部 |
@@ -238,7 +251,7 @@ PYTHONPATH="$build:$PWD/src:$PYTHONPATH" STEWARD_TEST_NPU_VIEW=1 STEWARD_TEST_SH
 
 每个物理子步中，[RoboDojo 控制器](https://github.com/RoboDojo-Benchmark/RoboDojo/blob/d419d611ff7c5541be986c43e63420fa70e792c8/env/robot_manager/control_manager.py#L22-L48)将两指共同目标限制在第七关节实测值的 ±10.8 毫米内。下一条指令从上次限幅后的目标开始。每个 4 毫秒子步分 8 次各 0.5 毫秒的时间迭代，计算耦合关节冲量、速度相关惯性力和接触面摩擦。实现参考 [PhysX 驱动公式](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/lowleveldynamics/shared/DyCpuGpuArticulation.h#L74-L89)。同一子步内，NPU 固定质量矩阵和接触雅可比矩阵。
 
-求解器先用有向包围盒检测桌面、方块、连杆和指垫接触。若方块和指垫没有接触，再用含 24 个顶点、44 个面的手指凸包检测方块，测试双方的面法线和全部棱叉积，生成一个冲量接触点。该凸包近似可能填平手指凹槽。连杆互碰排除直接父子连杆，检测双方的面法线、局部轴和局部轴叉积，未穷举所有棱对，未复现原生凸分解。请用 `build_dynamics.sh` 重编 `dynamics.so`。旧 v4 动态库仍能加载，但缺少指杆接触。
+内核用有向包围盒检查桌面、方块、连杆和指垫，另用 24 个顶点、44 个面的手指凸包检查方块。指垫进入 2 毫米预接触范围时，指杆可能已经碰到方块。保留裁剪后的指垫接触面，只有凸包比指垫深超过 0.1 毫米时才替换接触。棱边碰撞存在唯一支撑线段时，按方块棱上的最近点计算冲量位置。凸包可能填平指面凹槽。连杆间跳过直接父子对，检查双方凸包面法向、局部轴和叉积，尚未覆盖所有棱边组合和原生凸分解。请用 `build_dynamics.sh` 重建 `dynamics.so`。仅凭 v4 接口名无法区分接触算法。
 
 夹爪夹住慢速移动的积木时，积木的唤醒计时器可能归零。计时器按平动和转动能量以及接触数量更新。失去最后一个接触且计时器归零时，内核保留上一子步的位姿，清零速度，下一子步恢复积分。这近似了[PhysX 的休眠处理](https://github.com/NVIDIA-Omniverse/PhysX/blob/5ca9f472105a90d70d957c243cb0ef36fe251a9f/physx/source/lowleveldynamics/src/DySleep.cpp#L168-L235)，仅处理单个积木脱离接触的情形。
 
@@ -301,16 +314,16 @@ python "$port/replay_demo.py" --backend isaac-npu --assets "$ROBODOJO_ASSETS" \
 
 ## 积木演示的光照对照
 
-[演示 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5)用于核对木质背板的反射。两端使用录像内参和[同一步的位姿](examples/episode_0000001-poses.npz)。机器人、两指、积木及相机外参全部来自一次昇腾回放。根据初始头部画面和第 35、118、197 帧腕部轮廓估算 35 毫米积木的布局。录像缺少积木位姿。排除这 4 个时刻后，剩余 792 张图的 RGB 平均绝对误差为 CPU 13.72、NPU 12.03。
+[演示 0000001](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/stack_blocks/arx_x5/data/episode_0000001.hdf5)用于核对木质背板的反射。两端使用录像内参和[同一步的位姿](examples/episode_0000001-poses.npz)。机器人、两指、积木及相机外参全部来自一次昇腾回放。根据初始头部画面和第 35、118、197 帧腕部轮廓估算 35 毫米积木的布局。录像缺少积木位姿。排除这 4 个时刻后，剩余 792 张图的 RGB 平均绝对误差为 CPU 13.72、NPU 11.10。
 
 | 机位 | CPU MAE | NPU MAE | CPU PSNR（dB） | NPU PSNR（dB） |
 |---|---:|---:|---:|---:|
-| 头部 | 13.44 | 11.50 | 21.87 | 23.14 |
-| 左腕 | 11.96 | 10.54 | 23.94 | 24.49 |
-| 右腕 | 15.73 | 14.03 | 21.72 | 22.23 |
-| 全部 | 13.71 | 12.02 | 22.40 | 23.19 |
+| 头部 | 13.44 | 10.76 | 21.87 | 23.37 |
+| 左腕 | 11.96 | 9.33 | 23.94 | 25.09 |
+| 右腕 | 15.73 | 13.22 | 21.72 | 22.56 |
+| 全部 | 13.71 | 11.10 | 22.40 | 23.55 |
 
-[804 组画面](isaac-views-0000001-fingers.csv)复用同一批 CPU 图和官方 JPEG。NPU 根据网格估计积木边长与圆角。针对金属指内壁，把移动积木投影到反射锥中，计算部分遮挡，并近似考虑对侧手指的遮光。与[上一版](isaac-views-0000001-coat.csv)相比，总体 MAE 从 12.045 降到 12.023。405 张改善，288 张退步，111 张持平。右腕第 51 帧从 17.137 降到 16.327，第 198 帧反而上升 0.321。760 张 NPU 图比 CPU 更接近官方。两版 NPU 深度逐像素相同，仅凭反光无法判断穿模。
+上表采用[当前房间光照](isaac-x5-lighting.csv)。下文保留上一版指面反射的对照。[804 组画面](isaac-views-0000001-fingers.csv)复用同一批 CPU 图和官方 JPEG。NPU 根据网格估计积木边长与圆角。针对金属指内壁，把移动积木投影到反射锥中，计算部分遮挡，并近似考虑对侧手指的遮光。与[上一版](isaac-views-0000001-coat.csv)相比，总体 MAE 从 12.045 降到 12.023。405 张改善，288 张退步，111 张持平。右腕第 51 帧从 17.137 降到 16.327，第 198 帧反而上升 0.321。760 张 NPU 图比 CPU 更接近官方。两版 NPU 深度逐像素相同，仅凭反光无法判断穿模。
 
 先前用夹爪指令代替手指位置时，指垫盒与方块最大重叠 17.13 毫米。改用同步位姿后，268 帧、四根手指、三个 35 毫米立方体共 3,216 组中有 [110 组重叠](isaac-views-0000001-contacts.csv)。分离轴法测得指垫盒最大重叠 0.0143 毫米。再把完整手指 STL 变换到各方块坐标系，用 `triangle_depth` 计算手指表面侵入方块的最大深度，左手第 132 帧为 0.0141 毫米，右手第 51 帧为 0.0133 毫米。未检查相邻帧间的子步。
 
@@ -348,29 +361,49 @@ done
 
 ## 实际控制指令回放
 
-[第三方 Hybrid 记录](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb)将每条动作与执行后的关节读数分开保存。两端分别从第 0 组布局开始，每步执行原始 14 维控制，达到堆叠并归位、动作结束或本地 550 步上限时停止。CPU 使用 `--match-x5` 对应的驱动设置。下表按已执行前缀比较两臂 12 个关节的均方根误差，排除重置帧。夹爪读数是限幅后的指令，单独计算，详见[八次回放](isaac-hybrid.csv)。
+[Hybrid 记录](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb)来自第三方仿真。每条 14 维控制指令都与下一步观测不同。三项任务各取第 0 组布局 0–3，共 12 段独立的开环输入。折衣、堆叠、按颜色排序的本地上限分别为 500、550、400 步，录像各多允许 200 步。保持指令原顺序，到达本地终止条件或指令末尾即停止。转换时检查 Parquet 摘要、步号和终止标记，回放前核验指令、状态与结果数组。启用视频时核验三路 SHA-256、帧率、分辨率和全部解码帧数，包括本地提前终止后的剩余帧。
 
-| 布局 | 记录 | 执行步数 / 原动作数 | CPU（弧度） | NPU（弧度） | 原记录成功 | CPU / NPU 堆叠并归位 |
-|---|---:|---:|---:|---:|---|---|
-| 0 | 116 | 550 / 750 | 0.004832 | 0.002891 | 否 | 否 / 否 |
-| 1 | 117 | 247 / 247 | 0.001639 | 0.002804 | 是 | 否 / 否 |
-| 2 | 118 | 428 / 428 | 0.001846 | 0.002131 | 是 | 否 / 否 |
-| 3 | 211 | 271 / 271 | 0.000159 | 0.000151 | 是 | 是 / 是 |
+[20 次运行](isaac-hybrid.csv)包含 12 次 NPU 和 8 次 CPU。CPU 在两类刚体任务上使用 `--match-x5`。NPU 共执行 4,427 步，配对 579 张图。三台相机都按控制编号对齐复位、每 25 步和最后一次本地观测。原视频为 25 Hz H.264，没有深度。计时包含动作循环内的抽帧和写图，不含复位和末尾剩余帧校验。
 
-三条原记录成功的轨迹中，两个后端都只复现了布局 3。布局 1 的 NPU 单关节最大误差为 0.05471 弧度，发生在第 35 步首次抓取期间。原记录上限为 750 步，原生环境在重置时先稳定场景，本地直接载入布局。记录缺少积木位姿、接触和 GPU 物理证据。回放不重新调用策略，不能推算闭环成功率或确认 GPU 一致性。
+| 任务 | 按布局排列的录像 | 记录成功 | NPU 复现成功 | 手臂 RMS（弧度） | RGB MAE |
+|---|---|---|---|---:|---:|
+| 折衣 | 035、036、037、154 | 035、154 | 035 | 0.002076 | 20.879 |
+| 堆叠 | 116、117、118、211 | 117、118、211 | 211 | 0.002647 | 21.966 |
+| 排序 | 119、120、191、192 | 119、192 | 119 | 0.002149 | 21.919 |
 
-仅转换需要 PyArrow。下载上述版本的 `data/chunk-000` 中四个 Parquet 文件，将该目录设为 `records`。在已构建 CPU 和 NPU 扩展的环境中运行。
+7 段成功录像中，6 段在本地上限内结束，本地复现其中 3 段。192 的成功出现在第 586 步，超过 400 步上限。036、116、120 和 191 也被截断。这是开发回放，没有闭环策略、原生 GPU 求解证据或录制的方块位姿。两路开度读数是限速后的指令。RMS 使用每步执行后的 12 个手臂关节，不含复位。
+
+154 末帧双臂归位、夹爪张开、袖口通过。左侧衣摆相对同侧肩部沿衣服 Y 轴偏移 −99.46 毫米，比下限 −95 毫米多偏 4.46 毫米。036 和 037 最后一步的衣摆与右臂归位均未通过。四段服装轨迹和关节读数与前版 NPU 逐值相同。由记录手臂位姿做正运动学，在指尖距离桌面 8 毫米以内的 232 个单手采样中，仿真指尖全部偏高，配对偏差中位数为 +6.553 毫米。此批样本与上文五段官方演示分开统计。
+
+| 035 第 291 步，通过 | 154 第 302 步，衣摆超出范围 |
+|---|---|
+| ![035](examples/hybrid-npu-035.png) | ![154](examples/hybrid-npu-154.png) |
+
+[与指垫优先及原光照版本的逐段对照](isaac-hybrid-delta.csv)显示，Hybrid 的 579 张图上 RGB 平均误差由 21.508 升至 21.574。同编号比较同时包含时序、有损压缩和运动差异。八段刚体手臂 RMS 由 0.002397 升至 0.002419 弧度。117 从 0.006316 降至 0.002805，192 从 0.000991 升至 0.003962。CPU 的手臂 RMS 为 0.002550 弧度，378 张图的 RGB MAE 为 25.315。两端都只完成了 211 与 119。
+
+刚体各控制步末尾的整指最大穿入由 9.601 降到 0.037 毫米。检测使用实际 USD 半尺寸，118 和 211 的方块边长为 30 毫米。独立诊断构建每 4 毫秒保存关节和方块位姿，每十步与正常运行的对应读数逐值相同。28,970 个子步的最大穿入从 120 的 10.557 毫米降至 192 的 0.396 毫米。离散采样仍无法覆盖子步内的连续运动。保留每步 8 次迭代和原桌面摩擦，实测 16 次迭代或降低摩擦时穿入更深。另一次 379 步有序堆叠回归通过，最大采样穿入 0.00416 毫米。早期堆叠演示的 268 组存档位姿也在 1e-6 容差内通过。
+
+把 `records` 设为数据集根目录。按[清单](hybrid-records.json)下载 `data/chunk-000/file-NNN.parquet` 和 `videos/observation.images.{cam_high,cam_left_wrist,cam_right_wrist}/chunk-000/file-NNN.mp4`。仅转换需要 PyArrow。先构建两端，省略两个视频选项可仅回放状态。设置 `STEWARD_TEST_HYBRID="$build"` 可在 `test_isaac_npu.py` 中执行前 38 步指杆碰撞回归。
 
 ```bash
 python -m pip install pyarrow==20.0.0
-episodes=(116 117 118 211)
-for layout in 0 1 2 3; do
-  file="$records/file-${episodes[$layout]}.parquet"
-  record="$build/hybrid-$layout.npz"
-  python "$port/hybrid_reference.py" "$file" --layout "$layout" --out "$record"
-  for backend in isaac-cpu isaac-npu; do
-    PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/replay_hybrid.py" "$record" \
-      --layout "$layout" --backend "$backend" --out "$build/$backend-$layout"
+for task in fold_clothes stack_blocks stack_blocks_by_language; do
+  case "$task" in
+    fold_clothes) episodes=(035 036 037 154) ;;
+    stack_blocks) episodes=(116 117 118 211) ;;
+    stack_blocks_by_language) episodes=(119 120 191 192) ;;
+  esac
+  for layout in 0 1 2 3; do
+    id="${episodes[$layout]}"
+    record="$build/trace$id.npz"
+    python "$port/hybrid_reference.py" "$records/data/chunk-000/file-$id.parquet" \
+      --task "$task" --layout "$layout" --out "$record"
+    for backend in isaac-npu isaac-cpu; do
+      if [[ "$task" == fold_clothes && "$backend" == isaac-cpu ]]; then continue; fi
+      PYTHONPATH="$build:$PWD/src:$PYTHONPATH" python "$port/replay_hybrid.py" "$record" \
+        --task "$task" --layout "$layout" --video-root "$records" --every 25 \
+        --backend "$backend" --out "$build/$backend-$id"
+    done
   done
 done
 ```

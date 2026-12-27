@@ -1,0 +1,152 @@
+{
+  "fold_clothes": [
+    {
+      "episode": 35,
+      "task_id": 12,
+      "steps": 291,
+      "parquet": "8e92a4e1f554d182ce4298ae2bb97337d8ea95de7234d7c2c297ce3c1242e5de",
+      "arrays": "18f1d642cd13421ca29598e76c643b27872caffc7fecc7bfb204a93f49e7925e",
+      "videos": [
+        "5bbd329b6f625add5a144ef441130ade9a6e00d69d0cd43182bde664cd8a90dd",
+        "42cd7e1402af7e16b26d0acd0b8a72c4b7d05bf88efaba450af8201440eaf767",
+        "d56e1960135592c3f256338e7c56f347c44f9e9580673a37469f8bc808fb4ffa"
+      ]
+    },
+    {
+      "episode": 36,
+      "task_id": 12,
+      "steps": 700,
+      "parquet": "ebc411a6ae8d4c9def976ec44ed29073ac640ad3219a76b5bf9864246417f7fe",
+      "arrays": "58e2075e12cea4ed5351a47295dae232a8b1cce62001c49aef94e1cd5b89f854",
+      "videos": [
+        "d28690dd5467e928e561d1d7bca09e125e534590b9fa33d3ce83ec4f57445a79",
+        "981e44a7a415739e0f575e0650b76b648706a6f0d614ae1be603dca691d9f2d5",
+        "068af7611fcf830512c074fb25d5e517422afdfb3ae65f606407509456a22a56"
+      ]
+    },
+    {
+      "episode": 37,
+      "task_id": 12,
+      "steps": 437,
+      "parquet": "9d862c6e300040335ef3512c9b9533ef53dc201e871586f6537d4df914ce54b2",
+      "arrays": "afd27eb3fec7f45375121e07b01a7f87127f9471b6b73407ff4ef9c30b070034",
+      "videos": [
+        "74482809662fdd68a46b3ae824cc12e9ed69814d23c50cd93e8bd47fdfc6dbc7",
+        "c7b40b32a7aff64c50fa360c120c6715c2adea6d1e943f72c09a9f6fbc221b84",
+        "0ca274518ad6a2cd2df74acab384ac80060c596e38c513c4deaef6aa92b9e3b7"
+      ]
+    },
+    {
+      "episode": 154,
+      "task_id": 12,
+      "steps": 302,
+      "parquet": "1995f3d872c878071688e9b863e9a5dfc15900a0d1b57a9ca6d318743f2f042e",
+      "arrays": "0d48d522d4a8ecddbf95e9d7fb965805a18a84b9933df92257cc7a94a1b784a5",
+      "videos": [
+        "d8255a7cff77cc58b7fd40ad303548b4e1b338867c12e66f536dee3297e21963",
+        "966b0b24a9bd46cbc91e0b6b48ba0912cc7b55e5a5956715f63046bc6b264750",
+        "b4086505729497512d7e45c794457f1a7f1b989d2cb366a474e3bb7d740a8e5e"
+      ]
+    }
+  ],
+  "stack_blocks": [
+    {
+      "episode": 116,
+      "task_id": 38,
+      "steps": 750,
+      "parquet": "66f1d1dc1fe2f1d70ce9d3566d40bc21b8fcb22562fcae92e8af439aed9703fa",
+      "arrays": "a15fb87732db53d46660c05419461a835010d035df564e7cff1df9662d81532e",
+      "videos": [
+        "849687885072b3d4ff8123d6f8172ff59936035f15c10a71b617bb668429af17",
+        "dc15ab85ad16009c8a1b847cf88ac46aafe54942a281fa890b84212ec24483a4",
+        "0a8d475b13f903888a896562dcc123b25d867c935ad913be501196639f16eb7e"
+      ]
+    },
+    {
+      "episode": 117,
+      "task_id": 38,
+      "steps": 247,
+      "parquet": "2de2f94bd1b3b175db6608ef526f1b4d25144dddc25f450185e7dc8f373b937e",
+      "arrays": "1ec0693db7b5e6e0171bcdf5b0ba6a5d7654663e125946e0418482d5d3ac2cf5",
+      "videos": [
+        "5fa806b7f411f4b938f001e458f1395ea91a6f8d16eee4beb637f8c3679c816f",
+        "f16c633f80beddf726732cb8dd927118311703005bf32ec24b75c5a40ac85eb1",
+        "293346daafc9ec1b0c13e847a376f7d65a7531bf2e48c4a12bdf5b3a45c1543e"
+      ]
+    },
+    {
+      "episode": 118,
+      "task_id": 38,
+      "steps": 428,
+      "parquet": "5511c1487035ff7e53e72235a338284ad6c2953dc12777e20929c82174d8e175",
+      "arrays": "adfeb8a8c8446d43cbdcef3940880d6b3ae01b790635513ef4b44737e238672a",
+      "videos": [
+        "ddfb426db40786e5141b5d2091800a94d5ab1942e42b02282f218fca99fb976f",
+        "c82c62ad44acdfbdb9bf3fde6613e421fa4fa92c2f90211397cbf630356bf087",
+        "df16b54ed8548252c7ff74938eeca903e26de77e21b8e34773c76541f1973cee"
+      ]
+    },
+    {
+      "episode": 211,
+      "task_id": 38,
+      "steps": 271,
+      "parquet": "67546486e73499d135d03039f2528fad01f2a1299a81cc87fa20dc242fd0397e",
+      "arrays": "3e8db64679a8fc6357dc0192fb0231c1a2831672daacddc420f8538cedd7e9f6",
+      "videos": [
+        "4992684662e22107c8738b0b6081732ee427cafcfd042d113475625d7a4efc6c",
+        "9e8d8501bde328acee4200070126f833378ae5d40de1cac6f42aca16b7b0000a",
+        "9567e6acccd034e4795cc649e2ba64ecd8d58f9290a94b98138170d820c335e3"
+      ]
+    }
+  ],
+  "stack_blocks_by_language": [
+    {
+      "episode": 119,
+      "task_id": 39,
+      "steps": 201,
+      "parquet": "d889e3139947e3d2c95507f25f1dace96a492f728505af30c506a090098e092b",
+      "arrays": "e99f3e2fd20fe2782a3e8978d6a0e54ffde4f42fe5c6fb52b85285610c84b600",
+      "videos": [
+        "cd8d71af97d8a6570cba837efb91d85dea15281fc2a4ea49bfd83082fd6f7c1d",
+        "36f4a4e56eab53b7f98cf866c7cab5f69f802f1d1a2e560fbf29c7cea9c0b302",
+        "60640553cce965585248317767729f7ed7dbcfb8bd3f0e4dcd06638f9683c445"
+      ]
+    },
+    {
+      "episode": 120,
+      "task_id": 40,
+      "steps": 600,
+      "parquet": "0beb21b64873843116fccadde04f8a81b6e7433876e0f03378ca861e6e2afd58",
+      "arrays": "81c09225ca5391d5a12db0acf517e1607ad6dcfe3ddb0b72991eea05205b3091",
+      "videos": [
+        "289e597c6a0d9a2800bf0975369b79857fa0ba5cbf4edc42b77952a26d906aa0",
+        "31dce0f10351fafe6513b565578273ab0586478ef7bd19c2cc91e123f9311a3f",
+        "334ee4fb2476c0ece9b2a3e18dc3f020669da75702de02d555d3589b22751663"
+      ]
+    },
+    {
+      "episode": 191,
+      "task_id": 52,
+      "steps": 600,
+      "parquet": "895122ddc3d9c4f37df9cd6662c4b84dce71727460b40e125ffd9d82f186f762",
+      "arrays": "0f8a241fb7cd5b584dad4fd08189e57c848998590dfb7b7438466fb18b5fb08b",
+      "videos": [
+        "405f4021fe4bdffff58efef2bcf473b3d1f38b591ac06e00df8018f9a96a62b1",
+        "9fa70e34ac45693d3ac723b755e8241ff1f83ec293e56a3afae8f14fbdbfb37a",
+        "74b07dc17027488e4e94b68bfc3e4279b6f477420186a58a59126edc3863ca94"
+      ]
+    },
+    {
+      "episode": 192,
+      "task_id": 53,
+      "steps": 586,
+      "parquet": "ab2046b43e7734c6a8d4f9224413e234845263d06525540208c11a34a85a8c15",
+      "arrays": "a1aba83bbeff271e7fb1ef3d659a7f78b39368f62da29e73589d4d6056f3ead7",
+      "videos": [
+        "f5e401c3eb0df0956aa6428a880e55e7efdc13314ae326787c6d7cb9254edd44",
+        "b6103914104597f5748d90a1cbc51c86fd2ed70acd5a9703ef79257c3d6787ab",
+        "9b320128f968e209621166377ebb04680cb9ca87df9ecf530687b7d91e4a5cfa"
+      ]
+    }
+  ]
+}

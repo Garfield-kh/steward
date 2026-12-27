@@ -185,3 +185,46 @@ def test_release_matches_physx_after_loss_of_finger_contact(name, fall, rest):
         assert heights[-1] == pytest.approx(rest, abs=.0001)
     finally:
         world.close()
+
+
+def test_finger_shaft_clears_neighboring_block(record_property):
+    """Replay up to the first shaft crossing, retaining the incoming velocities and contact history."""
+    source = os.getenv("STEWARD_TEST_HYBRID")
+    if not source:
+        pytest.skip("set STEWARD_TEST_HYBRID to the directory containing trace117.npz")
+
+    from audit_stacking import sampled_finger_depth_mm
+    from npu_dynamics import NpuWorld
+    from check_dynamics import action_dict, sample
+    from physx_stack import StackScene
+    from port import Rig, layout_file
+    from replay_hybrid import read_record
+
+    actions, _, _ = read_record(Path(source)/"trace117.npz", 1)
+    assets = Path(os.environ["ROBODOJO_ASSETS"])
+    rig = Rig("robodojo-arx-x5")
+    path = layout_file(assets, "stack_blocks", 0, 1)
+
+    class Replay(StackScene):
+        def body_frames(self):
+            return self.world.frames()
+
+    scene = Replay(rig.profile, assets, "stack_blocks", path, NpuWorld, lambda *args: None)
+    try:
+        half = np.asarray(scene.world.boxes).reshape(4, 6)[1:, 3:]
+        samples = []
+        touched = False
+        for row in actions[:38]:
+            scene.step(action_dict(row))
+            touched |= ["R_link7", "block_1"] in scene.world.contacts()
+            samples.append(sample(scene))
+
+        assert scene.world.host[0] == 380
+        assert touched, "The right finger never contacted the neighboring block"
+        joints = np.stack([s["joints"] for s in samples])
+        blocks = np.stack([s["blocks"] for s in samples])
+        peak = sampled_finger_depth_mm(joints, blocks, assets, rig, half)
+        record_property("peak_finger_depth_mm", peak)
+        assert peak <= .15, f"X5 finger entered a cube by {peak:.6f} mm in the first 38 controls"
+    finally:
+        scene.close()

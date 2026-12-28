@@ -3,6 +3,7 @@ from itertools import permutations
 
 import numpy as np
 
+from dojo_conveyor import SURFACE_SPEED
 from dojo_geometry import OPS, TOOLS, quat
 
 norm = np.linalg.norm
@@ -41,6 +42,8 @@ class Goal:
         self.hit_z = None
         self.previous = set()
         self.turn = 0
+        self.belt_speed = SURFACE_SPEED
+        self.reset_heights = {}
         self.swaps = []
         if task == "swap_blocks":
             mats = self.labels("mat")
@@ -72,8 +75,13 @@ class Goal:
     def local(self, point, k):
         return self.r(k).T @ (point-self.center(k))
 
+    def record_heights(self, data):
+        """Use post-settling heights for lifts without rewriting the authored layout."""
+        self.reset_heights = {k: float(data.body(k).xpos[2]) for k in self.items
+                              if k not in {"conveyor", "photo"}}
+
     def raised(self, k):
-        return self.p(k)[2]-self.items[k].position[2]
+        return self.p(k)[2] - self.reset_heights.get(k, self.items[k].position[2])
 
     def inside(self, k, bin_name):
         delta = self.local(self.center(k), bin_name)
@@ -110,7 +118,7 @@ class Goal:
         if "conveyor" in self.task:
             belt = self.data.joint("belt")
             belt.qpos[0] = 0.
-            belt.qvel[0] = .115
+            belt.qvel[0] = self.belt_speed
         if self.task == "make_kong" and cpu.steps == 20 and not self.turn:
             self.move_support(f"mahjong{self.discard+5}_0", [0, -.045, .786], np.eye(3))
             self.turn = 1
@@ -228,10 +236,11 @@ class Goal:
     def evaluate(self):
         p, r, c = self.p, self.r, self.center
         task = self.task
-        if task in {"general_pickup", "match_and_pick_from_conveyor"}:
-            target = "target" if task == "general_pickup" else "target1"
-            return self.raised(target) > .1 and all(self.raised(k) < .05 for k in self.items
-                                                  if k not in {target, "conveyor"})
+        if task == "match_and_pick_from_conveyor":
+            self.invalid |= any(self.raised(k) > .05 for k in self.reset_heights if k != "target1")
+            return not self.invalid and self.raised("target1") > .1
+        if task == "general_pickup":
+            return self.raised("target") > .1 and all(self.raised(k) < .05 for k in self.items if k != "target")
         if task == "pick_from_conveyor_by_image":
             self.invalid |= self.raised("target") > .06 and self.raised("basket") < .08
             return (self.raised("basket") >= .08 and self.raised("target") >= .08 and r("basket")[2, 2] > .95

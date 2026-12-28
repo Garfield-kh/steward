@@ -6,18 +6,12 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
 
 def vector(values):
     return " ".join(map(str, values))
-
-
-PALETTE = {
-    1: ("blue", ".12 .24 .92 1"), 2: ("green", ".08 .68 .16 1"),
-    3: ("red", ".88 .09 .08 1"), 7: ("yellow", ".99 .90 .08 1"),
-    8: ("orange", "1 .42 .03 1"), 9: ("cyan", ".06 .90 .96 1"),
-}
 
 
 def scene(profile, assets, layout, ordered, task=None):
@@ -32,6 +26,14 @@ def scene(profile, assets, layout, ordered, task=None):
         table = layout["Table"]
         ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
                       pos=vector(table["default_pos"]), quat=vector(table["default_ori"]), rgba=".55 .42 .29 1")
+    else:
+        ground = layout["Ground"]
+        center = np.array(ground["default_pos"], dtype=float)
+        # The Z-up USD floor scales its translation along with the cube.
+        half = .5 * ground["thickness"]
+        center[2] = half * (1 + center[2] - half)
+        ET.SubElement(world, "geom", name="ground", type="plane", pos=vector(center), size="4 4 .1",
+                      rgba=".55 .42 .29 1")
     bodies = {None: world}
     arm = profile["arms"][0]
     for link in profile["links"]:
@@ -127,9 +129,9 @@ class Cpu:
     success = False
     steps = 0
 
-    def __init__(self, profile, assets, task, layout):
+    def __init__(self, profile, assets, task, layout, *, defer_conveyor=False):
         self.ordered = task == "stack_blocks_by_language"
-        from dojo_tasks import CONFIGS
+        from dojo_tasks import CONFIGS, language_stack
         if task not in CONFIGS:
             raise ValueError(f"Unknown CPU task {task}")
         saved = json.loads(layout.read_bytes())
@@ -142,9 +144,7 @@ class Cpu:
             self.model, (items, self.limit, self.instruction) = scene(profile, assets, saved, False, base)
             self.goal = Goal(base, items)
         if self.ordered:
-            self.limit = 400
-            self.instruction = ("Stack the blocks from bottom to top in this order, " + ", ".join(colors)
-                                + ". Release the stack and return both arms to their initial poses.")
+            self.limit, self.instruction = language_stack(colors)
         self.data = mj.MjData(self.model)
         self.arm = profile["arms"][0]
         self.scale = profile["gripper"]["scale"]
@@ -152,6 +152,10 @@ class Cpu:
         for name, value in self.arm["home"].items():
             self.data.joint(name).qpos[0] = self.data.actuator(name).ctrl[0] = value
         mj.mj_forward(self.model, self.data)
+        if not defer_conveyor and self.goal and "conveyor" in self.goal.items:
+            from dojo_conveyor import settle
+            settle(self.model, self.data, self.goal.belt_speed, lambda: mj.mj_step(self.model, self.data))
+            self.goal.record_heights(self.data)
         self.home = {s: self.flange(s) for s in "LR"}
 
     def flange(self, side):
@@ -175,6 +179,12 @@ class Cpu:
     def capture(self, name, spec):
         return render(self.model, self.data, spec, self.camera(name))
 
+    def physics_tick(self):
+        mj.mj_step(self.model, self.data)
+
+    def refresh(self):
+        mj.mj_forward(self.model, self.data)
+
     def step(self, action):
         target = self.data.ctrl.copy()
         for side, tag in zip("LR", ("left","right")):
@@ -189,10 +199,10 @@ class Cpu:
             self.data.ctrl[:] = start + (target - start) * min(1, tick / 8)
             if self.goal:
                 self.goal.drive(self)
-            mj.mj_step(self.model, self.data)
+            self.physics_tick()
             if self.goal:
                 self.goal.observe(self)
-        mj.mj_forward(self.model, self.data)
+        self.refresh()
         self.steps += 1
         if self.goal:
             if not np.isfinite(self.data.qpos).all() or abs(self.data.time - self.steps*.04) > .001:

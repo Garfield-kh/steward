@@ -1,0 +1,5 @@
+episode,default_steps,compressed_steps,default_goal,compressed_goal,near_hands,default_tip_mae_mm,compressed_tip_mae_mm,compressed_self_pairs,compressed_stl_pairs,compressed_hull_pairs
+35,291,291,True,True,50,4.6349051,0.1041018,253,0,0
+36,500,305,False,True,60,6.7662337,0.2708665,118,0,0
+37,437,437,False,False,49,6.1476631,0.5798813,2812,0,69
+154,302,302,False,True,54,6.133816,0.3247754,860,0,0

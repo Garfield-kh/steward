@@ -8,8 +8,8 @@
 |---|---|---|
 | `cpu`（默认） | 42 个仿真任务和 12 个 `_random` 变体 | 用 MuJoCo 计算物理和 CPU 射线交点，读取双臂 X5 网格及官方布局。控制器、碰撞体、光照和表面材质是近似实现，用颜色区分纹理块。 |
 | `cpu-usd` | 全部 54 个 CPU 配置 | MuJoCo 动力学，使用 OpenUSD 网格和纹理生成 CPU RGB-D 观测。 |
-| `physx`、`isaac-cpu` | `stack_blocks` | 独立 PhysX CPU 动力学配合 X5 摄影棚光照，可直接运行或通过修改后的 SimulationApp 启动。 |
-| `isaac-npu` | `stack_blocks` | 单卡运行 AscendC 双臂动力学和三路 T2 RGB-D 渲染。查看构建步骤和实测报告（[英文](ISAAC-NPU.md)、[中文](ISAAC-NPU.zh.md)）。 |
+| `physx`、`isaac-cpu` | `stack_blocks`、`stack_blocks_by_language` | 独立 PhysX CPU 动力学配合 X5 摄影棚光照，可直接运行或通过修改后的 SimulationApp 启动。 |
+| `isaac-npu` | 42 个任务和 12 个随机变体 | 三个场景使用专用 X5 求解器，51 个使用混合求解器。两条路径都在昇腾上用 T2 渲染 RGB-D。查看构建步骤、覆盖范围和限制（[英文](ISAAC-NPU.md)、[中文](ISAAC-NPU.zh.md)）。 |
 | `isaac`（实验性） | 上游安装中带双臂 X5 布局的任务 | 调用原生任务动作和奖励函数，需要已安装的 Isaac Sim 与 RTX 硬件。尚未在该硬件上实测。 |
 
 ## 启动 CPU 场景
@@ -71,7 +71,7 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo --bench-
 
 ### PhysX 堆叠试验
 
-两个 PhysX 后端都读取 X5 表面材质、相机外壳和支架。请保留完整的 `material_0122` 目录，包括 MDL、基色、法线和 ORM 贴图。渲染器通过 HDR 环境反射、接触阴影和边缘平滑近似摄影棚光照。深度取自 RGB 滤波前的可见几何。54 个配置的图册使用 `cpu-usd`。
+两个 PhysX 后端都读取 X5 表面材质、相机外壳和支架。请保留完整的 `material_0122` 目录，包括 MDL、基色、法线和 ORM 贴图。使用 Fineline 地面的布局还需要完整的 `material_0564` 目录。渲染器通过 HDR 环境反射、接触阴影和边缘平滑近似摄影棚光照。深度取自 RGB 滤波前的可见几何。54 个配置的图册使用 `cpu-usd`。
 
 用 CMake 编译独立的 PhysX SDK 后可选择 `--bench-set backend=physx`。如需 `--bench-set backend=isaac-cpu`，在隔离目录对 [Isaac Sim 5.1 源码](https://github.com/isaac-sim/IsaacSim/tree/v5.1.0) 应用随附补丁。修改后的 SimulationApp 通过自定义生命周期运行 CPU 场景，这条路径未使用原生 Kit、RTX 或 Isaac Lab。各组件遵循各自的上游许可。
 
@@ -102,6 +102,8 @@ python -m pytest -q "$port/test_physx.py" --basetemp="$(mktemp -d "$build/stack-
 运行 `python benchmarks/robot_ports/robodojo/dojo_tasks.py` 查看 54 个区分大小写的配置名及动作步数上限。通过 `--bench-set task=...`、`--bench-set seed=...` 和 `--bench-set layout=...` 选择已有布局。随机变体会加载存档中的场景和干扰物。此处不含真机任务。
 
 两个原始堆叠场景沿用 V0 的几何和判定。其余 52 个配置使用存档位姿、元数据包围盒、组合碰撞体和分任务开发判定。简化形状和颜色代替 USD 网格和纹理，颜色提示可能降低识别难度。数字块、按钮、插杆、插槽、托盘、铰链和传送带支持交互。拧螺母检查套入后的旋转，不模拟螺纹。液体用小球近似，衣物用铰接面板近似。模仿排序、麻将和井字棋通过脚本移动物体来模拟辅助臂，图片提示使用目标缩小模型。这些差异会影响难度和完成判定。
+
+两个传送带任务在 `cpu`、`cpu-usd` 和 `isaac-npu` 上均先预热 320 步，再以稳定后的高度为基准计算抬升量。匹配任务中，误抬非目标物体超过 5 厘米后，即使放下也判本次尝试无效。驱动模式、回放结果和适用范围见昇腾验证（[英文](ISAAC-NPU.md)、[中文](ISAAC-NPU.zh.md)）。
 
 资产测试对每个配置选一个布局，推进 25 个动作，检查编码器位移并读取三路 RGB-D。测试仅验证启动和动作链路，不能据此推算策略成功率或确认每个任务都能完成。上文 V0 报告只覆盖原始两个堆叠任务。
 

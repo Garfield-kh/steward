@@ -97,6 +97,22 @@ class ProjectReplayTest(unittest.TestCase):
                 self.build.build(self.output, self.root)
             run.assert_not_called()
 
+    def test_shared_edges_only_modify_two_verified_headers_in_the_build_copy(self):
+        with patch.object(sys, "path", [str(t2_source_dir()), *sys.path]):
+            from proxy2real_render.custom_op.shared_edges import configure_shared_edges
+
+        self.p.snapshot(self.output)
+        hashes = configure_shared_edges(self.output)
+        self.assertEqual(set(hashes), {"robocasa_batch_raster_tiles_linear_vec.h",
+                                       "robocasa_batch_emit_row_spans_vec.h"})
+        for name, digest in hashes.items():
+            path = Path("op_kernel") / name
+            self.assertNotEqual(self.p._sha(self.source / path), digest)
+            self.assertEqual(self.p._sha(self.output / path), digest)
+        self.assert_matches_checkout(self.source)
+        with self.assertRaisesRegex(ValueError, "Unexpected T2 header"):
+            configure_shared_edges(self.output)
+
     def test_build_record_requires_all_kernels(self):
         unit = "ascend910b"
         self.p.snapshot(self.output / "project")
@@ -113,6 +129,10 @@ class ProjectReplayTest(unittest.TestCase):
         self.build._record_build(self.output, self.root, unit)
         record = json.loads((self.output / "build_record.json").read_text())
         self.assertEqual(len(record["kernel_sha256"]), 22)
+        self.assertNotIn("shared_edge_sha256", record)
+        self.build._record_build(self.output, self.root, unit, edge_headers={"a.h": "digest"})
+        record = json.loads((self.output / "build_record.json").read_text())
+        self.assertEqual(record["shared_edge_sha256"], {"a.h": "digest"})
         pbr.unlink()
         with self.assertRaisesRegex(RuntimeError, "sapien_batch_pbr_shade"):
             self.build._record_build(self.output, self.root, unit)

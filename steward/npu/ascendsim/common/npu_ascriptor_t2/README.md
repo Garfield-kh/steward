@@ -7,4 +7,6 @@ NPU renderer for unlit textured clay (AscendC kernels generated from the Ascript
 1. Build the custom operators: `bash compile.sh` (runs `python -m proxy2real_render.custom_op.build --cann-path ... --output build`; the built vendor package is not part of the repository).
 2. Run: `PYTHONPATH=src_tree/src python -m proxy2real_render.cli ...`, or `bash run_speed_npua.sh` for all benchmarks (`benchmarks.json` lists the keys).
 
+For the [RoboDojo X5 build](../../../../benchmarks/robot_ports/robodojo/ISAAC-NPU.md), pass `--shared-edges` to `proxy2real_render.custom_op.build` in a fresh output directory. This changes the row and raster kernels for the vendor package built there. The default retains the original Ascriptor output. `build_record.json` records both derived headers under `shared_edge_sha256` when enabled.
+
 Environment: Python 3.11, CANN 8.5.2, torch-npu 2.10; see `../../ENVIRONMENT_NPU.md`. Path variables: `../../PATHS.md`.

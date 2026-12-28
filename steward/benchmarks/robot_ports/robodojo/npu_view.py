@@ -7,8 +7,41 @@ import numpy as np
 import torch
 
 from physx_light import Lighting, read_room
+from physx_stack import matrix, stage_for
 from physx_view import table_mesh
-from npu_surface import StudioShader
+from npu_surface import StudioShader, rectangle
+
+
+def room_lights(assets, config):
+    """Compose the authored USD transforms and layout scale for the X5 room emitters."""
+    from pxr import UsdGeom, UsdLux
+
+    if config["default"] == "Simple_Room_nolight":
+        return []
+    stage = stage_for(assets / "Room" / config["default"] / "base0.usd")
+    room = matrix(config["default_pos"] + config["default_rot"]) @ np.diag([*config["scale"], 1.])
+    cache = UsdGeom.XformCache()
+    result = []
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdLux.RectLight) or UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
+            continue
+        lamp = UsdLux.RectLight(prim)
+        intensity = lamp.GetIntensityAttr().Get() * 2. ** lamp.GetExposureAttr().Get()
+        if intensity <= 0:
+            continue
+        color = np.asarray(lamp.GetColorAttr().Get(), dtype=float)
+        if lamp.GetEnableColorTemperatureAttr().Get():
+            color *= np.asarray(UsdLux.BlackbodyTemperatureAsRgb(lamp.GetColorTemperatureAttr().Get()))
+        world = room @ np.asarray(cache.GetLocalToWorldTransform(prim)).T
+        result.append(rectangle(world, lamp.GetWidthAttr().Get(), lamp.GetHeightAttr().Get(),
+                                color * intensity, lamp.GetNormalizeAttr().Get(),
+                                lamp.GetDiffuseAttr().Get(), lamp.GetSpecularAttr().Get()))
+    return result
+
+
+def optical_mm(depth):
+    """Truncate positive optical-axis metres to integer millimetres, saturating at 65535."""
+    return torch.where(depth > 0, (depth * 1000).clamp_max(65535), 0.).to(torch.int32)
 
 
 def mirror_camera(camera, table, height):
@@ -60,22 +93,32 @@ def make_renderer(meshes):
 class NpuView:
     """Own T2 resources on one Ascend stream. Inputs use world-from-optical transforms."""
 
-    def __init__(self, meshes, assets, layout, device):
+    def __init__(self, meshes, assets, layout, device, *, studio=True):
         self.device = torch.device(device)
-        if self.device != torch.device("npu:0"):
+        if self.device.type != "npu" or self.device.index != 0:
             raise ValueError("T2 requires logical npu:0. Pin the physical card with ASCEND_RT_VISIBLE_DEVICES")
+        self.studio = studio
         self.meshes = dict(meshes)
         self.table_id = len(meshes)
-        self.meshes["table"] = table_mesh(layout["Table"], assets)
-        self.meshes.update(read_room(assets, layout, material_inputs=True))
-        self.table_height = layout["Table"]["scale"][2] / 2
+        if layout.get("Table"):
+            self.meshes["table"] = table_mesh(layout["Table"], assets)
+            self.table_height = layout["Table"]["scale"][2] / 2
         self.light = Lighting(assets, layout)
-        self.light.sun[0] *= -1
+        self.light.rectangles = [] if studio else room_lights(assets, layout["Room"])
+        # The eight-channel Fineline material belongs to the studio pass.
+        room = layout if studio else dict(layout, Ground={})
+        self.meshes.update(read_room(assets, room, material_inputs=studio or bool(self.light.rectangles)))
+        if studio or self.light.rectangles:
+            self.light.sun[0] *= -1
+        if self.light.rectangles:
+            self.light.sky = self.light.sky[:, ::-1].copy()
+            self.light.glossy = self.light.glossy[:, ::-1].copy()
+            self.light.diffuse = self.light.diffuse[:, ::-1].copy()
         self.frames_rendered = self.shadow_passes = self.reflection_passes = 0
         self.previous = None
         self.renderer = make_renderer(self.meshes)
         try:
-            self.shader = StudioShader(self.meshes, assets, layout, self.light, self.device)
+            self.shader = StudioShader(self.meshes, assets, layout, self.light, self.device, studio=studio)
         except BaseException:
             self.renderer.close()
             raise
@@ -84,7 +127,7 @@ class NpuView:
         from proxy2real_render.scene import CameraView, Frame
         view = CameraView("x5", lens, camera, h, w)
         if shadow or mirror:
-            # Keep only the robot, blocks and stand in the shadow and reflected views.
+            # Exclude the room and optional table from shadow and reflected views.
             poses = poses.copy()
             poses[self.table_id:, :3, 3] = camera[:3, 3] - 100 * camera[:3, 2]
         batch = self.renderer.prepare_views(Frame(self.frames_rendered, poses, (view,)))
@@ -101,9 +144,11 @@ class NpuView:
 
     def _shadows(self, poses):
         size = 768
-        contact = poses[self.table_id].copy()
-        contact[:3, 3] += contact[:3, 2] * (self.table_height - 4.)
-        underside, _, _ = self._project(contact, poses, (1536., 1536., 384., 384.), size, size, shadow=True)
+        underside = None
+        if self.studio or (self.light.rectangles and "table" in self.meshes):
+            contact = poses[self.table_id].copy()
+            contact[:3, 3] += contact[:3, 2] * (self.table_height - 4.)
+            underside, _, _ = self._project(contact, poses, (1536., 1536., 384., 384.), size, size, shadow=True)
         sun = self.light.sun
         right = np.cross(sun, [0., 1., 0.])
         right /= np.linalg.norm(right)
@@ -126,14 +171,17 @@ class NpuView:
         k = spec["K"]
         lens = k[0, 0], k[1, 1], k[0, 2], k[1, 2]
         h, w = spec["height"], spec["width"]
-        reflected = mirror_camera(camera, poses[self.table_id], self.table_height)
-        mirrored_lens = (lens[0], lens[1], w - lens[2], lens[3])
-        bounce, _, _ = self._project(reflected, poses, mirrored_lens, h, w, mirror=True)
-        self.reflection_passes += 1
-        mirrored = self.shader.mirror(bounce.flip(1))
+        mirrored = None
+        if self.studio:
+            reflected = mirror_camera(camera, poses[self.table_id], self.table_height)
+            mirrored_lens = (lens[0], lens[1], w - lens[2], lens[3])
+            bounce, _, _ = self._project(reflected, poses, mirrored_lens, h, w, mirror=True)
+            self.reflection_passes += 1
+            mirrored = self.shader.mirror(bounce.flip(1))
         depth, ids, batch = self._project(camera, poses, lens, h, w)
         rgb = self.shader.shade(depth, ids, batch, mirrored)
-        mm = torch.where((depth > 0) & (depth < 65.535), (depth * 1000).round(), 0.).to(torch.int32)
+        # Match the recorded distance_to_image_plane conversion. Invalid rays stay at zero.
+        mm = optical_mm(depth)
         if rgb.device != self.device or mm.device != self.device:
             raise RuntimeError("Expected RGB-D output on the selected NPU")
         result = rgb.cpu().numpy(), mm.cpu().numpy().astype(np.uint16)
@@ -142,8 +190,10 @@ class NpuView:
 
     def evidence(self):
         """Count successful readbacks and device passes, excluding T2 capacity retries."""
-        return dict(device=str(self.device), raster="ascendc-t2", shading="torch_npu-studio",
+        return dict(device=str(self.device), raster="ascendc-t2", shading="torch_npu-studio" if self.studio else "torch_npu-usd",
+                    rect_lights=len(self.light.rectangles),
                     triangles=sum(len(m.faces) for m in self.meshes.values()),
+                    overhead_irradiance=self.shader.overhead_irradiance,
                     frames=self.frames_rendered, shadow_passes=self.shadow_passes,
                     reflection_passes=self.reflection_passes)
 

@@ -17,7 +17,7 @@ class Entries(NamedTuple):
     width: torch.Tensor          # [E, 4], zero for inactive rows
 
 
-def build_entries(slots, camera):
+def build_entries(slots, camera, *, shared_edges=False):
     """Prune projected bounding boxes into bands of four conservative row spans."""
     x, y, w, h = slots.bounds.unbind(dim=1)
     slot, band = _expand((h + ROWS_PER_ENTRY - 1) // ROWS_PER_ENTRY)
@@ -31,7 +31,8 @@ def build_entries(slots, camera):
     area = slots.area[slot]
     sign = torch.where(area > 0, 1.0, -1.0)[:, None]
     extent = slots.screen[slot].abs().amax(dim=(1, 2)) + max(camera.width, camera.height) + 2.0
-    margin = 1e-10 * (area.abs() + extent * extent)
+    scale = torch.finfo(torch.float32).eps if shared_edges else 1e-10
+    margin = scale * (area.abs() + extent * extent)
     tight = (area.abs() > 0) & (margin < 1e30)
 
     slope = sign * (v1 - v2)

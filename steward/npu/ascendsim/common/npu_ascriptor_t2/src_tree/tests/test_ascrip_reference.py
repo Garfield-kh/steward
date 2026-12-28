@@ -34,6 +34,47 @@ class ReferenceTest(unittest.TestCase):
     def setUp(self):
         self.camera = Camera((1.0, 1.0, 0.0, 0.0), 11, 11, 1.0)
 
+    def test_shared_diagonal_keeps_a_hit_across_fp32_rounding(self):
+        # Two projected wall triangles. Only the pixel on the common edge is binned.
+        camera = Camera(self.camera.intrinsics, 640, 480, 1.)
+        corners = torch.tensor([[613.65967, 132.58224], [113.49846, 132.78633],
+                                [25.21225, -206.17767], [738.9175, -206.32343]])
+        faces = torch.tensor([[0, 1, 2], [0, 2, 3]])
+        z = torch.tensor([2.716906, 2.716089, 1.9032787, 1.9040959])[faces]
+        for coordinates in ([], [0, 1], [1, 5]):
+            with self.subTest(coordinates=coordinates):
+                uv = corners.clone()
+                for i in coordinates:
+                    v = uv.flatten()[i]
+                    v.copy_(torch.nextafter(v, torch.tensor(-torch.inf)))
+                screen = uv[faces]
+                a, b, c = screen.unbind(1)
+                area = (b[:, 0]-a[:, 0])*(c[:, 1]-a[:, 1]) - (b[:, 1]-a[:, 1])*(c[:, 0]-a[:, 0])
+                slots = Slots(screen, z, area, area.reciprocal(), torch.arange(2, dtype=torch.int32),
+                              torch.tensor([[481, 56, 1, 1]] * 2, dtype=torch.int32))
+                legacy = bin_tiles(build_entries(slots, camera), camera)
+                if not coordinates:
+                    _, prior = raster_tiles(slots, legacy, camera)
+                    self.assertEqual(prior[56, 481].item(), NO_TRIANGLE)
+                jobs = bin_tiles(build_entries(slots, camera, shared_edges=True), camera)
+                depth, owner = raster_tiles(slots, jobs, camera, shared_edges=True)
+                self.assertEqual((owner != NO_TRIANGLE).sum().item(), 1)
+                self.assertIn(owner[56, 481].item(), (0, 1))
+                self.assertAlmostEqual(depth[56, 481].int().view(torch.float32).item(), 2.478907, places=5)
+
+    def test_thin_triangle_keeps_its_edge_depth_when_weights_sum_above_one(self):
+        camera = Camera(self.camera.intrinsics, 640, 480, 1.)
+        screen = torch.tensor([[[83., 89.], [558., 392.], [483.43994140625, 344.4385681152344]]])
+        # At the midpoint of AB the two rounded weights are both 0.625.
+        # A residual of -0.25 at the near vertex would invert the depth.
+        area = torch.tensor([.015625])
+        slots = Slots(screen, torch.tensor([[2.5, 2.5, .05]]), area, area.reciprocal(),
+                      torch.tensor([0], dtype=torch.int32), torch.tensor([[320, 240, 1, 1]], dtype=torch.int32))
+        jobs = bin_tiles(build_entries(slots, camera, shared_edges=True), camera)
+        depth, owner = raster_tiles(slots, jobs, camera, shared_edges=True)
+        self.assertEqual(owner[240, 320].item(), 0)
+        self.assertEqual(depth[240, 320].int().view(torch.float32).item(), 2.5)
+
     def test_chunk_cull_keeps_mixed_entities(self):
         centers = torch.tensor([[0.0, 0.0, 0.25], [1.0, 1.0, 2.0], [100.0, 1.0, 2.0]])
         radii = torch.full((3,), 0.1)

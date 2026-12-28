@@ -1,7 +1,8 @@
-"""Capture initial CPU RGB-D views with separate scene loading and rendering times."""
+"""Capture initial CPU or Ascend RGB-D views with separate scene loading and rendering times."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import csv
+import hashlib
 from functools import partial
 from multiprocessing import get_context
 import json
@@ -13,23 +14,40 @@ import numpy as np
 
 from dojo_tasks import CONFIGS
 from port import Rig, Port, layout_file
-from usd_scene import UsdCpu
 
 
 def rgb_file(task, camera):
     return task + ("" if camera == "cam_head" else "_"+camera) + ".png"
 
 
-def preview(assets, task, out, wrists):
+def preview(assets, task, out, wrists, *, backend_name="cpu-usd"):
     rig = Rig("robodojo-arx-x5")
     path = layout_file(assets, task, 0, 0)
     start = time.perf_counter()
-    backend = UsdCpu(rig.profile, assets, task, path)
-    folder = out / task
-    folder.mkdir(parents=True, exist_ok=True)
-    port = Port(backend, rig.profile, folder, task, 0, 0)
-    data = dict(load=time.perf_counter()-start, triangles=len(backend.view.faces), seconds={},
-                textured=sum(m.texture is not None for m in backend.view.meshes.values()))
+    if backend_name == "isaac-npu":
+        from isaac_npu import IsaacNpu
+        backend = IsaacNpu(rig.profile, assets, task, path)
+    else:
+        from usd_scene import UsdCpu
+        backend = UsdCpu(rig.profile, assets, task, path)
+    try:
+        folder = out / task
+        folder.mkdir(parents=True, exist_ok=True)
+        port = Port(backend, rig.profile, folder, task, 0, 0, hashlib.sha256(path.read_bytes()).hexdigest())
+        data = dict(load=time.perf_counter()-start, seconds={}, backend=backend_name)
+        if backend_name == "isaac-npu":
+            data["triangles"] = backend.evidence()["view"]["triangles"]
+        else:
+            data.update(triangles=len(backend.view.faces),
+                        textured=sum(m.texture is not None for m in backend.view.meshes.values()))
+        return capture(port, out, folder, task, wrists, data)
+    finally:
+        if backend_name == "isaac-npu":
+            backend.close()
+
+
+def capture(port, out, folder, task, wrists, data):
+    backend = port.backend
     for camera in port.camera_ids if wrists else ["cam_head"]:
         start = time.perf_counter()
         rgb, depth = port.frame(camera)
@@ -39,7 +57,16 @@ def preview(assets, task, out, wrists):
             raise RuntimeError(f"Invalid observation for {task}/{camera}")
         Image.fromarray(rgb).save(out / rgb_file(task, camera))
         Image.fromarray(depth).save(folder / (camera+"_mm.png"))
-    port.command({"joints": {"L_joint1": .01}})
+    before = backend.state()["L_joint1"]
+    port.command({"joints": {"L_joint1": before + .01}})
+    if data["backend"] == "isaac-npu":
+        evidence = backend.evidence()
+        moved = backend.state()["L_joint1"] - before
+        if (evidence["physics_steps"] != 10 or evidence["render_frames"] != len(data["seconds"])
+                or evidence["physics_device"] != "npu:0" or evidence["render_device"] != "npu:0"
+                or not np.isfinite(moved) or abs(moved) < 1.e-6):
+            raise RuntimeError(f"Missing X5 motion or NPU evidence for {task}")
+        data.update(evidence=evidence, left_joint_delta_rad=moved)
     data["steps"] = backend.steps
     (out / (task+".json")).write_text(json.dumps(data))
     print(task, data, flush=True)
@@ -48,12 +75,14 @@ def preview(assets, task, out, wrists):
 
 def write_gallery(out, tasks, records):
     cameras = {"cam_head": "Head", "cam_left_wrist": "Left wrist", "cam_right_wrist": "Right wrist"}
+    label = "Ascend" if records[0]["backend"] == "isaac-npu" else "CPU"
     page = ['<!doctype html><html lang="en"><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width,initial-scale=1">',
-            '<title>RoboDojo CPU views</title><style>body{background:#f5f4ef;color:#202825;'
+            f'<title>RoboDojo {label} views</title>'
+            '<style>body{background:#f5f4ef;color:#202825;'
             'font:16px system-ui;margin:3%}section{display:flex;flex-wrap:wrap;gap:1rem}'
             'figure{flex:1 1 300px;margin:0}img{width:100%;height:auto}h2{overflow-wrap:anywhere}'
-            'a{color:#046859}</style><h1>RoboDojo CPU views</h1>',
+            'a{color:#046859}</style>' f'<h1>RoboDojo {label} views</h1>',
             '<p>Seed 0 · Layout 0 · 640 × 480 · <a href="timings.csv">Timings</a></p>',
             '<p>Select a view for full resolution. Depth is in millimeters. '
             'The first view includes the shared shadow pass.</p>']
@@ -79,6 +108,7 @@ def write_gallery(out, tasks, records):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=[*CONFIGS, "all"])
+    parser.add_argument("--backend", choices=("cpu-usd", "isaac-npu"), default="cpu-usd")
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="New or empty gallery directory")
     parser.add_argument("--wrists", action="store_true")
@@ -86,11 +116,13 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.backend == "isaac-npu" and args.jobs != 1:
+        parser.error("Use one process per visible Ascend card")
     args.out.mkdir(parents=True, exist_ok=True)
     if any(args.out.iterdir()):
         parser.error("choose an empty --out directory to avoid overwriting previous renders")
     tasks = CONFIGS if args.task == "all" else [args.task]
-    render = partial(preview, args.assets, out=args.out, wrists=args.wrists)
+    render = partial(preview, args.assets, out=args.out, wrists=args.wrists, backend_name=args.backend)
     if args.jobs == 1:
         records = list(map(render, tasks))
     else:

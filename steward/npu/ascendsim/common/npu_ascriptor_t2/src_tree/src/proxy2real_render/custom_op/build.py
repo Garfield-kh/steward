@@ -47,7 +47,7 @@ def _configure_target(project, compute_unit):
         host.write_text(source.replace(token, f'AddConfig("{compute_unit}",'))
 
 
-def _record_build(output, cann_path, compute_unit):
+def _record_build(output, cann_path, compute_unit, *, edge_headers=None):
     """Record the portable source identity and target binaries without absolute build paths."""
     project = output / "project"
     vendor = output / "custom_op/vendors/customize"
@@ -69,17 +69,23 @@ def _record_build(output, cann_path, compute_unit):
         "compiler_version": next((s[8:] for s in lines if s.startswith("Version=")), None),
         "kernel_sha256": kernels,
     }
+    if edge_headers is not None:
+        record["shared_edge_sha256"] = edge_headers
     (output / "build_record.json").write_bytes((json.dumps(record, indent=2) + "\n").encode())
     return vendor
 
 
-def build(output, cann_path, *, compute_unit="ascend910b"):
+def build(output, cann_path, *, compute_unit="ascend910b", shared_edges=False):
     output = output.resolve()
     project = output / "project"
     install = output / "custom_op"
     if project.exists() or install.exists():
         raise ValueError(f"Choose a new build output directory: {output}")
     snapshot(project, source=_PROJECT)
+    edge_headers = None
+    if shared_edges:
+        from .shared_edges import configure_shared_edges
+        edge_headers = configure_shared_edges(project)
     _configure_target(project, compute_unit)
     # Generated build.sh otherwise overrides CMAKE_BUILD_PARALLEL_LEVEL with nproc.
     script = project / "build.sh"
@@ -107,7 +113,7 @@ def build(output, cann_path, *, compute_unit="ascend910b"):
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f"CANN build or install failed. See {log}") from exc
 
-    return _record_build(output, cann_path, compute_unit)
+    return _record_build(output, cann_path, compute_unit, edge_headers=edge_headers)
 
 
 def main():
@@ -115,10 +121,13 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--cann-path", default=os.environ.get("ASCEND_HOME_PATH"))
     parser.add_argument("--compute-unit", choices=("ascend910b", "ascend910_93"), default="ascend910b")
+    parser.add_argument("--shared-edges", action="store_true",
+                        help="Use conservative row spans and three direct edge tests for X5 geometry")
     args = parser.parse_args()
     if not args.cann_path:
         parser.error("Set ASCEND_HOME_PATH or pass --cann-path")
-    print(f"Installed vendor: {build(args.output, args.cann_path, compute_unit=args.compute_unit)}")
+    vendor = build(args.output, args.cann_path, compute_unit=args.compute_unit, shared_edges=args.shared_edges)
+    print(f"Installed vendor: {vendor}")
 
 
 if __name__ == "__main__":

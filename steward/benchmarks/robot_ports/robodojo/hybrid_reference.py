@@ -1,13 +1,13 @@
-"""Extract local stack_blocks records from the RoboDojo Hybrid dataset.
+"""Extract fixed X5 simulation traces from the RoboDojo Hybrid dataset.
 
 Source: https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes
-Use data/chunk-000/file-{episode}.parquet at REVISION. The recordings used a
-750-control horizon. Only layout 0 exceeded the local limit of 550. These
-third-party records lack GPU solver evidence.
+Use data/chunk-000/file-{episode:03d}.parquet at REVISION. Each task allowed
+200 extra controls beyond the local limit. The recordings lack GPU solver evidence.
 """
 
 import argparse
 import hashlib
+import json
 from io import BytesIO
 from pathlib import Path
 
@@ -15,18 +15,20 @@ import numpy as np
 
 
 REVISION = "5db2dcf5d8edd917cb9b1ed722e5a58da97751eb"
-# Standard layouts under arx_x5/0. Episode number, controls and release SHA-256.
-LAYOUTS = {
-    0: (116, 750, "66f1d1dc1fe2f1d70ce9d3566d40bc21b8fcb22562fcae92e8af439aed9703fa"),
-    1: (117, 247, "2de2f94bd1b3b175db6608ef526f1b4d25144dddc25f450185e7dc8f373b937e"),
-    2: (118, 428, "5511c1487035ff7e53e72235a338284ad6c2953dc12777e20929c82174d8e175"),
-    3: (211, 271, "67546486e73499d135d03039f2528fad01f2a1299a81cc87fa20dc242fd0397e"),
-}
+# Pinned case order follows the four layout indices in group 0.
+RECORDS = json.loads(Path(__file__).with_name("hybrid-records.json").read_bytes())
 
 
-def _extract(data, episode, n):
+def case(task, layout):
+    """Select a pinned release entry without accepting negative or boolean indices."""
+    if (task not in RECORDS or type(layout) is not int or not 0 <= layout < len(RECORDS[task])):
+        raise ValueError("Expected a supported X5 task and standard layout index from 0 to 3")
+    return RECORDS[task][layout]
+
+
+def _extract(data, episode, n, task_id):
     steps = np.arange(n+1)
-    if (not np.all(data["episode_index"] == episode) or not np.all(data["task_index"] == 38)
+    if (not np.all(data["episode_index"] == episode) or not np.all(data["task_index"] == task_id)
             or not np.array_equal(data["frame_index"], steps)
             or not np.array_equal(data["observation.control_step"], steps)
             or not np.array_equal(data["observation.physics_step"], steps*10)
@@ -52,32 +54,32 @@ def _extract(data, episode, n):
                 action_source=data["action.source"][:-1], decision_index=data["action.decision_index"][:-1])
 
 
-def load_hybrid(path, layout):
+def load_hybrid(path, layout, task="stack_blocks"):
     """Return 14-D controls and observations. Action k takes states[k] to states[k+1].
 
     Pi_05 uses six joint angles and one normalized opening per arm, left first.
     The two reported openings are commands, not measured finger positions.
     """
-    if type(layout) is not int or layout not in LAYOUTS:
-        raise ValueError("Expected a standard layout index from 0 to 3")
-    episode, n, digest = LAYOUTS[layout]
+    entry = case(task, layout)
+    episode = entry["episode"]
     raw = Path(path).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != digest:
+    if hashlib.sha256(raw).hexdigest() != entry["parquet"]:
         raise ValueError(f"SHA-256 mismatch for layout {layout}, episode {episode} at {REVISION}")
     import pyarrow.parquet as pq
 
     table = pq.read_table(BytesIO(raw), use_threads=False)
     return _extract({name: np.asarray(col.to_pylist()) for name, col in zip(table.column_names, table.columns)},
-                    episode, n)
+                    episode, entry["steps"], entry["task_id"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("parquet", type=Path)
-    parser.add_argument("--layout", type=int, choices=LAYOUTS, required=True)
+    parser.add_argument("--task", choices=RECORDS, default="stack_blocks")
+    parser.add_argument("--layout", type=int, choices=range(4), required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    record = load_hybrid(args.parquet, args.layout)
+    record = load_hybrid(args.parquet, args.layout, args.task)
     with args.out.open("xb") as stream:
         np.savez_compressed(stream, **record)
 

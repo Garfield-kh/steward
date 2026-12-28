@@ -8,8 +8,8 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 |---|---|---|
 | `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
 | `cpu-usd` | All 54 CPU configurations | MuJoCo dynamics with OpenUSD meshes, texture sampling and CPU RGB-D rendering. |
-| `physx`, `isaac-cpu` | `stack_blocks` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
-| `isaac-npu` | `stack_blocks` | AscendC X5 dynamics and three T2 RGB-D views on a single Ascend card. See the setup and measurements in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
+| `physx`, `isaac-cpu` | `stack_blocks`, `stack_blocks_by_language` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
+| `isaac-npu` | All 42 tasks and 12 random variants | Three dedicated X5 scenes and 51 hybrid configurations. T2 renders RGB-D on Ascend in both paths. See build steps, coverage and limits in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start
@@ -102,6 +102,8 @@ Each run has a fresh directory under `batches/benchmarks`. `smoke.json` reports 
 Run `python benchmarks/robot_ports/robodojo/dojo_tasks.py` to list the 54 case-sensitive names and action limits. Select an existing layout with `--bench-set task=...`, `--bench-set seed=...` and `--bench-set layout=...`. A random variant replays its saved layout, including distractors. These configurations exclude real-robot tasks.
 
 The two original stacking scenes retain the V0 geometry and checks. The other 52 configurations use saved poses, metadata bounds, compound collision shapes and task-specific development checks. Simplified shapes and colors replace USD meshes and textures. Colored cues can make identification easier. Digits, switches, pegs, slots, trays, hinges and moving belts are interactive. A screw turn checks rotation while seated without simulating threads. Beads approximate liquid, hinged panels approximate cloth and scripted object motion substitutes for the support arm in imitation, mahjong and tic-tac-toe. The photo uses a miniature target. These differences affect difficulty and which actions count as completion.
+
+On both conveyors, `cpu`, `cpu-usd` and `isaac-npu` settle objects for 320 ticks before measuring lift from their settled heights. In the matching task, lifting a distractor above 5 cm invalidates the attempt even if released. See the Ascend checks in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md) for drive modes, replay results and limitations.
 
 The asset tests exercise one layout per configuration, advance 25 actions, check encoder movement and read three RGB-D frames. They verify startup and motion only. They do not measure a policy's success rate or establish that every task is solvable. The linked V0 report covers only the original two stacking tasks.
 

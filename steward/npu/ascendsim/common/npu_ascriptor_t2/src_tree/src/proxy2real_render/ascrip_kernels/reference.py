@@ -23,16 +23,17 @@ class Image(NamedTuple):
 
 
 @torch.no_grad()
-def render(vertices, faces, vertex_entity, poses, world_from_camera, camera, materials, *, exempt=None):
+def render(vertices, faces, vertex_entity, poses, world_from_camera, camera, materials, *, exempt=None,
+           shared_edges=False):
     """Render finite FP32 geometry and registered MODE1 textures for a single view."""
     camera_vertices = transform_vertices(vertices, vertex_entity, poses, world_from_camera)
     centers, radii, owners = chunk_spheres(vertices, faces, vertex_entity)
     visible = cull_chunks(centers, radii, owners, poses, world_from_camera, camera)
     triangle_ids, = torch.nonzero(visible.repeat_interleave(CHUNK_SIZE)[:len(faces)], as_tuple=True)
     slots = clip_project(camera_vertices, faces, triangle_ids, camera, exempt)
-    entries = build_entries(slots, camera)
+    entries = build_entries(slots, camera, shared_edges=shared_edges)
     jobs = bin_tiles(entries, camera)
-    depth, triangle = raster_tiles(slots, jobs, camera)
+    depth, triangle = raster_tiles(slots, jobs, camera, shared_edges=shared_edges)
     shade = prepare_shading(camera_vertices, faces, triangle, camera, materials)
     mips = texture_lod(shade, materials)
     return Image(sample_mode1(shade, mips, materials, camera), triangle, depth)

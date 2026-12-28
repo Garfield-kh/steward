@@ -101,7 +101,9 @@ def test_scene_steps_and_renders_without_idle_success(scene, name, tmp_path):
     assert not any(record[k] for k in ("done", "official", "success", "development_success", "leaderboard_eligible"))
     if "conveyor" in name:
         k = "target" if "image" in name else "target1"
-        assert backend.data.body(k).xpos[0] - backend.goal.items[k].position[0] > .07
+        # The cargo has also travelled during the unrendered startup.
+        advance = backend.data.body(k).xpos[0] - backend.goal.items[k].position[0]
+        assert advance == pytest.approx(.228, abs=.015)
     assert len(port.capture()) == 3
     for rgb, depth in port.capture().values():
         assert rgb.shape == (*depth.shape, 3) and rgb.std() > 0

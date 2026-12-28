@@ -60,9 +60,38 @@ def link_hull(link):
     return [*center, radius, *vertices.ravel(), *(faces @ [1, 24, 24*24])]
 
 
+def pad_geometry(params):
+    """Extract the signed inner offsets and common X5 pad box in flange axes."""
+    fingers = np.reshape(params, (8, 37))[-2:]
+    center = fingers[:, :3] + fingers[:, 24:27]
+    half = fingers[:, 27:30]
+    inner = center[:, 1]*[1, -1] - half[:, 1]
+    if (not np.allclose(fingers[:, 3:12], np.eye(3).ravel(), atol=1.e-6)
+            or not np.all(fingers[:, 34] == 1) or not np.allclose(half[0], half[1], atol=1.e-6)
+            or not np.allclose(center[0, [0, 2]], center[1, [0, 2]], atol=1.e-6)
+            or np.min(half) <= 0 or np.min(inner) < 0):
+        raise ValueError("Expected matching X5 pads sliding along the two flange Y axes")
+    return [*inner, *center[:, [0, 2]].mean(axis=0), *half[0, [0, 2, 1]]]
+
+
+def _x5_kernel(library, garment, compress_table):
+    if compress_table and not garment:
+        raise ValueError("Table compression requires the X5 garment solver")
+    try:
+        if compress_table:
+            kernel = library.advance_x5_fold_table_v1
+        else:
+            kernel = library.advance_x5_fold_v4 if garment else library.advance_x5_v4
+    except AttributeError as exc:
+        raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
+    kernel.argtypes = [ctypes.c_void_p]*4 + ([ctypes.c_void_p]*3 + [ctypes.c_int] if garment else [])
+    kernel.restype = None
+    return kernel
+
+
 class NpuWorld:
     """Run exactly ten 4 ms substeps per call. Host reads serve USD, sensors and the evaluator."""
-    def __init__(self, device=0):
+    def __init__(self, device=0, *, garment=False, compress_table=False):
         import torch
         import torch_npu  # Registers the Ascend device and stream API.
 
@@ -72,15 +101,17 @@ class NpuWorld:
         if not lib:
             raise ValueError("Set STEWARD_NPU_DYNAMICS to the compiled x5_dynamics.asc library")
         path = Path(lib).resolve(strict=True)
+        if compress_table:
+            path = path.with_name("table_dynamics.so")
+            if not path.is_file():
+                raise FileNotFoundError("Rebuild the experimental X5 library with build_dynamics.sh")
         self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        try:
-            self.kernel = ctypes.CDLL(str(path)).advance_x5_v4
-        except AttributeError as exc:
-            raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
-        self.kernel.argtypes = [ctypes.c_void_p]*4
-        self.kernel.restype = None
+        self.compress_table = compress_table
+        self.kernel = _x5_kernel(ctypes.CDLL(str(path)), garment, compress_table)
         self.device = torch.device("npu:0")
         torch.npu.set_device(self.device)
+        self.trace = torch.zeros((4, 2, 16), device=self.device, dtype=torch.float32) if garment else None
+        self.cloth = None
         self.names = []
         self.boxes, self.masses, self.inertias = [], [], []
         self.host = np.zeros(416, np.float32)
@@ -108,6 +139,12 @@ class NpuWorld:
     def arm(self, prefix, links):
         import torch
 
+        if self.trace is not None and prefix == "L_" and self.names == ["table"]:
+            # Preserve the fixed kernel offsets for both arms. No cube bodies are active.
+            self.names.extend([None]*3)
+            self.boxes.extend([0.]*18)
+            self.masses.extend([0.]*3)
+            self.inertias.extend([0.]*3)
         if len(links) != 9 or (prefix, len(self.names)) not in (("L_", 4), ("R_", 13)):
             raise ValueError("Expected the two fixed X5 arms in left-right order")
         params = []
@@ -125,6 +162,9 @@ class NpuWorld:
         if prefix == "L_":
             self.hulls = [value for link in links for value in link_hull(link)]
             self.params = params
+            if self.trace is not None:
+                self.pads = pad_geometry(params)
+                self.finger_meshes = [link["hull"] for link in links[-2:]]
             return
         if params != self.params:
             raise ValueError("The two X5 arms must use the same mass properties and colliders")
@@ -143,10 +183,24 @@ class NpuWorld:
             raise ValueError("Expected sixteen finite drive targets")
         action = torch.from_numpy(values).to(self.device)
         args = (self.model, self.state, action)
-        if any(t is None or t.device != self.device or not t.is_contiguous() for t in args):
-            raise RuntimeError("Expected contiguous dynamics buffers on the active NPU")
+        if self.trace is not None:
+            if self.cloth is None:
+                raise RuntimeError("Missing X5 garment interaction buffers")
+            args += (self.trace, self.cloth.feedback, self.cloth.params)
+        if any(t is None or t.device != self.device or t.dtype != torch.float32 or not t.is_contiguous()
+               for t in args):
+            raise RuntimeError("Expected contiguous float32 dynamics buffers on the active NPU")
+        if self.trace is not None and self.compress_table != self.cloth.compress_table:
+            raise RuntimeError("X5 and garment table compression modes must match")
         stream = torch.npu.current_stream(self.device)
-        self.kernel(stream.npu_stream, *(t.data_ptr() for t in args))
+        pointers = [stream.npu_stream, *(t.data_ptr() for t in args)]
+        if self.trace is None:
+            self.kernel(*pointers)
+        else:
+            for tick in range(10):
+                self.kernel(*pointers, tick)
+                self.cloth.substep(self.trace[:3])
+            self.cloth.readback()
         updated = self.state.cpu().numpy()
         if updated[1] or updated[0] != self.host[0]+10 or not np.isfinite(updated).all():
             self.close()
@@ -156,6 +210,8 @@ class NpuWorld:
     def frames(self):
         result = {}
         for name, t in zip(self.names, self.transforms, strict=True):
+            if name is None:
+                continue
             transform = np.eye(4)
             transform[:3, 3] = t[0]
             transform[:3, :3] = t[1:].T
@@ -174,4 +230,4 @@ class NpuWorld:
         return sorted(sorted([self.names[a+1], self.names[b]]) for a, b in pairs)
 
     def close(self):
-        self.state = self.model = None
+        self.state = self.model = self.trace = self.cloth = None

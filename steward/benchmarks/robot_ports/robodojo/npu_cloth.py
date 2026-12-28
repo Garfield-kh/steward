@@ -1,0 +1,271 @@
+"""Topology and device buffers shared with the AscendC X5 garment solver."""
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+
+import numpy as np
+
+
+# Fixed buffer strides in cloth_dynamics.asc. Particle capacity also bounds AIV local storage.
+CAPACITY = 10560
+SPRINGS = 24
+SCRATCH = 48 + SPRINGS + 97 * 8
+SPLIT = 2
+DT = .004 / SPLIT
+
+
+def topology(vertices, faces):
+    """Weld duplicate USD seams, keeping only structural neighbours out of self-contact."""
+    points = np.asarray(vertices, dtype=np.float32)
+    faces = np.asarray(faces)
+    if (points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all()
+            or faces.ndim != 2 or faces.shape[1] != 3 or faces.dtype.kind not in "iu"
+            or not faces.size or faces.min() < 0 or faces.max() >= len(points)):
+        raise ValueError("Expected finite garment points and indexed triangles")
+    x, mapping = np.unique(points, axis=0, return_inverse=True)
+    mapping = mapping.ravel()
+    if len(x) > CAPACITY:
+        raise ValueError(f"Cloth has {len(x)} particles, maximum {CAPACITY}")
+    edges, bend = {}, []
+    incident = [[] for _ in x]
+    for i, j, k in mapping[faces]:
+        if i == j or j == k or k == i:
+            raise ValueError("Degenerate triangle after welding garment seams")
+        for a, b, opposite in ((i, j, k), (j, k, i), (k, i, j)):
+            incident[a].extend((b, opposite))
+            key = min(a, b), max(a, b)
+            if key in edges:
+                if edges[key] != opposite:
+                    bend.append((opposite, edges[key]))
+            else:
+                edges[key] = opposite
+    neighbours = [[] for _ in x]
+    model = np.zeros((len(x), 4 + 8 * SPRINGS), dtype=np.float32)
+    # Each vertex owns a third of every incident triangle in the unloaded shirt.
+    a, b, c = points[faces].transpose(1, 0, 2)
+    share = np.linalg.norm(np.cross(b-a, c-a), axis=1)/6
+    model[:, -1] = np.bincount(mapping[faces].ravel(), np.repeat(share, 3), minlength=len(x))
+    for col, pairs in enumerate((list(edges), bend)):
+        links = np.asarray(pairs, dtype=np.int32).reshape(-1, 2)
+        lengths = np.linalg.norm(x[links[:, 0]] - x[links[:, 1]], axis=1)
+        for (a, b), length in zip(links, lengths, strict=True):
+            neighbours[a].extend((b, length))
+            neighbours[b].extend((a, length))
+        for i, row in enumerate(neighbours):
+            model[i, col] = len(row) // 2
+    if model[:, 0].min() < 2 or model[:, 1].max() > SPRINGS:
+        raise ValueError("Isolated particle or unsupported garment spring count")
+    for i, row in enumerate(neighbours):
+        model[i, 2:2+len(row)] = row
+        start = 2 + 2*SPRINGS
+        if len(incident[i]) > 2*SPRINGS:
+            raise ValueError("Too many incident cloth triangles")
+        model[i, start] = len(incident[i])//2
+        model[i, start+1:start+1+len(incident[i])] = incident[i]
+    # Each incident face stores the three vertices opposite its oriented
+    # edges and the lower bound on its signed double area. A missing neighbour
+    # contributes zero because its opposite vertex coincides with the first.
+    a, b, c = mapping[faces].T
+    sides = np.concatenate([np.stack((a, b, c), 1), np.stack((b, c, a), 1), np.stack((c, a, b), 1)])
+    reverse = {(j, i): k for i, j, k in sides}
+    opp = np.array([reverse.get((i, j), i) for i, j, _ in sides]).reshape(3, -1)
+    ring = sum(np.cross(x[i]-x[j], x[k]-x[j])
+               for i, j, k in ((a,b,opp[0]), (b,c,opp[1]), (c,a,opp[2])))
+    ring /= np.maximum(np.linalg.norm(ring, axis=1, keepdims=True), 1.e-12)
+    # Preserve the magnitude of the initial fold projection. A concave seam must not
+    # permit an inverted triangle after the settled cloth has opened.
+    bound = np.minimum(3*share, np.abs((np.cross(x[b]-x[a], x[c]-x[a])*ring).sum(1)))
+    cursor = np.zeros(len(x), dtype=np.int32)
+    for (i,j,k), (u,v,w), limit in zip(mapping[faces], opp.T, bound, strict=True):
+        for vertex, first, second, third in ((i,u,v,w), (j,v,w,u), (k,w,u,v)):
+            start = 3+4*SPRINGS+4*cursor[vertex]
+            model[vertex,start:start+4] = first, second, third, limit
+            cursor[vertex] += 1
+    return x, mapping, model
+
+
+def finger_planes(meshes):
+    """Pack the two X5 collision hulls relative to their distal box centres."""
+    if meshes is None:
+        return np.zeros(1, dtype=np.float32)
+    from scipy.spatial import ConvexHull
+
+    result = np.zeros((2, 8 + 96*4), dtype=np.float32)
+    for row, vertices in zip(result, meshes, strict=True):
+        raw = np.asarray(vertices, dtype=float)
+        pad = raw[raw[:, 0] >= raw[:, 0].max()-.0151]
+        local = raw - (pad.max(axis=0)+pad.min(axis=0))*.5
+        hull = ConvexHull(local)
+        normals = np.unique(hull.equations[:, :3].astype(np.float32), axis=0)
+        if len(normals) > 96:
+            raise ValueError("Too many X5 hull planes")
+        support = (normals @ local.T).max(axis=1)
+        # Reject faces outside the large, flat gripping surfaces first.
+        order = np.argsort(support, kind="stable")
+        row[0] = len(normals)
+        row[1:4] = hull.min_bound
+        row[4:7] = hull.max_bound
+        row[8:8+4*len(normals)] = np.column_stack((normals, support))[order].ravel()
+    return result.ravel()
+
+
+def coefficients(layout, pads=None):
+    """Convert the X5 layout to SI units and mass-normalized XPBD compliance."""
+    record, = layout["Garment"]["Top_Long"]
+    config = record["physics"]
+    garment = config["garment_config"]
+    system = config["particle_system"]
+    material = config["particle_material"]
+    table = layout["Table"]
+    if (not garment["self_collision"] or not system["global_self_collision_enabled"]
+            or system["solver_position_iteration_count"] != 32
+            or not np.allclose(table["default_ori"], [1, 0, 0, 0])):
+        raise ValueError("Expected X5 cloth self-contact, 32 position iterations and a horizontal table")
+    mass = garment["particle_mass"]
+    floor = table["default_pos"][2] + table["scale"][2] / 2 + system["rest_offset"]
+    if garment["spring_damping"] < 0 or material["damping"] < 0:
+        raise ValueError("Expected nonnegative spring and particle damping")
+    damping = np.exp(-DT * material["damping"])
+    # Equal masses, distance springs across adjacent triangles for bending and shear.
+    force = 25.
+    diameter = 2 * system["solid_rest_offset"]
+    if pads is None:
+        # No active hand in the free-fall diagnostic.
+        pads = [0.] * 7
+        thickness_per_area = 0.
+    else:
+        if np.shape(pads) != (7,) or not np.isfinite(pads).all() or min(pads[4:]) <= 0:
+            raise ValueError("Expected seven X5 pad values with positive half-extents")
+        if not 0 < diameter < 2*system["rest_offset"] < .034:
+            raise ValueError("Expected solid rest offset below the wall rest offset and both below 17 mm")
+        # Count a single particle diameter of overhang at the edge of the pad.
+        area = (2*pads[4]+diameter)*(2*pads[5]+diameter)
+        thickness_per_area = diameter / area
+    values = np.array([
+        DT, material["gravity_scale"] * 9.81, floor, damping, system["max_velocity"],
+        material["friction"], 2 * system["solid_rest_offset"],
+        material["friction"] * material["particle_friction_scale"], force * DT**2 / mass / (32 // SPLIT),
+        mass / (garment["stretch_stiffness"] * DT**2), mass / (garment["bend_stiffness"] * DT**2),
+        1.95, .48, system["rest_offset"], thickness_per_area, *pads, garment["bend_stiffness"],
+        garment["spring_damping"] / (DT * garment["stretch_stiffness"]),
+        garment["spring_damping"] / (DT * garment["bend_stiffness"]),
+    ], dtype=np.float32)
+    if not np.isfinite(values).all() or min(values[[4, 6, 8, 9, 10, 13]]) <= 0:
+        raise ValueError("Invalid garment simulation parameters")
+    return values
+
+
+def _cloth_kernels(library, compress_table):
+    try:
+        regular = library.advance_cloth_v7
+        table = library.advance_cloth_table_v1 if compress_table else None
+    except AttributeError as exc:
+        raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
+    for kernel in (regular, table):
+        if kernel is not None:
+            kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3
+            kernel.restype = ctypes.c_int
+    return regular, table
+
+
+class NpuCloth:
+    """Keep positions, velocities, multipliers, spatial hash and attachments on the selected NPU."""
+
+    def __init__(self, mesh, layout, device, *, pads=None, hulls=None, compress_table=False):
+        import torch
+
+        lib = Path(os.environ["STEWARD_NPU_DYNAMICS"]).resolve().with_name("cloth.so")
+        if not lib.is_file():
+            raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
+        self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
+        self.kernel, self.table_kernel = _cloth_kernels(ctypes.CDLL(str(lib)), compress_table)
+        if compress_table and pads is None:
+            raise ValueError("Table compression requires X5 pad geometry")
+        self.compress_table = compress_table
+        self.device = device
+        x, self.mapping, model = topology(mesh.vertices, mesh.faces)
+        self.n = len(x)
+        self.stride = (self.n + 31) // 32 * 32
+        state = np.zeros(self.stride * 27, np.float32)
+        state[:3*self.n] = x.ravel()
+        self.data = torch.from_numpy(state).to(device)
+        self.scratch = torch.empty((self.stride, SCRATCH), dtype=torch.float32, device=device)
+        params = np.concatenate((coefficients(layout, pads), finger_planes(hulls)))
+        self.params = torch.from_numpy(params).to(device)
+        self.feedback = torch.zeros((40, 16), device=device, dtype=torch.float32)
+        self.model = torch.from_numpy(model).to(device)
+        self.counts = [0, 0]
+        self.steps = 0
+        self.vertices = x[self.mapping]
+
+    def advance(self, motion):
+        """Advance 40 ms using device-side flange transforms and unloaded pad coordinates."""
+        if motion.shape != (10*SPLIT+1, 2, 16):
+            raise ValueError("Expected a full X5 control interval, including its initial pose")
+        self._launch(motion, 10*SPLIT)
+        self.readback()
+
+    def substep(self, motion):
+        """Enqueue the two microsteps between consecutive rigid solves on the same stream."""
+        if motion.shape != (SPLIT+1, 2, 16):
+            raise ValueError("Expected initial, middle and final pad poses")
+        self._launch(motion, SPLIT)
+
+    def _launch(self, motion, ticks):
+        import torch
+
+        args = (self.data, self.params, self.model, self.scratch, motion, self.feedback)
+        if any(a is None or a.device != self.device or a.dtype != torch.float32 or not a.is_contiguous()
+               for a in args):
+            raise RuntimeError("Expected contiguous float32 cloth buffers on the active NPU")
+        stream = torch.npu.current_stream(self.device)
+        # Only the coupled two-microstep launch has height feedback from X5.
+        kernel = self.table_kernel if self.compress_table and ticks == SPLIT else self.kernel
+        status = kernel(stream.npu_stream, *(a.data_ptr() for a in args), self.n, ticks, 32//SPLIT)
+        if status:
+            self.close()
+            raise RuntimeError("Cloth kernel rejected buffer dimensions or iteration count")
+
+    def readback(self):
+        """Accept one control interval only after all cores have committed twenty microsteps."""
+        raw = self.data.cpu().numpy()
+        m = self.stride
+        status = raw[19*m:20*m]
+        feedback = self.feedback.cpu().numpy()
+        if not np.all(feedback[:, 2] == (self.steps+1)*10*SPLIT):
+            self.close()
+            raise RuntimeError(f"Incomplete X5 garment microsteps at interval {self.steps}, "
+                               f"observed {np.unique(feedback[:, 2]).tolist()}")
+        if not np.isfinite(raw).all() or status.any():
+            self.close()
+            raise RuntimeError(f"Unstable cloth or contact buffer overflow at step {self.steps}, "
+                               f"status [{status.min()}, {status.max()}]")
+        side = raw[12*m:16*m].reshape(m, 4)[:self.n, 3]
+        self.counts = [int(np.count_nonzero(side == i)) for i in (1, 2)]
+        if not np.array_equal(feedback[:, :2].sum(axis=0), self.counts):
+            self.close()
+            raise RuntimeError("Inconsistent garment attachment counts")
+        self.vertices = raw[:3*self.n].reshape(-1, 3)[self.mapping]
+        self.steps += 1
+
+    def settle(self):
+        """Drop the garment for 0.8 seconds with no active gripper."""
+        import torch
+
+        idle = torch.zeros((10*SPLIT+1, 2, 16), device=self.device, dtype=torch.float32)
+        idle[:, :, 12] = .044
+        for _ in range(20):
+            self.advance(idle)
+
+    def attachments(self):
+        return [[f"{side}_link6", "target"] for side, count in zip("LR", self.counts) if count]
+
+    def evidence(self):
+        return dict(device=str(self.device), kernel_sha256=self.digest, particles=self.n,
+                    microsteps=self.steps * 10 * SPLIT, microstep_s=DT, iterations=32//SPLIT,
+                    grasp_particles=list(self.counts), grip_model="compressible-pad-contact",
+                    compress_table=self.compress_table)
+
+    def close(self):
+        self.data = self.params = self.model = self.scratch = self.feedback = None

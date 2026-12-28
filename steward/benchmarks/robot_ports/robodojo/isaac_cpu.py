@@ -7,9 +7,9 @@ from pathlib import Path
 import sys
 
 import numpy as np
-from pxr import Gf, Usd, UsdGeom
+from pxr import Gf, Usd, UsdGeom, Vt
 
-from physx_stack import PhysxStack, matrix, stand_path
+from physx_stack import PhysxStack, block_path, matrix, stack_blocks, stand_path
 
 
 def load_application(renderer):
@@ -51,15 +51,31 @@ class Scene:
             self.stage.SetTimeCodesPerSecond(25)
             self.stage.SetDefaultPrim(UsdGeom.Xform.Define(self.stage, "/World").GetPrim())
             self.ops = {}
+            self.cloth = None
+            if hasattr(self.engine, "populate_stage"):
+                self.engine.populate_stage(self, assets, layout)
+                self.sync()
+                return
             for side in "LR":
                 arm = self.reference(side, assets / "Robots/x5/ARX.usd")
                 for name in self.engine.frames:
                     if name.startswith(side+"_"):
                         self.ops[name] = UsdGeom.Xformable(arm.GetChild(name[2:])).MakeMatrixXform()
-            for block in layout["Rigid"]["block"]:
-                key = block["label"]
-                file = assets / "Object/RoboDojo/Rigid/block" / f"{block['category_idx']:05d}" / "object.usdz"
-                self.ops[key] = UsdGeom.Xformable(self.reference(key, file)).MakeMatrixXform()
+            if task == "fold_clothes":
+                garment, = layout["Garment"]["Top_Long"]
+                file = assets / "Object/RoboDojo/Garment/Top_Long" / f"{garment['category_idx']:05d}" / "object.usdz"
+                target = self.reference("target", file)
+                self.cloth = UsdGeom.Mesh(target.GetChild("mesh"))
+                if not self.cloth:
+                    raise ValueError("Missing garment mesh in the X5 stage")
+                # The deformable solver emits world coordinates, already including the USD transform.
+                self.cloth.ClearXformOpOrder()
+                self.cloth.SetResetXformStack(True)
+            if self.cloth is None:
+                for block in stack_blocks(layout, task):
+                    key = block["label"]
+                    prim = self.reference(key, block_path(assets, block))
+                    self.ops[key] = UsdGeom.Xformable(prim).MakeMatrixXform()
             stand = layout["Geometry"]["camera_stand"][0]
             mount = UsdGeom.Xformable(self.reference("camera_stand", stand_path(assets, stand)))
             self.ops["camera_stand"] = mount.MakeMatrixXform()
@@ -69,7 +85,8 @@ class Scene:
             self.ops["table"] = table.MakeMatrixXform()
             table.AddScaleOp().Set(Gf.Vec3f(*layout["Table"]["scale"]))
             room = layout["Room"]
-            shell = self.reference("room", assets / "Room/Simple_Room_nolight/simple_room_nolight.usd")
+            room_file = "simple_room_nolight.usd" if room["default"] == "Simple_Room_nolight" else "base0.usd"
+            shell = self.reference("room", assets / "Room" / room["default"] / room_file)
             transform = matrix(room["default_pos"] + room["default_rot"]) @ np.diag(room["scale"]+[1.])
             UsdGeom.Xformable(shell).MakeMatrixXform().Set(Gf.Matrix4d(transform.T.tolist()))
             self.sync()
@@ -84,7 +101,13 @@ class Scene:
         return prim
 
     def sync(self):
-        transforms = np.stack([self.engine.frames[key] for key in self.ops])
+        if self.cloth is not None:
+            points = self.engine.vertices
+            self.cloth.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(points))
+            bounds = np.stack([points.min(axis=0), points.max(axis=0)])
+            self.cloth.GetExtentAttr().Set(Vt.Vec3fArray.FromNumpy(bounds))
+        frames = self.engine.frames
+        transforms = np.stack([frames[key] for key in self.ops])
         quats = self.rotations.rot_matrices_to_quats(transforms[:, :3, :3])
         transforms[:, :3, :3] = self.rotations.quats_to_rot_matrices(quats)
         for op, transform in zip(self.ops.values(), transforms, strict=True):
@@ -104,7 +127,7 @@ class Scene:
         self.sync()
 
     def close(self):
-        self.stage = None
+        self.stage = self.cloth = None
         self.ops = {}
         self.engine.close()
 
@@ -112,8 +135,6 @@ class Scene:
 class KitFree:
     """Kit-free SimulationApp lifecycle, with no native RTX or Isaac Lab reward claims."""
     official = False
-    limit = PhysxStack.limit
-    instruction = PhysxStack.instruction
 
     def __init__(self, profile, assets, task, path, renderer, factory):
         application, rotations = load_application(renderer)
@@ -123,6 +144,7 @@ class KitFree:
             "scene_factory": lambda: Scene(profile, assets, task, path, rotations, factory),
         })
         self.engine = self.application.app.engine
+        self.limit, self.instruction = self.engine.limit, self.engine.instruction
 
     @property
     def success(self):

@@ -13,6 +13,8 @@ python3.11 -m proxy2real_render.custom_op.build --compute-unit ascend910b --outp
 
 构建日志在 `$build/build.log`，安装目录为 `$build/custom_op/vendors/customize`。安装后检查算子库和每个算子的设备目标文件。比较同一个目标芯片两次构建的 `$build/build_record.json`，其中包含原始清单的 SHA-256、实际芯片、可用的 CANN 编译器版本和设备目标文件哈希。记录不覆盖主机动态库或安装包，后者可能含构建路径或时间戳。
 
+RoboDojo X5 可在上述命令中加 `--shared-edges`。构建时先验证原始工程及两个头文件的 SHA-256，只改构建副本。④扩大行候选范围，⑥对第三条边也直接计算有向面积，深度插值沿用原来的减法顺序。若第三个权重为负，则将它截到零并归一化其余两项。`build_record.json` 的 `shared_edge_sha256` 记录两份派生头文件。此选项作用于该算子包内共用这两个算子的场景。省略选项可重建原版。
+
 | 阶段 | ACLNN 算子 |
 |---|---|
 | ① 顶点变换 | `RobocasaBatchTransformVertices`、`RoboTwinBatchTransformVertices` |

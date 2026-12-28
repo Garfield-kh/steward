@@ -1,0 +1,14 @@
+task,episode,steps,source_success,prior_local_success,current_local_success,tcp_prior_rms_mm,tcp_current_rms_mm
+arrange_largest_number,6,550,1,0,1,1.191323,1.188923
+classify_objects,12,837,1,0,0,0.967759,0.9711
+classify_objects_by_language,15,987,1,0,0,1.610183,1.526506
+cover_blocks,18,539,1,0,1,1.095932,1.093539
+fill_pen_holder,29,958,1,0,0,1.361082,4.797491
+fold_clothes,35,291,1,1,1,1.95599,1.95599
+fold_clothes_random,32,309,1,0,0,1.261935,1.262607
+general_pickup,38,60,1,0,0,1.010193,0.990528
+imitate_sorting_sequence,46,1518,1,0,0,1.829686,1.759737
+pour_balls_into_vase,87,340,1,0,0,0.876227,0.887632
+put_bottles_into_dustbin,103,482,1,0,0,1.614398,1.578067
+stack_blocks_by_language,119,201,1,1,1,0.058971,0.058971
+stack_bowls,124,370,1,0,0,0.652077,0.647657

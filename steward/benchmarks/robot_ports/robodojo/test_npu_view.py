@@ -8,6 +8,15 @@ import numpy as np
 import pytest
 
 
+def test_recorded_depth_truncates_positive_distances_before_uint16_storage():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("pxr")
+    from npu_view import optical_mm
+
+    metres = torch.tensor([0., -.05, .0009, .1239, .9995, 65.5349, 65.535, 78.])
+    assert optical_mm(metres).tolist() == [0, 0, 0, 123, 999, 65534, 65535, 65535]
+
+
 def test_mirror_camera_preserves_handedness_and_reflects_optical_rays():
     pytest.importorskip("torch")
     pytest.importorskip("pxr")
@@ -106,3 +115,64 @@ def test_npu_studio_capture(tmp_path):
             view.render(engine.frames, engine.camera("cam_head"), port.specs["cam_head"])
     finally:
         engine.close()
+
+
+_shared_edge_vendor = pytest.mark.skipif(
+    os.getenv("STEWARD_TEST_SHARED_EDGES") != "1", reason="requires a shared-edges T2 vendor")
+
+
+def _render_triangles(vertices, faces, intrinsics, pose):
+    from types import SimpleNamespace
+
+    import torch
+    import torch_npu  # noqa: F401
+    from npu_view import make_renderer
+
+    mesh = SimpleNamespace(vertices=np.asarray(vertices, dtype=np.float32), faces=np.asarray(faces, dtype=np.int32))
+    renderer = make_renderer({"mesh": mesh})
+    try:
+        from proxy2real_render.scene import CameraView, Frame
+
+        view = CameraView("wrist", intrinsics, pose, 480, 640)
+        batch = renderer.prepare_views(Frame(0, np.eye(4)[None], (view,)))
+        image, = renderer.render(batch, skip_color=True)
+        ids = image.triangle_raw.cpu().numpy()
+        depth = image.depth_raw_bits.to(torch.int32).view(torch.float32).cpu().numpy()
+        return ids, depth
+    finally:
+        renderer.close()
+
+
+@_shared_edge_vendor
+def test_x5_wall_diagonal_has_depth_without_filling_open_background():
+    from npu_view import optical_mm
+    import torch
+
+    # Two triangles from the X5 room and a left wrist optical pose. At
+    # (481.5, 56.5) the third barycentric coordinate used to round below zero.
+    vertices = [[1.71105999, 2.45158592, .24808236],
+                [-1.71105968, 2.45158592, .24808236],
+                [-1.71105968, 2.45158561, 1.87159375],
+                [1.71105999, 2.45158561, 1.87159375]]
+    pose = np.array([
+        [0.9999995827674866, -0.0004725628241430968, 0.00023878077627159655, -0.29941418766975403],
+        [-0.00044328891090117395, -0.500649094581604, 0.8656496405601501, -0.26741522550582886],
+        [-0.00028952857246622443, -0.8656497597694397, -0.5006493330001831, 0.9725886583328247],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    intrinsics = (397.04127893, 397.04127893, 320., 240.)
+    ids, depth = _render_triangles(vertices, [[0, 1, 2], [0, 2, 3]], intrinsics, pose)
+    assert np.isin(ids[55:58, 480:483], (0, 1)).all()
+    assert optical_mm(torch.tensor(depth[56, 481])).item() == 2478
+    assert ids[300, 481] == 2147483647
+
+
+@_shared_edge_vendor
+def test_thin_triangle_edge_preserves_positive_depth_in_both_windings():
+    uv = np.array([[83., 89.], [558., 392.], [483.43994140625, 344.4385681152344]])
+    z = np.array([2.5, 2.5, .0625])
+    vertices = np.column_stack((uv * z[:, None] / 512., z))
+    for face in ([0, 1, 2], [1, 0, 2]):
+        ids, depth = _render_triangles(vertices, [face], (512., 512., 0., 0.), np.eye(4))
+        assert ids[240, 320] == 0
+        assert depth[240, 320] == pytest.approx(2.5)

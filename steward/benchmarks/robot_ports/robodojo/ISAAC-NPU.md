@@ -2,7 +2,7 @@
 
 English | [中文](ISAAC-NPU.zh.md)
 
-`--bench-set backend=isaac-npu` runs the dual X5 `stack_blocks`, `stack_blocks_by_language`, and `fold_clothes` pilots on one Ascend device. The patched Isaac Sim 5.1 SimulationApp manages the OpenUSD stage. Steward supplies the AscendC solver and renderer. This path has no dependency on Kit, CUDA or RTX and produces development results only.
+`--bench-set backend=isaac-npu` runs 54 dual X5 configurations on one Ascend device. The patched Isaac Sim 5.1 SimulationApp manages the OpenUSD stage. The two stacking tasks without clutter and the single-shirt folding scene have dedicated AscendC solvers. The other 51 use the hybrid solver below. All results are for development only.
 
 ## Build and launch
 
@@ -45,7 +45,22 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
   --bench-root "$build/manifest" --bench-mode smoke --bench-set backend=isaac-npu
 ```
 
-The expected renderer is `ascend-t2-isaac-npu`. Use `--bench-mode serve` for an interactive port. If the operator library cannot load, check the CANN version, vendor directory and shared library paths. Missing NPU resources fail the run. There is no CPU rendering fallback.
+Use `--bench-mode serve` for an interactive port. If the operator library cannot load, check the CANN version, vendor directory and shared library paths. Missing NPU resources fail the run. There is no CPU rendering fallback.
+
+## Scene coverage
+
+Install MuJoCo 4 for the general layouts. The tested version is 4.0.0. Rebuild from this directory so `constraints.so`, `table_dynamics.so` and `cloth.so` sit alongside `dynamics.so`. To try a task, append `--bench-set task=make_toast` to the Steward command. The complete [catalog](dojo_tasks.py) uses case-sensitive names. For the three cameras at seed 0, layout 0, use one process per visible card.
+
+```bash
+python "$port/preview_usd.py" all --backend isaac-npu --assets "$ROBODOJO_ASSETS" --wrists --out "$build/gallery"
+python "$port/check_task_dynamics.py" --out "$build/constraints.csv"
+```
+
+[All 54 configurations](isaac-npu-scenes.csv) returned three 640 × 480 RGB-D pairs and moved the left shoulder after a 0.01 rad target change. All 162 depth maps had zero missing pixels. Median load time was 11.22 s. Median time for three initial views was 0.521 s, including shared light passes. The test covers one saved layout per configuration, one control and ten physics ticks. It measures compatibility, not task success.
+
+The dedicated renderer reports `ascend-t2-isaac-npu`. For other tasks, `ascend-t2-mujoco-pgs` reports `hybrid=true` in `eval.json`. MuJoCo computes kinematics, collisions, actuator and bias forces and contact Jacobians on the host. NumPy inverts the mass matrices. AscendC solves the coupled pyramidal friction constraints with projected Gauss-Seidel and updates velocity with implicit joint and servo damping. MuJoCo integrates positions, including free-body quaternions. T2 renders the moving meshes, including hinges, levers, buttons and the two conveyor scenes. The host scores the [development tasks](README.md). The general layouts retain approximate collision geometry, scripted opponents, opaque particles for liquids and a hinged proxy driving the original shirt mesh in `fold_clothes_random`.
+
+[The paired dynamics check](isaac-npu-constraints.csv) applies the same 25 gentle bilateral shoulder commands per general layout to the hybrid solver and MuJoCo with the same pyramidal cone. In 12,750 ticks the NPU processed 3,985,057 constraint rows. Of these ticks, 9,030 reached the 256-sweep limit. The median of the per-scene maximum free-body center distances was 0.0635 mm. The largest was 11.63 mm for `deposit_coin`. These motions do not test every manipulation or establish native GPU agreement.
 
 ## Stacking by color
 
@@ -97,7 +112,7 @@ Use the RGB-D recordings for [checks 0000000](https://modelscope.cn/api/v1/datas
 
 For stripes, omit `--assets "$ROBODOJO_ASSETS"` only from the `compare_depth.py` command. The gap check rejects this recording because three right wrist depth sections disagree at frames 190 and 191. The six gap fields in the CSV are empty. All cameras retain full RGB-D coverage, with surface, motion and contact data.
 
-Rebuild both libraries with `build_dynamics.sh`. The cloth library must export `advance_cloth_v7`. The X5 `ARX.usd` specifies `convexHull` separately for link7 and link8. The host computes up to 96 supporting planes per USD mesh. AscendC first resolves the pads, bevels and ribs, excluding empty box corners outside bevels. After compression in each microstep it clips adjacent cloth triangles against each full finger hull and corrects position only. A vertex bonded only to the far end of an edge can still contact that edge where the near particle sphere does not cover the contact region.
+Rebuild the libraries with `build_dynamics.sh`. The cloth library must export `advance_cloth_v7`. The X5 `ARX.usd` specifies `convexHull` separately for link7 and link8. The host computes up to 96 supporting planes per USD mesh. AscendC first resolves the pads, bevels and ribs, excluding empty box corners outside bevels. After compression in each microstep it clips adjacent cloth triangles against each full finger hull and corrects position only. A vertex bonded only to the far end of an edge can still contact that edge where the near particle sphere does not cover the contact region.
 
 `--finger-surfaces` counts strict triangle crossings against all four complete STL shells. `--finger-hulls` independently builds hulls from the matching STL vertices and counts cloth triangles entering each hull, including fully embedded faces. Pad boxes also cover empty corners outside bevels. All three tests apply at sampled states only. The raw hulls do not establish a match to the cooked PhysX colliders.
 
@@ -407,6 +422,12 @@ for task in fold_clothes stack_blocks stack_blocks_by_language; do
   done
 done
 ```
+
+## Optional replay experiments
+
+Add `--overhead-irradiance 1` to an NPU `replay_hybrid.py` run with `--video-root` for an extra vertical white light. This is a lighting hypothesis. With identical trajectories, layouts and reference bytes across 579 sampled camera pairs, [mean RGB error](isaac-hybrid-lighting.csv) fell from 21.574 to 18.429 out of 255, and from 20.879 to 17.991 for the 201 shirt views. All 12 episode means improved, but 30 individual views had no improvement. The default is zero and the HDF5 references use the original light.
+
+Use `--compress-table` on `replay_fold.py` or `replay_hybrid.py --task fold_clothes` to test a thinner loaded garment under the fingertips with tangential support. A separate X5 binary preserves the default solver's floating-point order. Only the two coupled cloth microsteps read these height offsets. The [four Hybrid traces](isaac-fold-compression.csv) include 213 matched hand samples with the recorded nominal tip within 8 mm of the table. Mean absolute height error fell from 5.963 to 0.316 mm. Episode 36 stopped at 305 rather than 500 controls with a positive result that disagrees with the recording. Episode 37 has 69 finger hull overlaps across six frames and 2,812 cloth self-crossings. The experiment remains off by default.
 
 ## Native comparison
 

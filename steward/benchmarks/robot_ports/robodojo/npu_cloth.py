@@ -156,22 +156,33 @@ def coefficients(layout, pads=None):
     return values
 
 
+def _cloth_kernels(library, compress_table):
+    try:
+        regular = library.advance_cloth_v7
+        table = library.advance_cloth_table_v1 if compress_table else None
+    except AttributeError as exc:
+        raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
+    for kernel in (regular, table):
+        if kernel is not None:
+            kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3
+            kernel.restype = ctypes.c_int
+    return regular, table
+
+
 class NpuCloth:
     """Keep positions, velocities, multipliers, spatial hash and attachments on the selected NPU."""
 
-    def __init__(self, mesh, layout, device, *, pads=None, hulls=None):
+    def __init__(self, mesh, layout, device, *, pads=None, hulls=None, compress_table=False):
         import torch
 
         lib = Path(os.environ["STEWARD_NPU_DYNAMICS"]).resolve().with_name("cloth.so")
         if not lib.is_file():
             raise FileNotFoundError("Run build_dynamics.sh to build cloth.so next to dynamics.so")
         self.digest = hashlib.sha256(lib.read_bytes()).hexdigest()
-        try:
-            self.kernel = ctypes.CDLL(str(lib)).advance_cloth_v7
-        except AttributeError as exc:
-            raise RuntimeError("Rebuild both X5 libraries with build_dynamics.sh") from exc
-        self.kernel.argtypes = [ctypes.c_void_p]*7 + [ctypes.c_int]*3
-        self.kernel.restype = ctypes.c_int
+        self.kernel, self.table_kernel = _cloth_kernels(ctypes.CDLL(str(lib)), compress_table)
+        if compress_table and pads is None:
+            raise ValueError("Table compression requires X5 pad geometry")
+        self.compress_table = compress_table
         self.device = device
         x, self.mapping, model = topology(mesh.vertices, mesh.faces)
         self.n = len(x)
@@ -209,7 +220,9 @@ class NpuCloth:
                for a in args):
             raise RuntimeError("Expected contiguous float32 cloth buffers on the active NPU")
         stream = torch.npu.current_stream(self.device)
-        status = self.kernel(stream.npu_stream, *(a.data_ptr() for a in args), self.n, ticks, 32//SPLIT)
+        # Only the coupled two-microstep launch has height feedback from X5.
+        kernel = self.table_kernel if self.compress_table and ticks == SPLIT else self.kernel
+        status = kernel(stream.npu_stream, *(a.data_ptr() for a in args), self.n, ticks, 32//SPLIT)
         if status:
             self.close()
             raise RuntimeError("Cloth kernel rejected buffer dimensions or iteration count")
@@ -251,7 +264,8 @@ class NpuCloth:
     def evidence(self):
         return dict(device=str(self.device), kernel_sha256=self.digest, particles=self.n,
                     microsteps=self.steps * 10 * SPLIT, microstep_s=DT, iterations=32//SPLIT,
-                    grasp_particles=list(self.counts), grip_model="compressible-pad-contact")
+                    grasp_particles=list(self.counts), grip_model="compressible-pad-contact",
+                    compress_table=self.compress_table)
 
     def close(self):
         self.data = self.params = self.model = self.scratch = self.feedback = None

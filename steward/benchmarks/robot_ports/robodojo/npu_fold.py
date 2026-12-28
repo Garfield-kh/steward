@@ -15,14 +15,14 @@ from steward.ego.lite_port_motion import Rig
 class NpuFold(StackScene):
     """Exchange X5 pad motion and garment contact loads on the NPU every 4 ms."""
 
-    def __init__(self, profile, assets, task, path, *, device):
+    def __init__(self, profile, assets, task, path, *, device, compress_table=False):
         layout = json.loads(path.read_bytes())
         if layout.get("Rigid") or set(layout["Garment"]) != {"Top_Long"}:
             raise ValueError("The X5 folding pilot requires one Top_Long garment without rigid clutter")
         self.limit, self.instruction = TASKS["fold_clothes"]
         self.configure(profile)
         self.goal = FoldGoal(assets, layout)
-        self.world = NpuWorld(device, garment=True)
+        self.world = NpuWorld(device, garment=True, compress_table=compress_table)
         try:
             table = layout["Table"]
             self.world.box("table", table["default_pos"] + table["default_ori"],
@@ -34,7 +34,7 @@ class NpuFold(StackScene):
             self.home = {s: self.frames[s+"_link6"] for s in "LR"}
             self.view = GarmentView(assets, layout, Rig("robodojo-arx-x5"), self.world.device)
             self.cloth = NpuCloth(self.view.mesh, layout, self.world.device, pads=self.world.pads,
-                                  hulls=self.world.finger_meshes)
+                                  hulls=self.world.finger_meshes, compress_table=compress_table)
             self.world.cloth = self.cloth
             self.cloth.settle()
             self.view.update(self.vertices, self.state())

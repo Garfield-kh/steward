@@ -2,7 +2,7 @@
 
 [English](ISAAC-NPU.md) | 中文
 
-`--bench-set backend=isaac-npu` 在单张昇腾卡上运行双臂 X5 的 `stack_blocks`、`stack_blocks_by_language` 和 `fold_clothes` 试验场景。打过补丁的 Isaac Sim 5.1 SimulationApp 管理 OpenUSD 场景，Steward 提供 AscendC 求解器和渲染器。该模式无需 Kit、CUDA 或 RTX，结果仅供开发验证。
+`--bench-set backend=isaac-npu` 在单张昇腾卡上运行双臂 X5 的 54 个配置。打过补丁的 Isaac Sim 5.1 SimulationApp 管理 OpenUSD 场景。两个不带杂物的堆叠任务及单件上衣折叠任务使用专用 AscendC 求解器，其余 51 个配置使用下述混合求解器。结果仅供开发验证。
 
 ## 构建和启动
 
@@ -45,7 +45,22 @@ python -m steward.cli --root "$build/runs" up --scenario bench:robodojo \
   --bench-root "$build/manifest" --bench-mode smoke --bench-set backend=isaac-npu
 ```
 
-预期渲染器为 `ascend-t2-isaac-npu`。交互运行时改用 `--bench-mode serve`。若算子库加载失败，检查 CANN 版本、算子包目录及动态库搜索路径。缺少 NPU 资源会使启动或渲染失败，不会自动切换至 CPU 渲染。
+交互运行时改用 `--bench-mode serve`。若算子库加载失败，检查 CANN 版本、算子包目录及动态库搜索路径。缺少 NPU 资源会使启动或渲染失败，不会自动切换至 CPU 渲染。
+
+## 场景覆盖
+
+通用场景需安装 MuJoCo 4，实测版本为 4.0.0。重新构建后，`constraints.so`、`table_dynamics.so` 和 `cloth.so` 应与 `dynamics.so` 同目录。在上面的 Steward 命令末尾加 `--bench-set task=make_toast` 即可换场景。[配置名](dojo_tasks.py)区分大小写。采集种子 0、布局 0 的三机位图像时，每张可见卡使用一个进程。
+
+```bash
+python "$port/preview_usd.py" all --backend isaac-npu --assets "$ROBODOJO_ASSETS" --wrists --out "$build/gallery"
+python "$port/check_task_dynamics.py" --out "$build/constraints.csv"
+```
+
+[54 个配置](isaac-npu-scenes.csv)均返回三路 640 × 480 RGB-D，左肩目标变化 0.01 弧度后实测关节发生移动。162 张深度图均无缺失像素。加载耗时中位数为 11.22 秒，三路首帧合计耗时中位数为 0.521 秒，含共享光照计算。每项仅覆盖一个存档布局、一个动作和 10 个物理步，不能作为任务成功率。
+
+专用路径报告 `ascend-t2-isaac-npu`。其余任务报告 `ascend-t2-mujoco-pgs`，并在 `eval.json` 中标注 `hybrid=true`。MuJoCo 在主机计算运动学、碰撞、驱动力、偏置力和接触雅可比，NumPy 求质量矩阵的逆。AscendC 用投影高斯–赛德尔法求解多体摩擦棱锥约束，计入关节和驱动隐式阻尼并更新速度。MuJoCo 对位置和自由体四元数积分。T2 渲染实时网格，覆盖铰链、拨杆、按钮和传送带。主机按[开发任务规则](README.zh.md)判定，保留近似碰撞体和脚本对手。液体用不透明小球表示，`fold_clothes_random` 用带铰链的代理几何驱动原始衣物网格。
+
+[配对动力学检查](isaac-npu-constraints.csv)在通用路径和采用相同摩擦棱锥的 MuJoCo 中各发送 25 次相同的双肩小幅动作。NPU 在 12,750 个物理步中处理 3,985,057 行约束，其中 9,030 步达到 256 轮迭代上限。逐场景自由物体中心最大偏差的中位数为 0.0635 毫米。偏差最大的是 `deposit_coin`，为 11.63 毫米。该检查未覆盖完整操作，不能证明与原生 GPU 一致。
 
 ## 按颜色堆叠
 
@@ -97,7 +112,7 @@ python "$port/compare_depth.py" --fold-surface --assets "$ROBODOJO_ASSETS" --dem
 
 条纹衫只在 `compare_depth.py` 命令中省略 `--assets "$ROBODOJO_ASSETS"`。第 190、191 帧右腕深度的三个截面估计不一致，开度检查拒绝这段录像。CSV 的六个开度相关字段留空，保留所有机位的 RGB-D、布面、运动和接触数据。
 
-更新后用 `build_dynamics.sh` 重编两个库。`cloth.so` 需导出 `advance_cloth_v7`。X5 的 `ARX.usd` 为 link7 和 link8 分别指定 `convexHull`。主机从 USD 网格计算每指至多 96 个支撑平面。AscendC 先按指垫、斜面和加强肋求接触，排除指垫盒斜面外的空角。每个微步压缩布面后，再按整指凸包裁剪邻接三角面并只修正位置。若布料顶点仅与一条边的远端相连，近端粒子的球体无法覆盖边上接触区时仍约束点与边的分离。
+更新后用 `build_dynamics.sh` 重编相关库。`cloth.so` 需导出 `advance_cloth_v7`。X5 的 `ARX.usd` 为 link7 和 link8 分别指定 `convexHull`。主机从 USD 网格计算每指至多 96 个支撑平面。AscendC 先按指垫、斜面和加强肋求接触，排除指垫盒斜面外的空角。每个微步压缩布面后，再按整指凸包裁剪邻接三角面并只修正位置。若布料顶点仅与一条边的远端相连，近端粒子的球体无法覆盖边上接触区时仍约束点与边的分离。
 
 `--finger-surfaces` 检查四根手指完整 STL 与布料的严格三角面交叉。`--finger-hulls` 以相同顶点的 STL 独立构造凸包，逐指统计进入内部的布面三角形，包含整个三角面落在内部的情况。指垫盒额外覆盖斜面外的空角。三项都只测采样时刻。原始凸包不能代替对 PhysX 实际烘焙结果的核验。
 
@@ -407,6 +422,12 @@ for task in fold_clothes stack_blocks stack_blocks_by_language; do
   done
 done
 ```
+
+## 可选回放实验
+
+给带 `--video-root` 的 NPU `replay_hybrid.py` 命令加 `--overhead-irradiance 1` 可测试一盏竖直白光。此光源来自画面推测。在布局、物理轨迹和参考图逐字节相同的条件下，579 对采样图的 [RGB 平均绝对误差](isaac-hybrid-lighting.csv)从 21.574 降至 18.429，满量程为 255。201 对折衣图从 20.879 降至 17.991。12 段回放的均值都改善了，单图仍有 30 对未改善。默认值为零，HDF5 演示沿用原光照。
+
+在 `replay_fold.py` 或 `replay_hybrid.py --task fold_clothes` 后加 `--compress-table` 可测试指尖下更薄的受压布层和切向支撑。实验单独编译，保留默认 X5 求解器的浮点运算顺序。只有与刚体耦合的两个布料微步读取压缩高度。[四段 Hybrid 对照](isaac-fold-compression.csv)共有 213 个配对样本的参考指尖距桌面不超过 8 毫米，高度平均绝对误差从 5.963 降至 0.316 毫米。第 36 段从 500 步缩短到 305 步，提前判成功，与录制结果不符。第 37 段有 6 帧共 69 对夹指凸包重叠、2,812 对布料自交。此选项默认关闭。
 
 ## 原生对照
 

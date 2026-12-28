@@ -167,6 +167,12 @@ class Cpu:
     def capture(self, name, spec):
         return render(self.model, self.data, spec, self.camera(name))
 
+    def physics_tick(self):
+        mj.mj_step(self.model, self.data)
+
+    def refresh(self):
+        mj.mj_forward(self.model, self.data)
+
     def step(self, action):
         target = self.data.ctrl.copy()
         for side, tag in zip("LR", ("left","right")):
@@ -181,10 +187,10 @@ class Cpu:
             self.data.ctrl[:] = start + (target - start) * min(1, tick / 8)
             if self.goal:
                 self.goal.drive(self)
-            mj.mj_step(self.model, self.data)
+            self.physics_tick()
             if self.goal:
                 self.goal.observe(self)
-        mj.mj_forward(self.model, self.data)
+        self.refresh()
         self.steps += 1
         if self.goal:
             if not np.isfinite(self.data.qpos).all() or abs(self.data.time - self.steps*.04) > .001:

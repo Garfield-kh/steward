@@ -162,6 +162,11 @@ class GarmentView:
                 raise ValueError("Expected a 4x4 world-from-optical transform")
         return self.view.render(self.frames, camera, spec)
 
+    @property
+    def shader(self):
+        """Use the same studio lighting controls as rigid scenes."""
+        return self.view.shader
+
     def evidence(self):
         return dict(self.view.evidence(), garment_updates=self.updates, garment_vertices=len(self.mesh.vertices),
                     garment_triangles=len(self.mesh.faces))

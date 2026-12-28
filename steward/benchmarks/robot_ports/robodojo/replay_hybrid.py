@@ -103,15 +103,26 @@ def main():
     parser.add_argument("--task", choices=RECORDS, default="stack_blocks")
     parser.add_argument("--layout", type=int, choices=range(4), required=True)
     parser.add_argument("--video-root", type=Path, help="Local dataset root containing videos/")
+    parser.add_argument("--overhead-irradiance", type=float,
+                        help="Extra white light from world +Z in the NPU video comparison (default 0)")
     parser.add_argument("--every", type=int, help="RGB stride, default 1 when comparing video")
     parser.add_argument("--backend", choices=("isaac-cpu", "isaac-npu"), required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--compress-table", action="store_true",
+                        help="Experimental table-layer compression in the X5 cloth solver")
     args = parser.parse_args()
     garment = args.task == "fold_clothes"
+    if args.compress_table and not garment:
+        parser.error("--compress-table requires fold_clothes")
     if garment and args.backend != "isaac-npu":
         parser.error("fold_clothes requires isaac-npu")
     if args.every is not None and (not args.video_root or args.every < 1):
         parser.error("--every needs a positive stride and --video-root")
+    if args.overhead_irradiance is not None:
+        if args.backend != "isaac-npu" or not args.video_root:
+            parser.error("--overhead-irradiance requires isaac-npu and --video-root")
+        if not np.isfinite(args.overhead_irradiance) or args.overhead_irradiance < 0:
+            parser.error("--overhead-irradiance must be finite and nonnegative")
     entry = case(args.task, args.layout)
     actions, states, recorded = read_record(args.record, args.layout, args.task)
     from port import Rig, layout_file
@@ -128,11 +139,13 @@ def main():
             capture = VideoPairs(args.video_root, entry, args.out, args.every or 1, profile, stack)
         if npu:
             from isaac_npu import IsaacNpu
-            backend = IsaacNpu(profile, assets, args.task, path)
+            backend = IsaacNpu(profile, assets, args.task, path, compress_table=args.compress_table)
         else:
             from isaac_cpu import IsaacCpu
             backend = IsaacCpu(profile, assets, args.task, path, match_x5=True)
         stack.callback(backend.close)
+        if args.overhead_irradiance is not None:
+            backend.engine.view.shader.overhead_irradiance = args.overhead_irradiance
         report, trace = run(backend, actions, states, npu, profile["gripper"]["scale"],
                             garment=garment, capture=capture)
     if not garment:

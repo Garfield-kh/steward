@@ -51,12 +51,16 @@ class Scene:
             self.stage.SetTimeCodesPerSecond(25)
             self.stage.SetDefaultPrim(UsdGeom.Xform.Define(self.stage, "/World").GetPrim())
             self.ops = {}
+            self.cloth = None
+            if hasattr(self.engine, "populate_stage"):
+                self.engine.populate_stage(self, assets, layout)
+                self.sync()
+                return
             for side in "LR":
                 arm = self.reference(side, assets / "Robots/x5/ARX.usd")
                 for name in self.engine.frames:
                     if name.startswith(side+"_"):
                         self.ops[name] = UsdGeom.Xformable(arm.GetChild(name[2:])).MakeMatrixXform()
-            self.cloth = None
             if task == "fold_clothes":
                 garment, = layout["Garment"]["Top_Long"]
                 file = assets / "Object/RoboDojo/Garment/Top_Long" / f"{garment['category_idx']:05d}" / "object.usdz"
@@ -102,7 +106,8 @@ class Scene:
             self.cloth.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(points))
             bounds = np.stack([points.min(axis=0), points.max(axis=0)])
             self.cloth.GetExtentAttr().Set(Vt.Vec3fArray.FromNumpy(bounds))
-        transforms = np.stack([self.engine.frames[key] for key in self.ops])
+        frames = self.engine.frames
+        transforms = np.stack([frames[key] for key in self.ops])
         quats = self.rotations.rot_matrices_to_quats(transforms[:, :3, :3])
         transforms[:, :3, :3] = self.rotations.quats_to_rot_matrices(quats)
         for op, transform in zip(self.ops.values(), transforms, strict=True):

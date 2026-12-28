@@ -159,7 +159,93 @@ def test_partial_interval_cannot_publish_a_cloth_state():
     assert cloth.data is None and cloth.feedback is None and cloth.steps == 0
 
 
+def test_table_compression_requires_both_optional_kernel_symbols():
+    from types import SimpleNamespace
+    from npu_cloth import _cloth_kernels
+    from npu_dynamics import _x5_kernel
+
+    x5 = SimpleNamespace(advance_x5_v4=SimpleNamespace(), advance_x5_fold_v4=SimpleNamespace())
+    cloth = SimpleNamespace(advance_cloth_v7=SimpleNamespace())
+    assert _x5_kernel(x5, False, False) is x5.advance_x5_v4
+    assert _x5_kernel(x5, True, False) is x5.advance_x5_fold_v4
+    assert _cloth_kernels(cloth, False) == (cloth.advance_cloth_v7, None)
+    with pytest.raises(ValueError, match="garment"):
+        _x5_kernel(x5, False, True)
+    with pytest.raises(RuntimeError, match="Rebuild"):
+        _x5_kernel(x5, True, True)
+    with pytest.raises(RuntimeError, match="Rebuild"):
+        _cloth_kernels(cloth, True)
+    x5.advance_x5_fold_table_v1 = SimpleNamespace()
+    cloth.advance_cloth_table_v1 = SimpleNamespace()
+    assert _x5_kernel(x5, True, True) is x5.advance_x5_fold_table_v1
+    standard, table = _cloth_kernels(cloth, True)
+    assert standard is cloth.advance_cloth_v7 and table is cloth.advance_cloth_table_v1
+    assert len(table.argtypes) == len(standard.argtypes) == 10
+    assert len(x5.advance_x5_fold_table_v1.argtypes) == len(x5.advance_x5_fold_v4.argtypes) == 8
+
+
+def test_settle_and_free_motion_do_not_request_coupled_table_heights(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    torch = pytest.importorskip("torch")
+    stream = SimpleNamespace(npu_stream=0)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    cloth = NpuCloth.__new__(NpuCloth)
+    cloth.n, cloth.device, cloth.compress_table = 3, torch.device("cpu"), True
+    cloth.data = cloth.params = cloth.model = cloth.scratch = cloth.feedback = torch.zeros(1)
+    cloth.kernel, cloth.table_kernel = Mock(return_value=0), Mock(return_value=0)
+    cloth.readback = Mock()
+    cloth.settle()
+    cloth.advance(torch.zeros(21, 2, 16))
+    assert cloth.kernel.call_count == 21
+    assert all(call.args[-2] == 20 for call in cloth.kernel.call_args_list)
+    cloth.table_kernel.assert_not_called()
+    cloth.substep(torch.zeros(3, 2, 16))
+    assert cloth.table_kernel.call_count == 1 and cloth.table_kernel.call_args.args[-2] == 2
+
+
 device = pytest.mark.skipif(os.getenv("STEWARD_TEST_ISAAC_NPU") != "1", reason="requires one Ascend 910B")
+
+
+@device
+def test_only_coupled_ticks_apply_reversible_table_strain():
+    from types import SimpleNamespace
+    import torch
+    import torch_npu
+
+    torch.npu.set_device(0)
+    layout = inputs()
+    layout["Garment"]["Top_Long"][0]["physics"]["particle_material"]["gravity_scale"] = 0.
+    patch = SimpleNamespace(vertices=np.array([[-.004, .025, .769], [.004, .025, .769], [0., .031, .769]]),
+                            faces=np.array([[0, 1, 2]]))
+    pads = [.001, .001, .15, 0., .0075, .006, .004]
+    cloth = NpuCloth(patch, layout, torch.device("npu:0"), pads=pads, compress_table=True)
+    try:
+        pose = np.zeros((21, 2, 16), np.float32)
+        pose[:, 1, 2] = .95
+        pose[:, 1, 3:12] = [0, 0, -1, 0, 1, 0, 1, 0, 0]
+        pose[:, 1, 12:15] = .020
+        pose[:, 1, 15] = 1.
+        motion = torch.from_numpy(pose).to(cloth.device)
+        args = (cloth.data, cloth.params, cloth.model, cloth.scratch, motion, cloth.feedback)
+        stream = torch.npu.current_stream(cloth.device)
+        assert cloth.table_kernel(stream.npu_stream, *(a.data_ptr() for a in args), cloth.n, 20, 16) == -1
+        # A full control interval has no corresponding X5 height samples.
+        cloth.feedback[0, 10:15:2] = torch.tensor([.001, .002, .004], device=cloth.device)
+        cloth.advance(motion)
+        np.testing.assert_allclose(cloth.vertices[:, 2], .769, atol=1.e-5)
+        assert cloth.evidence()["compress_table"]
+        # A 4 mm reduction in layer thickness lowers its middle by 2 mm.
+        cloth.substep(motion[:3])
+        raw = cloth.data.cpu().numpy()
+        np.testing.assert_allclose(raw[2:3*cloth.n:3], .767, atol=1.e-5)
+        cloth.feedback[0, 9:15] = 0.
+        cloth.substep(motion[:3])
+        raw = cloth.data.cpu().numpy()
+        np.testing.assert_allclose(raw[2:3*cloth.n:3], .769, atol=1.e-5)
+        np.testing.assert_allclose(raw[3*cloth.stride:3*(cloth.stride+cloth.n)], 0., atol=1.e-4)
+    finally:
+        cloth.close()
 
 
 @device
@@ -241,6 +327,7 @@ def test_fold_scene_updates_usd_sensor_and_device_record(tmp_path):
         np.testing.assert_array_equal(before, app.engine.vertices)
         assert not app.contacts() and not app.done and app.limit == 500
         assert app.evidence()["cloth"]["microsteps"] == 400
+        assert not app.evidence()["cloth"]["compress_table"]
         port.command({"joints": {"L_joint1": -.02}})
         assert not np.array_equal(before, app.engine.vertices)
         np.testing.assert_array_equal(points.Get(), app.engine.vertices)
@@ -260,14 +347,15 @@ def test_fold_scene_updates_usd_sensor_and_device_record(tmp_path):
 
 
 @device
-def test_cloth_between_the_left_pads_resists_closure_then_releases():
+@pytest.mark.parametrize("compress_table", [False, True])
+def test_cloth_between_the_left_pads_resists_closure_then_releases(compress_table):
     from types import SimpleNamespace
     from npu_dynamics import NpuWorld
     from physx_stack import load_arms
     from port import Rig
 
     assets = Path(os.environ["ROBODOJO_ASSETS"])
-    world = NpuWorld(garment=True)
+    world = NpuWorld(garment=True, compress_table=compress_table)
     cloth = None
     try:
         world.box("table", [0., 0., .715, 1., 0., 0., 0.], [.5, .5, .05], [0.]*3, 0.)
@@ -277,7 +365,7 @@ def test_cloth_between_the_left_pads_resists_closure_then_releases():
         patch = SimpleNamespace(vertices=local @ t[:3, :3].T + t[:3, 3], faces=np.array([[0, 1, 2]]))
         layout = inputs()
         layout["Garment"]["Top_Long"][0]["physics"]["particle_material"]["gravity_scale"] = 0.
-        cloth = NpuCloth(patch, layout, world.device, pads=world.pads)
+        cloth = NpuCloth(patch, layout, world.device, pads=world.pads, compress_table=compress_table)
         world.cloth = cloth
         target = np.zeros(16)
         target[[6, 7, 14, 15]] = .002

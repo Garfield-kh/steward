@@ -1,11 +1,12 @@
 """Synthetic records exercise local extraction without network or benchmark files."""
 import hashlib
+import sys
 
 import numpy as np
 import pytest
 
 import hybrid_reference as hybrid
-from replay_hybrid import read_record, run
+from replay_hybrid import main, read_record, run
 
 
 def test_rejects_wrong_layout_or_bytes_before_parquet_read(tmp_path):
@@ -217,3 +218,17 @@ def test_video_pairs_decode_reset_through_unused_suffix(tmp_path, monkeypatch, f
     assert all(s.closed for s in opened)
     if fault:
         assert not (tmp_path / "rgb.csv").exists()
+
+
+@pytest.mark.parametrize("backend, video, value, message", [
+    ("isaac-npu", [], "1", "requires"),
+    ("isaac-cpu", ["--video-root", "."], "1", "requires"),
+    *(("isaac-npu", ["--video-root", "."], v, "finite and nonnegative") for v in ("-1", "nan", "inf")),
+])
+def test_overhead_light_requires_a_valid_npu_video_comparison(monkeypatch, capsys, backend, video, value, message):
+    monkeypatch.setattr(sys, "argv", ["replay_hybrid", "unused.npz", "--layout", "0", "--backend", backend,
+                                      "--out", "unused", "--overhead-irradiance", value, *video])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err

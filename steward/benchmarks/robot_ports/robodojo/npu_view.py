@@ -65,22 +65,25 @@ def make_renderer(meshes):
 class NpuView:
     """Own T2 resources on one Ascend stream. Inputs use world-from-optical transforms."""
 
-    def __init__(self, meshes, assets, layout, device):
+    def __init__(self, meshes, assets, layout, device, *, studio=True):
         self.device = torch.device(device)
-        if self.device != torch.device("npu:0"):
+        if self.device.type != "npu" or self.device.index != 0:
             raise ValueError("T2 requires logical npu:0. Pin the physical card with ASCEND_RT_VISIBLE_DEVICES")
+        self.studio = studio
         self.meshes = dict(meshes)
         self.table_id = len(meshes)
-        self.meshes["table"] = table_mesh(layout["Table"], assets)
-        self.meshes.update(read_room(assets, layout, material_inputs=True))
-        self.table_height = layout["Table"]["scale"][2] / 2
+        if layout.get("Table"):
+            self.meshes["table"] = table_mesh(layout["Table"], assets)
+            self.table_height = layout["Table"]["scale"][2] / 2
+        self.meshes.update(read_room(assets, layout, material_inputs=studio))
         self.light = Lighting(assets, layout)
-        self.light.sun[0] *= -1
+        if studio:
+            self.light.sun[0] *= -1
         self.frames_rendered = self.shadow_passes = self.reflection_passes = 0
         self.previous = None
         self.renderer = make_renderer(self.meshes)
         try:
-            self.shader = StudioShader(self.meshes, assets, layout, self.light, self.device)
+            self.shader = StudioShader(self.meshes, assets, layout, self.light, self.device, studio=studio)
         except BaseException:
             self.renderer.close()
             raise
@@ -89,7 +92,7 @@ class NpuView:
         from proxy2real_render.scene import CameraView, Frame
         view = CameraView("x5", lens, camera, h, w)
         if shadow or mirror:
-            # Keep only the robot, blocks and stand in the shadow and reflected views.
+            # Exclude the room and optional table from shadow and reflected views.
             poses = poses.copy()
             poses[self.table_id:, :3, 3] = camera[:3, 3] - 100 * camera[:3, 2]
         batch = self.renderer.prepare_views(Frame(self.frames_rendered, poses, (view,)))
@@ -106,9 +109,11 @@ class NpuView:
 
     def _shadows(self, poses):
         size = 768
-        contact = poses[self.table_id].copy()
-        contact[:3, 3] += contact[:3, 2] * (self.table_height - 4.)
-        underside, _, _ = self._project(contact, poses, (1536., 1536., 384., 384.), size, size, shadow=True)
+        underside = None
+        if self.studio:
+            contact = poses[self.table_id].copy()
+            contact[:3, 3] += contact[:3, 2] * (self.table_height - 4.)
+            underside, _, _ = self._project(contact, poses, (1536., 1536., 384., 384.), size, size, shadow=True)
         sun = self.light.sun
         right = np.cross(sun, [0., 1., 0.])
         right /= np.linalg.norm(right)
@@ -131,11 +136,13 @@ class NpuView:
         k = spec["K"]
         lens = k[0, 0], k[1, 1], k[0, 2], k[1, 2]
         h, w = spec["height"], spec["width"]
-        reflected = mirror_camera(camera, poses[self.table_id], self.table_height)
-        mirrored_lens = (lens[0], lens[1], w - lens[2], lens[3])
-        bounce, _, _ = self._project(reflected, poses, mirrored_lens, h, w, mirror=True)
-        self.reflection_passes += 1
-        mirrored = self.shader.mirror(bounce.flip(1))
+        mirrored = None
+        if self.studio:
+            reflected = mirror_camera(camera, poses[self.table_id], self.table_height)
+            mirrored_lens = (lens[0], lens[1], w - lens[2], lens[3])
+            bounce, _, _ = self._project(reflected, poses, mirrored_lens, h, w, mirror=True)
+            self.reflection_passes += 1
+            mirrored = self.shader.mirror(bounce.flip(1))
         depth, ids, batch = self._project(camera, poses, lens, h, w)
         rgb = self.shader.shade(depth, ids, batch, mirrored)
         # Match the recorded distance_to_image_plane conversion. Invalid rays stay at zero.
@@ -148,8 +155,9 @@ class NpuView:
 
     def evidence(self):
         """Count successful readbacks and device passes, excluding T2 capacity retries."""
-        return dict(device=str(self.device), raster="ascendc-t2", shading="torch_npu-studio",
+        return dict(device=str(self.device), raster="ascendc-t2", shading="torch_npu-studio" if self.studio else "torch_npu-usd",
                     triangles=sum(len(m.faces) for m in self.meshes.values()),
+                    overhead_irradiance=self.shader.overhead_irradiance,
                     frames=self.frames_rendered, shadow_passes=self.shadow_passes,
                     reflection_passes=self.reflection_passes)
 

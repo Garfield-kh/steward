@@ -1,6 +1,7 @@
 """CPU checks for X5 reflections, environment lighting and room visibility."""
 
 import itertools
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -10,7 +11,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("cv2")
 pytest.importorskip("pxr")
 from npu_surface import (
-    _overhead_axis, _pad_return, _room_bounds, _rounded_box, _table_wall_visibility, StudioShader,
+    _overhead_axis, _overhead_light, _pad_return, _room_bounds, _rounded_box, _table_wall_visibility, StudioShader,
 )
 
 
@@ -177,3 +178,55 @@ def test_room_origin_can_move_and_degenerate_rays_stay_finite():
     actual = _table_wall_visibility(xyz + torch.tensor([3., 0., 1.]), rays, rough,
                                     bounds + torch.tensor([3., 3., 1.]))
     torch.testing.assert_close(expected, actual)
+
+
+def test_overhead_lambert_and_ggx_at_normal_incidence():
+    n = torch.tensor([[0., 0., 1.]])
+    nv = torch.ones((1, 1))
+    f0 = torch.tensor([[.04, .10, .25]])
+    rough = torch.tensor([[.4]])
+    diffuse, specular = _overhead_light(n, n, nv, rough, f0)
+    torch.testing.assert_close(diffuse, nv / math.pi)
+    torch.testing.assert_close(specular, f0 / (4 * math.pi * rough**4))
+
+
+def test_backfaces_and_exactly_tangent_receivers_receive_no_direct_flux():
+    n = torch.tensor([[0., 0., -1.], [1., 0., 0.]])
+    nv = torch.ones((2, 1))
+    d, s = _overhead_light(n, n, nv, torch.zeros_like(nv), torch.full_like(n, .04))
+    assert not d.any() and not s.any()
+
+
+def test_ggx_half_vector_matches_explicit_three_dimensional_reference():
+    gen = np.random.default_rng(5)
+    v = gen.normal(size=(1024, 3))
+    n = gen.normal(size=(1024, 3))
+    v /= np.linalg.norm(v, axis=-1, keepdims=True)
+    n /= np.linalg.norm(n, axis=-1, keepdims=True)
+    nv = (v * n).sum(axis=-1, keepdims=True)
+    n[nv[:, 0] < 0] *= -1
+    nv = abs(nv)
+    f0 = gen.uniform(.04, .8, (len(v), 3))
+    rough = gen.uniform(.2, .95, (len(v), 1))
+    h = v + np.array([0., 0., 1.])
+    h /= np.linalg.norm(h, axis=-1, keepdims=True)
+    nh = (h * n).sum(axis=-1, keepdims=True).clip(0, 1)
+    nl = n[:, 2:].clip(0., 1.)
+    vh = (v * h).sum(axis=-1, keepdims=True)
+    d = rough**4 / (math.pi * (1 + (rough**4 - 1) * nh**2)**2)
+    f = f0 + (1 - f0) * (1 - vh)**5
+    g = .5 / np.maximum(1.e-6, nl * np.sqrt(nv**2 * (1 - rough**4) + rough**4)
+                        + nv * np.sqrt(nl**2 * (1 - rough**4) + rough**4))
+    args = [torch.as_tensor(a) for a in (n, v, nv, rough, f0)]
+    diffuse, specular = _overhead_light(*args)
+    np.testing.assert_allclose(diffuse, nl / math.pi)
+    np.testing.assert_allclose(specular, d * f * g * nl, atol=1.e-8)
+
+
+def test_zero_roughness_and_antipodal_rays_stay_finite():
+    n = torch.tensor([[0., 0., 1.], [0., 1., 0.]])
+    view = torch.tensor([[0., 0., 1.], [0., 0., -1.]])
+    nv = torch.tensor([[1.], [0.]])
+    diffuse, specular = _overhead_light(n, view, nv, torch.zeros_like(nv), torch.full_like(n, .04))
+    assert torch.isfinite(diffuse).all() and torch.isfinite(specular).all()
+    assert specular[0].min() > 0 and not specular[1].any()

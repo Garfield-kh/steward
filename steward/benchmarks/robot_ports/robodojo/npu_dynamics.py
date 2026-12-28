@@ -74,9 +74,24 @@ def pad_geometry(params):
     return [*inner, *center[:, [0, 2]].mean(axis=0), *half[0, [0, 2, 1]]]
 
 
+def _x5_kernel(library, garment, compress_table):
+    if compress_table and not garment:
+        raise ValueError("Table compression requires the X5 garment solver")
+    try:
+        if compress_table:
+            kernel = library.advance_x5_fold_table_v1
+        else:
+            kernel = library.advance_x5_fold_v4 if garment else library.advance_x5_v4
+    except AttributeError as exc:
+        raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
+    kernel.argtypes = [ctypes.c_void_p]*4 + ([ctypes.c_void_p]*3 + [ctypes.c_int] if garment else [])
+    kernel.restype = None
+    return kernel
+
+
 class NpuWorld:
     """Run exactly ten 4 ms substeps per call. Host reads serve USD, sensors and the evaluator."""
-    def __init__(self, device=0, *, garment=False):
+    def __init__(self, device=0, *, garment=False, compress_table=False):
         import torch
         import torch_npu  # Registers the Ascend device and stream API.
 
@@ -86,14 +101,13 @@ class NpuWorld:
         if not lib:
             raise ValueError("Set STEWARD_NPU_DYNAMICS to the compiled x5_dynamics.asc library")
         path = Path(lib).resolve(strict=True)
+        if compress_table:
+            path = path.with_name("table_dynamics.so")
+            if not path.is_file():
+                raise FileNotFoundError("Rebuild the experimental X5 library with build_dynamics.sh")
         self.digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        try:
-            library = ctypes.CDLL(str(path))
-            self.kernel = library.advance_x5_fold_v4 if garment else library.advance_x5_v4
-        except AttributeError as exc:
-            raise RuntimeError("Rebuild the X5 dynamics library with build_dynamics.sh") from exc
-        self.kernel.argtypes = [ctypes.c_void_p]*4 + ([ctypes.c_void_p]*3 + [ctypes.c_int] if garment else [])
-        self.kernel.restype = None
+        self.compress_table = compress_table
+        self.kernel = _x5_kernel(ctypes.CDLL(str(path)), garment, compress_table)
         self.device = torch.device("npu:0")
         torch.npu.set_device(self.device)
         self.trace = torch.zeros((4, 2, 16), device=self.device, dtype=torch.float32) if garment else None
@@ -176,6 +190,8 @@ class NpuWorld:
         if any(t is None or t.device != self.device or t.dtype != torch.float32 or not t.is_contiguous()
                for t in args):
             raise RuntimeError("Expected contiguous float32 dynamics buffers on the active NPU")
+        if self.trace is not None and self.compress_table != self.cloth.compress_table:
+            raise RuntimeError("X5 and garment table compression modes must match")
         stream = torch.npu.current_stream(self.device)
         pointers = [stream.npu_stream, *(t.data_ptr() for t in args)]
         if self.trace is None:

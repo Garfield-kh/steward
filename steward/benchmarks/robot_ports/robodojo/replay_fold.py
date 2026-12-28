@@ -142,6 +142,8 @@ def main():
     parser.add_argument("--demo", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--all-frames", action="store_true")
+    parser.add_argument("--compress-table", action="store_true",
+                        help="Experimental table-layer compression in the X5 cloth solver")
     args = parser.parse_args()
     with args.demo.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -154,7 +156,7 @@ def main():
     path.write_text(json.dumps(fitted_layout(args.assets, RECORDINGS[digest]), indent=2)+"\n", encoding="utf8")
     profile = Rig("robodojo-arx-x5").profile
     with h5py.File(args.demo, "r") as h5:
-        backend = IsaacNpu(profile, args.assets, "fold_clothes", path)
+        backend = IsaacNpu(profile, args.assets, "fold_clothes", path, compress_table=args.compress_table)
         try:
             report = run(backend, profile, h5, args.out, args.all_frames, demo_sha256=digest)
         finally:

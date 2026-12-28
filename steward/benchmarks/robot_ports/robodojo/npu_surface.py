@@ -101,6 +101,22 @@ def _studio_diffuse(top, occlusion, facing, shadow):
     return ambient + .82 * facing * (1 - .58 * shadow)
 
 
+def _overhead_light(normal, view, nv, rough, f0):
+    """Unit vertical irradiance, with Lambert diffuse and direct GGX in linear RGB."""
+    nl = normal[..., 2:].clamp(0., 1.)
+    # V.H and N.H for H = normalize(V + world_up). The opposite ray
+    # cannot see both the surface and the source at a positive cosine.
+    vh = (.5 * (1 + view[..., 2:])).clamp(1.e-8, 1.).sqrt()
+    nh = ((nv + nl) / (2 * vh)).clamp(0., 1.)
+    alpha2 = rough.square().square().clamp_min(1.e-6)
+    ndf = alpha2 / (math.pi * ((1 - nh.square()) + alpha2 * nh.square()).square())
+    fresnel = f0 + (1 - f0) * (1 - vh).pow(5)
+    g_view = (alpha2 + (1 - alpha2) * nv.square()).sqrt()
+    g_light = (alpha2 + (1 - alpha2) * nl.square()).sqrt()
+    visibility = .5 / (nl * g_view + nv * g_light).clamp_min(1.e-6)
+    return nl / math.pi, nl * ndf * visibility * fresnel
+
+
 def _panel_return(height, reflection, rough, span):
     """Blend the dim floor and bright opposite wall across a rough reflection lobe."""
     # In a symmetric room, the reflected ray just touches the far floor
@@ -489,13 +505,28 @@ def _pad_return(boxes, center, half, bevel, paint, sun, xyz, direction, normal, 
     return ((coverage * light)[..., None] * paint).sum(-2)
 
 
+def _atlas_edge(meshes):
+    """Keep even cluttered scenes inside the exact float32 texel index range."""
+    textures = {id(mesh.texture) for name, mesh in meshes.items()
+                if mesh.texture is not None and name not in {"table", "room_ground"}}
+    available = 2**24 - 1 - 768**2 - len(meshes)
+    edge = 512
+    while edge**2 * len(textures) > available:
+        edge //= 2
+        if not edge:
+            raise ValueError("Too many materials for the X5 texture atlas")
+    return edge
+
+
 class StudioShader:
     """Device texture atlas and material constants from the same USD/MDL inputs as StudioView."""
 
-    def __init__(self, meshes, assets, layout, light, device):
+    def __init__(self, meshes, assets, layout, light, device, *, studio=True):
         def upload(values):
             return torch.as_tensor(np.ascontiguousarray(values, np.float32), device=device)
 
+        self.studio = studio
+        edge = _atlas_edge(meshes)
         atlas, attrs, owners, records = [], [], [], []
         slots = {}
         offset = 0
@@ -506,7 +537,7 @@ class StudioShader:
             owners.append(np.full(len(mesh.faces), i, dtype=np.int32))
             if name == "table":
                 self.table_id = i
-            if not ground and mesh.finish == "ParquetFloor":
+            if studio and not ground and mesh.finish == "ParquetFloor":
                 # The white underlay is coplanar with the parquet. Project the
                 # largest plank face's UV basis across both winners of a depth tie.
                 a, b, c = mesh.vertices[mesh.faces].transpose(1, 0, 2)
@@ -520,21 +551,22 @@ class StudioShader:
                     texture = np.rint(np.array(mesh.color) * 255).reshape(1, 1, 3)
                 elif name == "target":
                     texture = _fabric_atlas(texture, _FABRIC_EDGE)
-                elif not name.startswith("room_"):
-                    edge = 768 if name == "table" else 512
-                    texture = cv2.resize(texture, (edge, edge), interpolation=cv2.INTER_AREA)
+                elif not name.startswith("room_") or max(texture.shape[:2]) > edge:
+                    side = 768 if name == "table" else edge
+                    texture = cv2.resize(texture, (side, side), interpolation=cv2.INTER_AREA)
                 h, w = texture.shape[:2]
                 slots[key] = (offset, w, h)
                 atlas.append(texture.reshape(-1, 3))
                 offset += w * h
             records.append((*slots[key], mesh.roughness, mesh.metallic, name.startswith("block_"),
                             mesh.finish == "WoodWall", mesh.finish == floor_finish))
-        if not ground and not hasattr(self, "floor_uv"):
+        if studio and not ground and not hasattr(self, "floor_uv"):
             raise ValueError("Expected Simple_Room_nolight with a ParquetFloor material")
         if offset >= 2**24:
             raise ValueError("X5 texture atlas exceeds exact FP32 addressing")
         self.link_normals = LinkNormals(meshes, assets, device)
         self.fabric = None
+        self.block_ids = None
         if "target" in meshes:
             if next(iter(meshes)) != "target":
                 raise ValueError("The deforming garment must be first in the T2 geometry pack")
@@ -545,7 +577,7 @@ class StudioShader:
             self.hand = HandOcclusion(meshes, device)
             self.fabric_light = GarmentReflection(meshes, device)
             self.cloth_fill = self.fabric_light.fill * (1 - meshes["target"].roughness**2)
-        else:
+        elif all(f"block_{i}" in meshes for i in range(3)):
             blocks = [meshes[f"block_{i}"] for i in range(3)]
             self.block_ids = torch.as_tensor([list(meshes).index(f"block_{i}") for i in range(3)],
                                              dtype=torch.int32, device=device)
@@ -560,6 +592,21 @@ class StudioShader:
         self.colors = upload(np.concatenate(atlas))
         self.attrs = upload(np.concatenate(attrs))
         self.owners = torch.as_tensor(np.concatenate(owners), device=device)
+        self.sun = upload(light.sun)
+        self.overhead_irradiance = 0.
+        self.filters = {}
+        for sigma, stride in ((1.92, 1), (6.144, 2), (20.736, 8), (3.2, 1), (11., 4), (22., 8), (.74, 1)):
+            radius = 1 if sigma == .74 else round(3 * sigma / stride)
+            self.filters[sigma] = (upload(cv2.getGaussianKernel(2 * radius + 1, sigma / stride)), stride)
+
+        if not studio:
+            if "table" not in meshes:
+                self.table_id = sum(not key.startswith("room_") for key in meshes) - 1
+            self.sky = upload(light.sky.reshape(-1, 3))
+            self.glossy = upload(light.glossy.reshape(-1, 3))
+            self.ambient = upload(light.diffuse.reshape(-1, 3))
+            self.gloss = upload([[.08 if key.startswith(("L_", "R_")) else .022] for key in meshes])
+            return
 
         table = layout["Table"]
         finish = TableFinish(assets / "Material" / table["default"], table["scale"])
@@ -587,7 +634,6 @@ class StudioShader:
         self.environment = upload(np.concatenate(maps, axis=0).reshape(-1, 6))
         self.overhead = upload(sky[:12].mean(axis=(0, 1)) * [1., 1., .79])
         self.overhead_axis = upload(_overhead_axis(sky, 6))
-        self.sun = upload(light.sun)
         self.room_bounds = upload(_room_bounds(meshes))
         bias = [0., .5, .12] if ground else [.10, .52, .14]
         self.floor_key = upload(normalized(.5 * light.sun + np.array(bias)))
@@ -604,10 +650,6 @@ class StudioShader:
             floor = [TableFinish.read(maps / f"Parquet_{name}.png") for name in ("Color", "Normal", "Rough", "AO")]
             surface = np.concatenate((floor[0], floor[1], floor[2][..., :1], floor[3][..., :1]), axis=2)
         self.floor_maps = upload(surface.reshape(-1, 8)) / 255
-        self.filters = {}
-        for sigma, stride in ((1.92, 1), (6.144, 2), (20.736, 8), (3.2, 1), (11., 4), (22., 8), (.74, 1)):
-            radius = 1 if sigma == .74 else round(3 * sigma / stride)
-            self.filters[sigma] = (upload(cv2.getGaussianKernel(2 * radius + 1, sigma / stride)), stride)
         self.luma = upload([.299, .587, .114])
 
     def update_garment(self, mesh):
@@ -631,12 +673,14 @@ class StudioShader:
 
     def set_shadows(self, underside, depth, light):
         """Cache contact occlusion and directional light depth once per distinct set of poses."""
+        self.depth, self.light = depth, light
+        if underside is None:
+            return
         strength = 0.
         for height, sigma, opacity in ((.009, 1.92, 1.6), (.055, 6.144, 1.), (.23, 20.736, .82)):
             footprint = ((underside > 0) & (underside < 4. + height)).float()
             strength += opacity * self._blur(footprint, sigma)
         self.contact = (-strength).exp().reshape(-1, 1)
-        self.depth, self.light = depth, light
 
     def _shadow(self, xyz, ids):
         points = _local(xyz, self.light)
@@ -669,7 +713,7 @@ class StudioShader:
     def _metal(self, poses, xyz, reflection, spec, owner, normal, rough, fresnel):
         """Approximate nearby blocks as glossy reflectors with their mean linear albedo."""
         bounce = .004 * self.tint * (-reflection[..., 2:]).clamp_min(0.)
-        if self.fabric is not None:
+        if self.fabric is not None or self.block_ids is None:
             return spec * _METAL_RETURN + bounce
         boxes = poses.index_select(0, self.block_ids)
         centers = boxes[:, :3, 3]
@@ -693,6 +737,24 @@ class StudioShader:
         reflected = fresnel * data[..., :3] / data[..., 3:].clamp_min(.01)
         return ambient + torch.where(pads[..., None] > 0, reflected, broad)
 
+    def _shade_usd(self, base, normals, rays, xyz, owner, miss, rough):
+        """Device equivalent of Lighting.shade for non-mahogany and table-free scenes."""
+        view = -F.normalize(rays, dim=-1)
+        nv = (normals * view).sum(-1, keepdim=True)
+        normals = torch.where(nv < 0, -normals, normals)
+        nv = nv.abs().clamp_max(1.)
+        spec = _sky(self.glossy, 2 * nv * normals - view)
+        ambient = _sky(self.ambient, normals)
+        shadow = self._shadow(xyz, owner)
+        facing = (normals * self.sun).sum(-1, keepdim=True).clamp_min(0.)
+        light = .29 + .26 * ambient.clamp(0., 4.).sqrt() + .57 * facing * (1 - .88 * shadow)
+        linear = base * light + _gather(self.gloss, owner) * spec * (1 - .6 * shadow)
+        if self.overhead_irradiance:
+            lambert, direct = _overhead_light(normals, view, nv, rough, torch.full_like(base, .04))
+            linear = linear + (base * lambert + direct) * self.overhead_irradiance
+        linear = torch.where(miss[..., None], _sky(self.sky, -view), linear)
+        return (255 * linear.clamp(0., 1.).pow(1 / 2.2)).round().byte()
+
     def shade(self, depth, triangles, batch, mirrored):
         """Reconstruct positions on the winning triangles and shade in linear RGB."""
         h, w = depth.shape
@@ -714,6 +776,8 @@ class StudioShader:
         slot, tw, th, rough, metal, block, wood, floor = _gather(self.materials, owner).unbind(-1)
         rgb = _sample(self.colors, uv[..., 0] * tw - .5, (1 - uv[..., 1]) * th - .5, tw, th, slot)
         base = (rgb.round() / 255).pow(2.2)
+        if not self.studio:
+            return self._shade_usd(base, normals, rays, xyz, owner, miss, rough[..., None])
         table = poses[self.table_id]
         top = ((owner == self.table_id) & ((normals * table[:3, 2]).sum(-1) > .99))[..., None]
         x, y = ((points[..., :2] * self.scale + .5) * 1024 - .5).unbind(-1)
@@ -800,6 +864,12 @@ class StudioShader:
             linear = self.fabric_light.shade_arms(
                 owner, xyz, reflection, linear, f0, metal, table, self.half, self.table_return, ambient)
             linear = self.fabric_light.shade(owner, xyz, reflection, linear, f0, metal, fresnel)
+        if self.overhead_irradiance:
+            lambert, direct = _overhead_light(normals, view, nv, rough, f0)
+            lambert = torch.where(top, _table_transmission(lambert * 2.72, grazing), lambert)
+            flux = self.overhead_irradiance * torch.where(top, occlusion, 1.)
+            extra = (albedo * lambert + direct) * flux
+            linear = linear + extra
         bright = (linear - .46).clamp_min(0.)
         linear = linear + bright / (1 + bright / .54) - bright
         if self.fabric is not None:
@@ -813,6 +883,8 @@ class StudioShader:
             cover = self.fabric_light.fold_occlusion(xyz, normals)
             ambient = ambient * (1 - .5 * cover * self.fabric_light.absorbed)
             cloth = ambient + .69 * base * facing * key + spec
+            if self.overhead_irradiance:
+                cloth = cloth + extra
             excess = (cloth - .74).clamp_min(0.)
             cloth = cloth - excess + excess / (1 + excess / .26)
             # A tilted fold receives more of its indirect light through

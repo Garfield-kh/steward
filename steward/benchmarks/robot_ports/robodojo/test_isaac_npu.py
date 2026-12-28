@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import numpy as np
@@ -11,6 +12,13 @@ pytestmark = pytest.mark.skipif(os.getenv("STEWARD_TEST_ISAAC_NPU") != "1", reas
 
 
 def test_device_stack(tmp_path):
+    """Check imports in a fresh interpreter even when other cases exercised MuJoCo."""
+    subprocess.run([sys.executable, "-B", "-c",
+                    "from test_isaac_npu import _exercise_stack, Path, sys; _exercise_stack(Path(sys.argv[1]))",
+                    str(tmp_path)], check=True, cwd=Path(__file__).parent, timeout=600)
+
+
+def _exercise_stack(tmp_path):
     from isaac_npu import IsaacNpu
     from port import Rig, layout_file
     from test_physx import exercise

@@ -29,11 +29,17 @@ class NpuStack(StackScene):
 class IsaacNpu(KitFree):
     renderer = "ascend-t2-isaac-npu"
 
-    def __init__(self, profile, assets, task, path, device=0):
+    def __init__(self, profile, assets, task, path, device=0, *, compress_table=False):
+        if compress_table and task != "fold_clothes":
+            raise ValueError("Table-layer compression requires fold_clothes")
         factory = NpuStack
         if task == "fold_clothes":
             from npu_fold import NpuFold
-            factory = NpuFold
+            factory = partial(NpuFold, compress_table=True) if compress_table else NpuFold
+        elif task not in {"stack_blocks", "stack_blocks_by_language"}:
+            from npu_tasks import NpuTasks
+            factory = NpuTasks
+            self.renderer = factory.renderer
         super().__init__(profile, assets, task, path, "StewardNPU", partial(factory, device=device))
 
     def cloth_grasps(self):
@@ -46,9 +52,13 @@ class IsaacNpu(KitFree):
         """Rigid contact pairs, or compliant grasp attachments for the garment pilot."""
         if hasattr(self.engine, "cloth"):
             return self.engine.cloth.attachments()
+        if hasattr(self.engine, "solver"):
+            return self.engine.contacts()
         return self.engine.world.contacts()
 
     def evidence(self):
+        if hasattr(self.engine, "solver"):
+            return self.engine.evidence()
         world = self.engine.world
         view = self.engine.view.evidence()
         result = dict(physics_device=str(world.device), render_device=view["device"],

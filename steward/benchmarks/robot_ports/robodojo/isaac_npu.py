@@ -29,7 +29,9 @@ class NpuStack(StackScene):
 class IsaacNpu(KitFree):
     renderer = "ascend-t2-isaac-npu"
 
-    def __init__(self, profile, assets, task, path, device=0, *, compress_table=False):
+    def __init__(self, profile, assets, task, path, device=0, *, compress_table=False, conveyor_mode="surface"):
+        if conveyor_mode != "surface" and "conveyor" not in task:
+            raise ValueError("Graph drive requires an X5 conveyor task")
         if compress_table and task != "fold_clothes":
             raise ValueError("Table-layer compression requires fold_clothes")
         factory = NpuStack
@@ -38,8 +40,8 @@ class IsaacNpu(KitFree):
             factory = partial(NpuFold, compress_table=True) if compress_table else NpuFold
         elif task not in {"stack_blocks", "stack_blocks_by_language"}:
             from npu_tasks import NpuTasks
-            factory = NpuTasks
-            self.renderer = factory.renderer
+            factory = partial(NpuTasks, conveyor_mode=conveyor_mode)
+            self.renderer = NpuTasks.renderer
         super().__init__(profile, assets, task, path, "StewardNPU", partial(factory, device=device))
 
     def cloth_grasps(self):

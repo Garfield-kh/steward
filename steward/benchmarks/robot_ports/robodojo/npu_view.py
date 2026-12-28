@@ -7,8 +7,36 @@ import numpy as np
 import torch
 
 from physx_light import Lighting, read_room
+from physx_stack import matrix, stage_for
 from physx_view import table_mesh
-from npu_surface import StudioShader
+from npu_surface import StudioShader, rectangle
+
+
+def room_lights(assets, config):
+    """Compose the authored USD transforms and layout scale for the X5 room emitters."""
+    from pxr import UsdGeom, UsdLux
+
+    if config["default"] == "Simple_Room_nolight":
+        return []
+    stage = stage_for(assets / "Room" / config["default"] / "base0.usd")
+    room = matrix(config["default_pos"] + config["default_rot"]) @ np.diag([*config["scale"], 1.])
+    cache = UsdGeom.XformCache()
+    result = []
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdLux.RectLight) or UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
+            continue
+        lamp = UsdLux.RectLight(prim)
+        intensity = lamp.GetIntensityAttr().Get() * 2. ** lamp.GetExposureAttr().Get()
+        if intensity <= 0:
+            continue
+        color = np.asarray(lamp.GetColorAttr().Get(), dtype=float)
+        if lamp.GetEnableColorTemperatureAttr().Get():
+            color *= np.asarray(UsdLux.BlackbodyTemperatureAsRgb(lamp.GetColorTemperatureAttr().Get()))
+        world = room @ np.asarray(cache.GetLocalToWorldTransform(prim)).T
+        result.append(rectangle(world, lamp.GetWidthAttr().Get(), lamp.GetHeightAttr().Get(),
+                                color * intensity, lamp.GetNormalizeAttr().Get(),
+                                lamp.GetDiffuseAttr().Get(), lamp.GetSpecularAttr().Get()))
+    return result
 
 
 def optical_mm(depth):
@@ -75,10 +103,17 @@ class NpuView:
         if layout.get("Table"):
             self.meshes["table"] = table_mesh(layout["Table"], assets)
             self.table_height = layout["Table"]["scale"][2] / 2
-        self.meshes.update(read_room(assets, layout, material_inputs=studio))
         self.light = Lighting(assets, layout)
-        if studio:
+        self.light.rectangles = [] if studio else room_lights(assets, layout["Room"])
+        # The eight-channel Fineline material belongs to the studio pass.
+        room = layout if studio else dict(layout, Ground={})
+        self.meshes.update(read_room(assets, room, material_inputs=studio or bool(self.light.rectangles)))
+        if studio or self.light.rectangles:
             self.light.sun[0] *= -1
+        if self.light.rectangles:
+            self.light.sky = self.light.sky[:, ::-1].copy()
+            self.light.glossy = self.light.glossy[:, ::-1].copy()
+            self.light.diffuse = self.light.diffuse[:, ::-1].copy()
         self.frames_rendered = self.shadow_passes = self.reflection_passes = 0
         self.previous = None
         self.renderer = make_renderer(self.meshes)
@@ -110,7 +145,7 @@ class NpuView:
     def _shadows(self, poses):
         size = 768
         underside = None
-        if self.studio:
+        if self.studio or (self.light.rectangles and "table" in self.meshes):
             contact = poses[self.table_id].copy()
             contact[:3, 3] += contact[:3, 2] * (self.table_height - 4.)
             underside, _, _ = self._project(contact, poses, (1536., 1536., 384., 384.), size, size, shadow=True)
@@ -156,6 +191,7 @@ class NpuView:
     def evidence(self):
         """Count successful readbacks and device passes, excluding T2 capacity retries."""
         return dict(device=str(self.device), raster="ascendc-t2", shading="torch_npu-studio" if self.studio else "torch_npu-usd",
+                    rect_lights=len(self.light.rectangles),
                     triangles=sum(len(m.faces) for m in self.meshes.values()),
                     overhead_irradiance=self.shader.overhead_irradiance,
                     frames=self.frames_rendered, shadow_passes=self.shadow_passes,

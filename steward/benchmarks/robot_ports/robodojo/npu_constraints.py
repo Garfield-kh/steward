@@ -45,20 +45,21 @@ def drive_damping(model, data):
 
 
 def pack(model, data):
-    """Build the two inverse inertia matrices and live unilateral constraint rows."""
+    """Use one implicit response for both contact impulses and velocity integration."""
     n = model.nv
     if data.ne or data.xfrc_applied.any():
         raise ValueError("X5 contact solver requires no equalities or external body wrenches")
     mass = np.empty((n, n))
     mj.mj_fullM(model, data, mass)
     dt = model.opt.timestep
-    inverse = np.linalg.inv(mass)
+    # J must see the same (M + dt D) inverse as the integrator, including for saturated drives.
     mass.flat[::n+1] += dt*drive_damping(model, data)
-    dynamic = np.linalg.inv(mass)
+    inverse = np.linalg.inv(mass)
     force = data.qfrc_actuator + data.qfrc_passive + data.qfrc_applied - data.qfrc_bias
     jac = data.efc_J.reshape(data.nefc, n)
     rows = _constraints(jac, inverse, data.efc_aref, data.efc_R, data.efc_frictionloss, data.nf)
-    values = np.concatenate(([dt], data.qvel, force, inverse.ravel(), dynamic.ravel(), rows), dtype=np.float32)
+    # advance_contacts_v1 takes separate contact and integration matrix slots.
+    values = np.concatenate(([dt], data.qvel, force, inverse.ravel(), inverse.ravel(), rows), dtype=np.float32)
     if not np.isfinite(values).all():
         raise RuntimeError("Nonfinite X5 constraint inputs")
     return values
@@ -122,6 +123,7 @@ class NpuConstraints:
     def evidence(self):
         return dict(physics_device=str(self.device), physics_steps=self.ticks,
                     solver="ascendc-pyramidal-pgs", kernel_sha256=self.digest,
+                    contact_inertia="implicit-drive",
                     constraint_rows=self.rows, solver_sweeps=self.sweeps, sweep_limit_ticks=self.capped,
                     host_stages=["mujoco-kinematics-collision", "mass-and-jacobian", "actuation",
                                  "inverse-mass", "position-integration", "task-evaluation"])

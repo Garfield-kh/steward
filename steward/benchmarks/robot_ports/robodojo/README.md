@@ -103,6 +103,8 @@ Run `python benchmarks/robot_ports/robodojo/dojo_tasks.py` to list the 54 case-s
 
 The two original stacking scenes retain the V0 geometry and checks. The other 52 configurations use saved poses, metadata bounds, compound collision shapes and task-specific development checks. Simplified shapes and colors replace USD meshes and textures. Colored cues can make identification easier. Digits, switches, pegs, slots, trays, hinges and moving belts are interactive. A screw turn checks rotation while seated without simulating threads. Beads approximate liquid, hinged panels approximate cloth and scripted object motion substitutes for the support arm in imitation, mahjong and tic-tac-toe. The photo uses a miniature target. These differences affect difficulty and which actions count as completion.
 
+On both conveyors, `cpu`, `cpu-usd` and `isaac-npu` settle objects for 320 ticks before measuring lift from their settled heights. In the matching task, lifting a distractor above 5 cm invalidates the attempt even if released. See the Ascend checks in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md) for drive modes, replay results and limitations.
+
 The asset tests exercise one layout per configuration, advance 25 actions, check encoder movement and read three RGB-D frames. They verify startup and motion only. They do not measure a policy's success rate or establish that every task is solvable. The linked V0 report covers only the original two stacking tasks.
 
 ## Isaac and verification

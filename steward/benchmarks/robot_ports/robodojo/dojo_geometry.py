@@ -270,13 +270,12 @@ def populate(world, assets, layout, task):
              "vertical_coin_stand", "cup_holder", "monitor", "drawer", "laptop_stand"}
     for name, item in items.items():
         if name == "conveyor":
-            # A slide joint prescribes surface velocity. The basket rests on a stationary dock.
-            belt = ET.SubElement(world, "body", name="conveyor")
+            # Both USDZ variants share the Belt mesh bounds in ConveyorTrack coordinates.
+            belt = ET.SubElement(world, "body", name="conveyor", pos=vector(item.position),
+                                 quat=quat(item.rotation))
             ET.SubElement(belt, "joint", type="slide", axis="1 0 0", name="belt")
-            geom(belt, [0, 0, .74], [2.25, .55, .025], "gray", name="belt")
-            belt[-1].attrib.update(contype="8", conaffinity="0")
-            geom(world, [0, 0, .74], [2.25, .55, .025], "gray", name="dock")
-            world[-1].attrib.update(contype="2", conaffinity="0")
+            geom(belt, [-1.965605, 0, .70440448], [1.963645, .45, .007805], "gray", name="belt")
+            belt[-1].attrib.update(friction=".9 .005 .0001")
             continue
         if name == "photo":
             target = items["target"]
@@ -291,10 +290,6 @@ def populate(world, assets, layout, task):
             ET.SubElement(body, "inertial", pos=vector(item.center), mass=str(item.mass),
                           diaginertia=vector(np.maximum(inertia, 1e-6)))
         shape(body, item, task)
-        if "conveyor" in task:
-            for part in body.findall("geom"):
-                if part.get("contype") != "0":
-                    part.set("conaffinity", "3" if name == "basket" else "9")
         if task == "pack_objects_into_box" and name in {"car", "electric_toothbrush", "hammer", "shoe"}:
             geom(body, item.center+item.front*item.half, [.008], "white", "sphere", visual=True)
     for entries in layout.get("Fluid", {}).values():

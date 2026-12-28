@@ -292,7 +292,8 @@ def test_isaac_npu_uses_visible_card_and_closes_on_serve_error(tmp_path, monkeyp
         backend.renders += 1
         return name, spec["width"]
 
-    def constructor(profile, assets, task, path, *, device):
+    def constructor(profile, assets, task, path, *, device, conveyor_mode):
+        assert conveyor_mode == "surface"
         assert profile == rig.profile and device == 0
         assert assets == tmp_path and task == "stack_blocks" and path == layout.resolve()
         return backend

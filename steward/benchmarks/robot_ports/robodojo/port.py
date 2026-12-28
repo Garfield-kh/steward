@@ -211,9 +211,13 @@ def main():
     parser.add_argument("--layout", type=int, default=0)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--conveyor-mode", choices=("surface", "graph"), default="surface",
+                        help="Use the authored surface drive or the playback graph on X5 NPU conveyors")
     parser.add_argument("--settle-gripper", action="store_true",
                         help="CPU V0 evaluation: count up to three settling actions and log commands")
     args = parser.parse_args()
+    if args.conveyor_mode == "graph" and (args.backend != "isaac-npu" or "conveyor" not in args.task):
+        parser.error("--conveyor-mode graph requires --backend isaac-npu and a conveyor task")
     if args.settle_gripper and args.backend != "cpu":
         parser.error("--settle-gripper requires --backend cpu")
     profile = Rig("robodojo-arx-x5").profile
@@ -235,7 +239,7 @@ def main():
         backend = IsaacCpu(profile, args.assets, args.task, path)
     elif args.backend == "isaac-npu":
         from isaac_npu import IsaacNpu
-        backend = IsaacNpu(profile, args.assets, args.task, path, device=0)
+        backend = IsaacNpu(profile, args.assets, args.task, path, device=0, conveyor_mode=args.conveyor_mode)
     else:
         from isaac import Isaac
         backend = Isaac(args.source, args.task, args.seed, path, out)

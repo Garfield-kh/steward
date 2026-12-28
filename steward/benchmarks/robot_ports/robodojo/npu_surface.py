@@ -1,5 +1,6 @@
 """Deferred X5 studio materials on the same Ascend stream as the T2 depth pass."""
 import math
+import re
 
 import cv2
 import numpy as np
@@ -10,6 +11,94 @@ from fineline import ground_lighting, rear_aperture
 from npu_normals import LinkNormals
 from physx_light import normalized
 from physx_surface import TableFinish
+
+
+def _room_table(folder, texture, rough, metal):
+    """Apply literal base-layer MDL inputs while packing the table atlas."""
+    path = next(iter(sorted(folder.glob("*.mdl"))), None)
+    if path is None:
+        return texture, rough, metal
+    text = path.read_text(encoding="utf8")
+    numbers = dict(re.findall(
+        r"(?m)^\s*(?:float\s+)?(metalness|metallic_constant|roughness|reflection_roughness_constant"
+        r"|base_color_scale|base_color_offset)\s*[:=]\s*([0-9.]+)", text))
+    rough = float(numbers.get("reflection_roughness_constant", numbers.get("roughness", rough)))
+    metal = float(numbers.get("metallic_constant", numbers.get("metalness", metal)))
+    match = re.search(
+        r"(?m)^\s*(?:color\s+)?(diffuse_reflection_color|diffuse_tint|stone_color|normal_reflectivity"
+        r"|metal_color)\s*[:=]\s*color\(([0-9.,f\s]+)\)", text)
+    if match:
+        tint = np.fromstring(match[2].replace("f", ""), dtype=np.float32, sep=",")
+        if match[1] in {"metal_color", "normal_reflectivity"}:
+            # A procedural metal has no base-color map. Replace the placeholder.
+            metal, base = 1., np.ones_like(texture, dtype=np.float32)
+        else:
+            base = (texture.astype(np.float32) / 255.)**2.2
+            base = base * float(numbers.get("base_color_scale", 1.)) + float(numbers.get("base_color_offset", 0.))
+        texture = np.rint(255 * (base * tint).clip(0., 1.)**(1 / 2.2)).astype(np.uint8)
+    return texture, rough, metal
+
+
+def rectangle(world, width, height, color, normalize, diffuse=1., specular=1.):
+    """Pack a USD -Z emitter in world metres, in the same units as the dome."""
+    center = world[:3, 3]
+    x, y = world[:3, 0] * width, world[:3, 1] * height
+    cross = np.cross(x, y)
+    area = np.linalg.norm(cross)
+    if not np.isfinite(area) or area <= 0.:
+        raise ValueError("Expected a finite nonzero room light area")
+    normal = cross / area
+    if normal @ world[:3, 2] < 0:
+        normal = -normal
+    radiance = np.asarray(color) / (1000. * (area if normalize else 1.))
+    # Uniform midpoints avoid undersampling the near-field lobe at the centre.
+    nodes, weights = (np.arange(4) + .5) / 2 - 1., np.full(4, .5)
+    u, v = np.meshgrid(nodes, nodes)
+    samples = center + .5 * (u.ravel()[:, None] * x + v.ravel()[:, None] * y)
+    weights = np.outer(weights, weights).ravel() * area / (4 * math.pi)
+    return dict(center=center, normal=normal, u=normalized(x), v=normalized(y),
+                half=.5 * np.linalg.norm([x, y], axis=1), samples=samples, weights=weights,
+                diffuse=diffuse * radiance, specular=specular * radiance)
+
+
+def _room_exposure(lamps, table):
+    """Meter a neutral horizontal surface once per scene, independent of the camera."""
+    point = np.array(table["default_pos"], dtype=float)
+    point[2] += .5 * table["scale"][2]
+    energy = 1.  # unit white dome
+    for lamp in lamps:
+        delta = lamp["samples"] - point
+        d2 = np.maximum((delta * delta).sum(-1), 1.e-6)
+        angular = (delta @ lamp["normal"]).clip(0.) * delta[:, 2].clip(0.) / d2**2
+        coverage = min(1., angular @ lamp["weights"])
+        energy += coverage * (lamp["diffuse"] @ [.2126, .7152, .0722])
+    return 1. / energy
+
+
+def _rectangle_light(lamp, xyz, normal, reflection, rough):
+    """Integrate diffuse radiance and approximate a projected GGX specular lobe."""
+    delta = lamp["samples"] - xyz[..., None, :]
+    d2 = delta.square().sum(-1).clamp_min(1.e-6)
+    emitted = (delta * lamp["normal"]).sum(-1).clamp_min(0.)
+    received = (delta * normal[..., None, :]).sum(-1).clamp_min(0.)
+    coverage = ((emitted * received / d2.square()) * lamp["weights"]).sum(-1, keepdim=True).clamp_max(1.)
+    center = lamp["center"] - xyz
+    height = (center * lamp["normal"]).sum(-1, keepdim=True)
+    cosine = (reflection * lamp["normal"]).sum(-1, keepdim=True)
+    offset = reflection * height - center * cosine
+    spread2 = (2 * rough.square() * height).square()
+
+    def span(axis, half):
+        lateral = (offset * axis).sum(-1, keepdim=True)
+
+        def edge(t):
+            return t * torch.rsqrt((t.square() + spread2).clamp_min(1.e-10))
+
+        return .5 * (edge(half * cosine + lateral) + edge(half * cosine - lateral))
+
+    gloss = span(lamp["u"], lamp["half"][0]) * span(lamp["v"], lamp["half"][1])
+    gloss = torch.where((height > 0.) & (cosine > 0.), gloss, 0.)
+    return coverage * lamp["diffuse"], gloss * lamp["specular"]
 
 
 def _fabric_atlas(texture, edge):
@@ -145,6 +234,31 @@ def _dome_filter(sky):
         return blur[..., :3] / blur[..., 3:]
 
     return lobe
+
+
+def _room_gloss(sky):
+    """Spherical GGX prefilter on the directions sampled by _sky, including both poles."""
+    h, w = sky.shape[:2]
+    # The panorama is cell-centred. The output uses _sky's equiangular grid.
+    src = (np.arange(h) + .5) * math.pi / h
+    dst = np.linspace(0., math.pi, h)
+    azimuth = (np.arange(w) - .5) * (2 * math.pi / w)
+    cosine = np.outer(np.cos(dst), np.cos(src))[..., None]
+    cosine = cosine + np.outer(np.sin(dst), np.sin(src))[..., None] * np.cos(azimuth)
+    cosine = cosine.clip(0., 1.).astype(np.float32)
+    # Convolve longitudinal rings in Fourier space once per dome, weighting
+    # incoming radiance by solid angle and the projected normal-incidence NDF.
+    radiance = np.fft.rfft(sky, axis=1)
+    area = np.sin(src).astype(np.float32)[None, :, None]
+
+    def lobe(rough):
+        denom = (1 - cosine) + rough**4 * (1 + cosine)
+        weight = cosine * area / denom**2
+        weight /= weight.sum(axis=(1, 2), keepdims=True)
+        rings = np.einsum("ijk,jkc->ikc", np.fft.rfft(weight, axis=2), radiance)
+        return np.fft.irfft(rings, n=w, axis=1)
+
+    return np.concatenate([lobe(r) for r in (.2, .5, .8)], axis=2).astype(np.float32)
 
 
 def _overhead_axis(sky, exponent):
@@ -526,6 +640,7 @@ class StudioShader:
             return torch.as_tensor(np.ascontiguousarray(values, np.float32), device=device)
 
         self.studio = studio
+        lamps = () if studio else getattr(light, "rectangles", ())
         edge = _atlas_edge(meshes)
         atlas, attrs, owners, records = [], [], [], []
         slots = {}
@@ -545,6 +660,7 @@ class StudioShader:
                 self.floor_uv = upload(attrs[-1][face, 3:])
                 self.floor_z = float(a[face, 2])
             texture = None if mesh is ground else mesh.texture
+            rough, metal = mesh.roughness, mesh.metallic
             key = id(texture) if texture is not None else mesh.color
             if key not in slots:
                 if texture is None:
@@ -553,12 +669,18 @@ class StudioShader:
                     texture = _fabric_atlas(texture, _FABRIC_EDGE)
                 elif not name.startswith("room_") or max(texture.shape[:2]) > edge:
                     side = 768 if name == "table" else edge
-                    texture = cv2.resize(texture, (side, side), interpolation=cv2.INTER_AREA)
+                    if lamps and name == "table":
+                        texture = _fabric_atlas(texture, side)
+                    else:
+                        texture = cv2.resize(texture, (side, side), interpolation=cv2.INTER_AREA)
+                if lamps and name == "table":
+                    folder = assets / "Material" / layout["Table"]["default"]
+                    texture, rough, metal = _room_table(folder, texture, rough, metal)
                 h, w = texture.shape[:2]
                 slots[key] = (offset, w, h)
                 atlas.append(texture.reshape(-1, 3))
                 offset += w * h
-            records.append((*slots[key], mesh.roughness, mesh.metallic, name.startswith("block_"),
+            records.append((*slots[key], rough, metal, name.startswith("block_"),
                             mesh.finish == "WoodWall", mesh.finish == floor_finish))
         if studio and not ground and not hasattr(self, "floor_uv"):
             raise ValueError("Expected Simple_Room_nolight with a ParquetFloor material")
@@ -600,10 +722,19 @@ class StudioShader:
             self.filters[sigma] = (upload(cv2.getGaussianKernel(2 * radius + 1, sigma / stride)), stride)
 
         if not studio:
+            self.rectangles = [{k: upload(v) for k, v in lamp.items()} for lamp in lamps]
+            self.has_table = "table" in meshes
+            if lamps:
+                # Log-average the unlit and illuminated white probes.
+                self.exposure = math.sqrt(_room_exposure(lamps, layout["Table"])) if self.has_table else 1.
             if "table" not in meshes:
                 self.table_id = sum(not key.startswith("room_") for key in meshes) - 1
             self.sky = upload(light.sky.reshape(-1, 3))
-            self.glossy = upload(light.glossy.reshape(-1, 3))
+            if lamps:
+                self.glossy = upload(_room_gloss(light.sky).reshape(-1, 9))
+                self.luma = upload([.299, .587, .114])
+            else:
+                self.glossy = upload(light.glossy.reshape(-1, 3))
             self.ambient = upload(light.diffuse.reshape(-1, 3))
             self.gloss = upload([[.08 if key.startswith(("L_", "R_")) else .022] for key in meshes])
             return
@@ -737,22 +868,47 @@ class StudioShader:
         reflected = fresnel * data[..., :3] / data[..., 3:].clamp_min(.01)
         return ambient + torch.where(pads[..., None] > 0, reflected, broad)
 
-    def _shade_usd(self, base, normals, rays, xyz, owner, miss, rough):
-        """Device equivalent of Lighting.shade for non-mahogany and table-free scenes."""
+    def _shade_usd(self, base, normals, rays, xyz, owner, miss, rough, metal, points):
+        """Shade the dome and any visible room lights on the T2 device."""
         view = -F.normalize(rays, dim=-1)
         nv = (normals * view).sum(-1, keepdim=True)
         normals = torch.where(nv < 0, -normals, normals)
         nv = nv.abs().clamp_max(1.)
-        spec = _sky(self.glossy, 2 * nv * normals - view)
+        reflection = 2 * nv * normals - view
+        spec = _sky(self.glossy, reflection)
+        if self.rectangles:
+            sharp, mid, broad = spec.chunk(3, dim=-1)
+            blend = ((rough - .5) / .3).clamp(-1., 1.)
+            spec = mid + (sharp - mid) * (-blend).clamp_min(0.) + (broad - mid) * blend.clamp_min(0.)
         ambient = _sky(self.ambient, normals)
         shadow = self._shadow(xyz, owner)
         facing = (normals * self.sun).sum(-1, keepdim=True).clamp_min(0.)
         light = .29 + .26 * ambient.clamp(0., 4.).sqrt() + .57 * facing * (1 - .88 * shadow)
-        linear = base * light + _gather(self.gloss, owner) * spec * (1 - .6 * shadow)
+        if self.rectangles:
+            visibility = 1.
+            if self.has_table:
+                x, y = ((points[..., :2] + 1) * 384 - .5).unbind(-1)
+                contact = _sample(self.contact, x, y, 768, 768)
+                visibility = torch.where((owner == self.table_id)[..., None], contact, 1.)
+            f0 = .04 * (1 - metal) + base * metal
+            fresnel = f0 + (torch.maximum(1 - rough, f0) - f0) * (1 - nv).pow(5)
+            albedo = base * (1 - metal)
+            linear = albedo * light + fresnel * spec * (1 - .6 * shadow)
+            for lamp in self.rectangles:
+                diffuse, gloss = _rectangle_light(lamp, xyz, normals, reflection, rough)
+                linear = linear + visibility * (albedo * diffuse + fresnel * gloss)
+            linear = linear * self.exposure
+        else:
+            linear = base * light + _gather(self.gloss, owner) * spec * (1 - .6 * shadow)
         if self.overhead_irradiance:
             lambert, direct = _overhead_light(normals, view, nv, rough, torch.full_like(base, .04))
             linear = linear + (base * lambert + direct) * self.overhead_irradiance
         linear = torch.where(miss[..., None], _sky(self.sky, -view), linear)
+        if self.rectangles:
+            excess = (linear - .46).clamp_min(0.)
+            linear = linear - excess + excess / (1 + excess / .54)
+            image = (255 * linear.clamp(0., 1.).pow(1 / 2.2)).round()
+            return torch.where(miss[..., None], image.byte(), self._camera_response(image))
         return (255 * linear.clamp(0., 1.).pow(1 / 2.2)).round().byte()
 
     def shade(self, depth, triangles, batch, mirrored):
@@ -777,7 +933,7 @@ class StudioShader:
         rgb = _sample(self.colors, uv[..., 0] * tw - .5, (1 - uv[..., 1]) * th - .5, tw, th, slot)
         base = (rgb.round() / 255).pow(2.2)
         if not self.studio:
-            return self._shade_usd(base, normals, rays, xyz, owner, miss, rough[..., None])
+            return self._shade_usd(base, normals, rays, xyz, owner, miss, rough[..., None], metal[..., None], points)
         table = poses[self.table_id]
         top = ((owner == self.table_id) & ((normals * table[:3, 2]).sum(-1) > .99))[..., None]
         x, y = ((points[..., :2] * self.scale + .5) * 1024 - .5).unbind(-1)
@@ -894,6 +1050,11 @@ class StudioShader:
             linear = torch.where((owner == 0)[..., None], cloth, linear)
         linear = torch.where(miss[..., None], _sky(self.sky, -view), linear)
         image = (255 * linear.clamp(0, 1).pow(1 / 2.2)).round()
+        if self.fabric is None:
+            return self._camera_response(image)
+        return self._camera_response(image, cloth_pixel, lod)
+
+    def _camera_response(self, image, cloth_pixel=None, lod=None):
         # Suppress isolated subpixel glints on the faceted black X5 housings.
         padded = F.pad(image.permute(2, 0, 1)[None], (1,) * 4, mode="replicate")[0].permute(1, 2, 0)
         across = torch.maximum(padded[1:-1, :-2], padded[1:-1, 2:])
@@ -905,7 +1066,7 @@ class StudioShader:
         weight = ((contrast[0, 0] - 22) / 100).clamp(.58, .85)[..., None]
         soft = self._blur(image.permute(2, 0, 1), .74).permute(1, 2, 0).round()
         mixed = image * (1 - weight) + soft * weight
-        if self.fabric is not None:
+        if cloth_pixel is not None:
             # The black-metal glint limiter suppresses bright stitches.
             # Minified cloth already has a filtered footprint. Retain only
             # the minimum camera blur there, with a continuous LOD transition.

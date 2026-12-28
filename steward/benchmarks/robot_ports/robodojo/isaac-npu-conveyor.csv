@@ -1,0 +1,17 @@
+task,drive,step,belt_m_s,body,x_m,x_offset_m,visible_center_u
+match_and_pick_from_conveyor,surface,0,0.1,target0,0.367511,0.0,473.588496
+match_and_pick_from_conveyor,surface,25,0.1,target0,0.467511,0.1,515.461373
+match_and_pick_from_conveyor,surface,40,0.1,target0,0.527511,0.16,540.591102
+match_and_pick_from_conveyor,surface,100,0.1,target0,0.767512,0.4,
+match_and_pick_from_conveyor,graph,0,-0.1,target0,0.367511,0.0,473.588496
+match_and_pick_from_conveyor,graph,25,-0.1,target0,0.269764,-0.097747,432.763274
+match_and_pick_from_conveyor,graph,40,-0.1,target0,0.209764,-0.157747,407.616071
+match_and_pick_from_conveyor,graph,100,-0.1,target0,-0.030207,-0.397719,307.073903
+pick_from_conveyor_by_image,surface,0,0.1,object1,-0.736092,0.0,
+pick_from_conveyor_by_image,surface,25,0.1,object1,-0.636092,0.1,
+pick_from_conveyor_by_image,surface,40,0.1,object1,-0.576093,0.16,
+pick_from_conveyor_by_image,surface,100,0.1,object1,-0.336093,0.4,
+pick_from_conveyor_by_image,graph,0,-0.01,object1,-0.736092,0.0,
+pick_from_conveyor_by_image,graph,25,-0.01,object1,-0.745384,-0.009292,
+pick_from_conveyor_by_image,graph,40,-0.01,object1,-0.751384,-0.015292,
+pick_from_conveyor_by_image,graph,100,-0.01,object1,-0.775411,-0.039319,

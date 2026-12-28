@@ -58,9 +58,19 @@ python "$port/check_task_dynamics.py" --out "$build/constraints.csv"
 
 [54 个配置](isaac-npu-scenes.csv)均返回三路 640 × 480 RGB-D，左肩目标变化 0.01 弧度后实测关节发生移动。162 张深度图均无缺失像素。加载耗时中位数为 11.22 秒，三路首帧合计耗时中位数为 0.521 秒，含共享光照计算。每项仅覆盖一个存档布局、一个动作和 10 个物理步，不能作为任务成功率。
 
-专用路径报告 `ascend-t2-isaac-npu`。其余任务报告 `ascend-t2-mujoco-pgs`，并在 `eval.json` 中标注 `hybrid=true`。MuJoCo 在主机计算运动学、碰撞、驱动力、偏置力和接触雅可比，NumPy 求质量矩阵的逆。AscendC 用投影高斯–赛德尔法求解多体摩擦棱锥约束，计入关节和驱动隐式阻尼并更新速度。MuJoCo 对位置和自由体四元数积分。T2 渲染实时网格，覆盖铰链、拨杆、按钮和传送带。主机按[开发任务规则](README.zh.md)判定，保留近似碰撞体和脚本对手。液体用不透明小球表示，`fold_clothes_random` 用带铰链的代理几何驱动原始衣物网格。
+专用路径报告 `ascend-t2-isaac-npu`。其余任务报告 `ascend-t2-mujoco-pgs`，并在 `eval.json` 中标注 `hybrid=true`。MuJoCo 在主机计算运动学、碰撞、驱动力、偏置力和接触雅可比，NumPy 每步对计入关节和驱动隐式阻尼的质量矩阵求逆一次，接触求解与速度积分共用该逆矩阵。AscendC 用投影高斯–赛德尔法求解多体摩擦棱锥约束，计入关节和驱动隐式阻尼并更新速度。MuJoCo 对位置和自由体四元数积分。T2 渲染实时网格，覆盖铰链、拨杆、按钮和传送带。主机按[开发任务规则](README.zh.md)判定，保留近似碰撞体和脚本对手。液体用不透明小球表示，`fold_clothes_random` 用带铰链的代理几何驱动原始衣物网格。
 
-[配对动力学检查](isaac-npu-constraints.csv)在通用路径和采用相同摩擦棱锥的 MuJoCo 中各发送 25 次相同的双肩小幅动作。NPU 在 12,750 个物理步中处理 3,985,057 行约束，其中 9,030 步达到 256 轮迭代上限。逐场景自由物体中心最大偏差的中位数为 0.0635 毫米。偏差最大的是 `deposit_coin`，为 11.63 毫米。该检查未覆盖完整操作，不能证明与原生 GPU 一致。
+本次接触更新前的[配对动力学检查](isaac-npu-constraints.csv)在通用路径和采用相同摩擦棱锥的 MuJoCo 中各发送 25 次相同的双肩小幅动作。NPU 在 12,750 个物理步中处理 3,985,057 行约束，其中 9,030 步达到 256 轮迭代上限。逐场景自由物体中心最大偏差的中位数为 0.0635 毫米。偏差最大的是 `deposit_coin`，为 11.63 毫米。该检查未覆盖完整操作，不能证明与原生 GPU 一致。
+
+## 接触、传送带与光照验证
+
+每个配置取种子 0、布局 0 对应的一条[第三方 Hybrid 记录](https://huggingface.co/datasets/shuaishuaicdp/robodojo-hybrid-episodes/tree/5db2dcf5d8edd917cb9b1ed722e5a58da97751eb)，比较使用无阻尼质量矩阵计算接触的旧版求解器和隐式接触更新后的结果。原记录成功的 18 条中有 5 条超出本地控制预算。其余 [13 条轨迹](isaac-npu-replay.csv)按原顺序开环回放，每版执行 7,442 个控制周期。本地判定从 2/13 提升至 4/13。保留 `fold_clothes`、`stack_blocks_by_language`，新增 `arrange_largest_number`、`cover_blocks`，其余 9 条仍失败。`fill_pen_holder` 的正向运动学末端位置均方根误差从 1.36 毫米增至 4.80 毫米。该指标只反映对选定成功轨迹的复现能力，本次没有同条件原生 RTX 实测或策略闭环评测。
+
+第 18 条轨迹独立回放两次，含初始帧的 540 组关节、法兰和物体位姿逐项相同。盖杯和揭杯六个阶段分别在第 64、142、238、310、391、539 步达成。第三只杯的最大倾角为 9.812°，接近 10° 上限。单件折衣有一次误用刚体采集器，已剔除并用布料采集器重跑。
+
+[传送带轨迹](isaac-npu-conveyor.csv)在首次控制前预热 320 个物理步，未计入另 200 个启用渲染的物理步。两个任务默认沿世界 X 轴以 +0.10 米/秒移动，与不同布局下的[官方匹配演示](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/blob/7289160159f99f9a65d3dc56921b053e14676326/data/RoboDojo/match_and_pick_from_conveyor/arx_x5/data/episode_0000000.hdf5)和[按图抓取视频](https://robodojo-benchmark.com/doc/sim-tasks/pick-from-conveyor-by-image/)估速接近。复现 Hybrid 第 64、75 条记录时，可在对应传送带任务的 `port.py --backend isaac-npu` 命令中加 `--conveyor-mode graph`，两项速度分别为 −0.10、−0.01 米/秒。四次回放均执行了 700 步，均未抓取成功。原生环境启用传送带计算图的确切时刻仍待核对。
+
+[重置检查](isaac-npu-reset.csv)覆盖 54 个配置，每项返回三路 640 × 480 RGB-D。相比记录首帧，RGB 平均绝对误差从 27.37 降至 21.64（取值 0–255），亮度 SSIM 从 0.762 升至 0.791。40 个常规场景的 RGB 逐像素不变，两个传送带场景同时调整运动和光照。[单独验证室内光照](isaac-npu-room.csv)时固定求解器，对 12 个随机场景采集第 0、25、100 步的三机位图像。读取 USD 矩形灯后，108 对图像的 RGB 误差全部下降，均值从 55.97 降至 34.46，SSIM 从 0.586 升至 0.670。两次本地运行的法兰位姿和深度图相同，参考视频不含深度。
 
 ## 按颜色堆叠
 

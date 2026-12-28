@@ -24,15 +24,31 @@ class NpuTasks(Cpu):
 
     renderer = "ascend-t2-mujoco-pgs"
 
-    def __init__(self, profile, assets, task, layout, device=0):
+    def __init__(self, profile, assets, task, layout, device=0, *, conveyor_mode="surface"):
         if task not in TASKS:
             raise ValueError(f"Unsupported hybrid X5 task {task}")
+        if conveyor_mode != "surface" and (conveyor_mode != "graph" or "conveyor" not in task):
+            raise ValueError("Graph drive requires an X5 conveyor task")
         device = _device(device)
         from npu_constraints import NpuConstraints
         from npu_scene import NpuScene
 
-        super().__init__(profile, assets, task, layout)
+        super().__init__(profile, assets, task, layout, defer_conveyor=True)
         self.solver = NpuConstraints(self.model, device)
+        self.conveyor = None
+        if "conveyor" in self.goal.items:
+            from dojo_conveyor import settle, speeds
+            from physx_stack import stage_for
+
+            item = self.goal.items["conveyor"]
+            path = assets / "Object/RoboDojo/Dynamic/conveyor" / f"{item.index:05d}" / "object.usdz"
+            initial, graph = speeds(stage_for(path))
+            settle(self.model, self.data, initial, self.physics_tick)
+            self.goal.record_heights(self.data)
+            self.goal.belt_speed = initial if conveyor_mode == "surface" else graph
+            self.conveyor = dict(mode=conveyor_mode, reset=self.solver.evidence(),
+                                 initial_speed_local=initial, speed_local=self.goal.belt_speed,
+                                 velocity_world=(item.rotation[:, 0] * self.goal.belt_speed).tolist())
         self.view = NpuScene(self.model, self.data, profile, assets, task, layout, device)
 
     @property
@@ -78,7 +94,12 @@ class NpuTasks(Cpu):
 
     def evidence(self):
         view = self.view.evidence()
-        return dict(self.solver.evidence(), hybrid=True, render_device=view["device"],
+        evidence = self.solver.evidence()
+        if self.conveyor:
+            for field in ("physics_steps", "constraint_rows", "solver_sweeps", "sweep_limit_ticks"):
+                evidence[field] -= self.conveyor["reset"][field]
+            evidence["conveyor"] = self.conveyor
+        return dict(evidence, hybrid=True, render_device=view["device"],
                     render_frames=view["frames"], view=view)
 
     def close(self):

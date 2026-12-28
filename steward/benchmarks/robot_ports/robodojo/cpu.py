@@ -26,6 +26,14 @@ def scene(profile, assets, layout, ordered, task=None):
         table = layout["Table"]
         ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
                       pos=vector(table["default_pos"]), quat=vector(table["default_ori"]), rgba=".55 .42 .29 1")
+    else:
+        ground = layout["Ground"]
+        center = np.array(ground["default_pos"], dtype=float)
+        # The Z-up USD floor scales its translation along with the cube.
+        half = .5 * ground["thickness"]
+        center[2] = half * (1 + center[2] - half)
+        ET.SubElement(world, "geom", name="ground", type="plane", pos=vector(center), size="4 4 .1",
+                      rgba=".55 .42 .29 1")
     bodies = {None: world}
     arm = profile["arms"][0]
     for link in profile["links"]:
@@ -121,7 +129,7 @@ class Cpu:
     success = False
     steps = 0
 
-    def __init__(self, profile, assets, task, layout):
+    def __init__(self, profile, assets, task, layout, *, defer_conveyor=False):
         self.ordered = task == "stack_blocks_by_language"
         from dojo_tasks import CONFIGS, language_stack
         if task not in CONFIGS:
@@ -144,6 +152,10 @@ class Cpu:
         for name, value in self.arm["home"].items():
             self.data.joint(name).qpos[0] = self.data.actuator(name).ctrl[0] = value
         mj.mj_forward(self.model, self.data)
+        if not defer_conveyor and self.goal and "conveyor" in self.goal.items:
+            from dojo_conveyor import settle
+            settle(self.model, self.data, self.goal.belt_speed, lambda: mj.mj_step(self.model, self.data))
+            self.goal.record_heights(self.data)
         self.home = {s: self.flange(s) for s in "LR"}
 
     def flange(self, side):

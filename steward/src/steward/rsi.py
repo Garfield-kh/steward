@@ -9,9 +9,9 @@ from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
 
-_catalog_path = Path(__file__).with_name("rsi_models.json")
+_catalog_path = Path(__file__).with_name("doro_models.json")
 if not _catalog_path.is_file():
-    _catalog_path = Path(__file__).resolve().parents[2] / "dsh/packages/dsh-bundle-rsi/models.json"
+    _catalog_path = Path(__file__).resolve().parents[2] / "dsh/packages/dsh-bundle-doro/models.json"
 _catalog = json.loads(_catalog_path.read_text(encoding="utf-8"))
 DEFAULT_MODEL = _catalog["default"]
 DEFAULT_MAX_MODEL_CALLS = _catalog["defaultMaxModelCalls"]

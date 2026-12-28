@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const fixture = JSON.parse(readFileSync(new URL('stand.session.json', import.meta.url)))
-const bundle = resolve(process.argv[2], 'rsi/profiles/rsi/node_modules/@steward/dsh-bundle-rsi')
+const bundle = resolve(process.argv[2], 'rsi/profiles/rsi/node_modules/@steward/dsh-bundle-doro')
 const { buildDecisions, actionFields } = await import(pathToFileURL(resolve(bundle, 'decisions.js')))
 const body = { embodiment: 'maniskill3-panda', guide: 'Panda', arms: [], sensors: [], joints: [], controls: { move_tcp: {}, gripper: {} }, feedbackSignals: { cameraFrames: ['base_camera'] } }
 const gripper = { controlStep: 0, controlLimit: 50, openingM: .08, holding: false }

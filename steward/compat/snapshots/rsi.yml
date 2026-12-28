@@ -36,7 +36,7 @@
     fallbackMaxWords: 5
     fallbackMaxBytes: 40
     maxTitleBytes: 80
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: session-title-llm
   name: '@deepseek-ai/dsh-session-title-first-prompt-llm'
   config:
@@ -53,13 +53,13 @@
   name: '@deepseek-ai/dsh-agent'
 - id: plugin-package-inventory-deepseek
   name: '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config: !!js >-
     profileContext.name === 'ego' ?
     {provider:'deepseek-official',model:'deepseek-flash'} :
-    process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').defaultSelection((process.env.RSI_MODEL
+    process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').defaultSelection((process.env.RSI_MODEL
     ?? process.env.DORO_MODEL))
 # == @deepseek-ai/dsh-base
 - id: jobs
@@ -86,7 +86,7 @@
 - id: credentials
   name: '@deepseek-ai/dsh-credentials-local'
   disabled: true
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -102,7 +102,7 @@
           - text
           - image
         models: !!js >-
-          process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').geminiModels
+          process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').geminiModels
       openai:
         api: openai-completions
         baseURL: !!js >-
@@ -121,7 +121,7 @@
           - text
           - image
         models: !!js >-
-          process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').responsesModels
+          process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').responsesModels
 # == @deepseek-ai/dsh-base
 - id: session-persistence-jsonl
   name: '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -136,7 +136,7 @@
     openAt: never
 - id: working-directory
   name: '@deepseek-ai/dsh-working-directory'
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: tool-working-directory
   name: '@deepseek-ai/dsh-tool-working-directory'
   disabled: true
@@ -215,7 +215,7 @@
         approval: never
 - id: shell-env
   name: '@deepseek-ai/dsh-shell-env'
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: tool-bash
   name: '@deepseek-ai/dsh-tool-bash'
   disabled: true
@@ -228,7 +228,7 @@
 # == @deepseek-ai/dsh-base
 - id: fs-observation-policy
   name: '@deepseek-ai/dsh-fs-observation-policy'
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: tool-fs
   name: '@deepseek-ai/dsh-tool-fs'
   disabled: true
@@ -339,7 +339,7 @@
   config:
     provider: fork
     toolName: subagent_fork
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: ptc-runtime
   name: '@deepseek-ai/dsh-ptc-runtime-node'
   config:
@@ -351,7 +351,7 @@
   name: '@deepseek-ai/dsh-workflow-ptc'
   config:
     provider: spawn
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: tool-workflow
   name: '@deepseek-ai/dsh-tool-workflow'
   disabled: true
@@ -403,7 +403,7 @@
     apiKeyEnv: DEEPSEEK_API_KEY
 - id: web-fetch-http
   name: '@deepseek-ai/dsh-web-fetch-http'
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: tool-web
   name: '@deepseek-ai/dsh-tool-web'
   config:
@@ -413,7 +413,7 @@
 # == @deepseek-ai/dsh-base
 - id: mcp-resources
   name: '@deepseek-ai/dsh-mcp-resources'
-# == @deepseek-ai/dsh-base, patched by @deepseek-ai/dsh-headless, @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @deepseek-ai/dsh-headless, @steward/dsh-bundle-doro
 - id: tools
   name: '@deepseek-ai/dsh-tools'
   config:
@@ -431,7 +431,7 @@
     agents: []
 - id: fs-sandbox
   name: '@deepseek-ai/dsh-fs-sandbox'
-# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-rsi
+# == @deepseek-ai/dsh-base, patched by @steward/dsh-bundle-doro
 - id: llm-deepseek
   name: '@deepseek-ai/dsh-llm-deepseek-api-key'
   config:
@@ -461,7 +461,7 @@
     task: !!js ctx.headlessStartup.task
     sessionId: !!js ctx.headlessStartup.sessionId
     json: !!js ctx.headlessStartup.json
-# == @steward/dsh-bundle-rsi
+# == @steward/dsh-bundle-doro
 - id: steward-decision-recorder
   name: '@steward/dsh-decision-recorder'
   disabled: !!js '!process.env.STEWARD_DECISION_TRACE_DIR'
@@ -502,12 +502,12 @@
       '/steward-capabilities'
 - id: rsi-tools
   disabled: !!js profileContext.name === 'ego'
-  name: '@steward/dsh-bundle-rsi/tools'
+  name: '@steward/dsh-bundle-doro/tools'
   config:
     maxModelCalls: !!js >-
       Number((process.env.RSI_MAX_MODEL_CALLS ??
       process.env.DORO_MAX_MODEL_CALLS) ??
-      process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').defaultMaxModelCalls)
+      process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').defaultMaxModelCalls)
     version: !!js (process.env.RSI_VERSION ?? process.env.DORO_VERSION) || 'v8'
     motion:
       depthsM:

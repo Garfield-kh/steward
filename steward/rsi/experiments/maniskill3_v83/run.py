@@ -18,7 +18,7 @@ from steward.world.chat import HarnessChat
 import tabletop
 
 HERE = Path(__file__).resolve().parent
-BUNDLE = Path("@steward/dsh-bundle-rsi")
+BUNDLE = Path("@steward/dsh-bundle-doro")
 
 
 def apply_patch(directory, name):

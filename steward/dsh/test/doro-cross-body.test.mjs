@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { validateArgs } from '@deepseek-ai/dsh-tools'
-import { actionFields, buildDecisions } from '../packages/dsh-bundle-rsi/decisions.js'
-import { apply } from '../packages/dsh-bundle-rsi/tools.js'
+import { actionFields, buildDecisions } from '../packages/dsh-bundle-doro/decisions.js'
+import { apply } from '../packages/dsh-bundle-doro/tools.js'
 
 const snapshot = JSON.parse(readFileSync(new URL('./snapshots/doro-decisions/pose-transfer.json', import.meta.url)))
 const config = { version: 'v9', maxModelCalls: 200, motion: {

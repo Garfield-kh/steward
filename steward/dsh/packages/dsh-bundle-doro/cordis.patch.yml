@@ -42,9 +42,9 @@
         root: !!js "(process.env.DSH_HOME ?? process.env.HOME + '/.dsh') + '/steward-capabilities'"
     - id: rsi-tools
       disabled: !!js "profileContext.name === 'ego'"
-      name: '@steward/dsh-bundle-rsi/tools'
+      name: '@steward/dsh-bundle-doro/tools'
       config:
-        maxModelCalls: !!js "Number((process.env.RSI_MAX_MODEL_CALLS ?? process.env.DORO_MAX_MODEL_CALLS) ?? process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').defaultMaxModelCalls)"
+        maxModelCalls: !!js "Number((process.env.RSI_MAX_MODEL_CALLS ?? process.env.DORO_MAX_MODEL_CALLS) ?? process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').defaultMaxModelCalls)"
         version: !!js "(process.env.RSI_VERSION ?? process.env.DORO_VERSION) || 'v8'"
         motion:
           depthsM: [0.81, 0.76, 0.70, 0.83, 0.91, 0.95]
@@ -76,7 +76,7 @@
   config:
     personaPrefix: !!js "profileContext.name === 'ego' ? 'You are a coding agent powered by the {{model}} model.' : 'You are RSI, an embodied robot controller.'"
 - id: agent-default-model
-  config: !!js "profileContext.name === 'ego' ? {provider:'deepseek-official',model:'deepseek-flash'} : process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').defaultSelection((process.env.RSI_MODEL ?? process.env.DORO_MODEL))"
+  config: !!js "profileContext.name === 'ego' ? {provider:'deepseek-official',model:'deepseek-flash'} : process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').defaultSelection((process.env.RSI_MODEL ?? process.env.DORO_MODEL))"
 - id: llm-pi-ai
   config:
     providers:
@@ -86,7 +86,7 @@
         defaultContextWindow: 1048576
         defaultMaxTokens: 65536
         defaultInput: [text, image]
-        models: !!js "process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').geminiModels"
+        models: !!js "process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').geminiModels"
       openai:
         api: openai-completions
         baseURL: !!js "(process.env.RSI_OPENAI_BASE_URL ?? process.env.DORO_OPENAI_BASE_URL) || 'https://api.openai.com/v1'"
@@ -98,7 +98,7 @@
         defaultContextWindow: 1050000
         defaultMaxTokens: 128000
         defaultInput: [text, image]
-        models: !!js "process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-rsi/models').responsesModels"
+        models: !!js "process.getBuiltinModule('node:module').createRequire(baseUrl)('@steward/dsh-bundle-doro/models').responsesModels"
 - id: llm-deepseek
   config:
     retryPolicy:

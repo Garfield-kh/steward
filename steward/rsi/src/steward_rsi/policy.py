@@ -484,7 +484,7 @@ def run_comparison(args):
         profile = directory / "rsi/profiles/rsi"
         if not (profile / "package.json").is_file():
             profile = directory / "doro-bot/profiles/doro"
-        bundle = profile / "node_modules/@steward" / f"dsh-bundle-{profile.name}"
+        bundle = profile / "node_modules/@steward/dsh-bundle-doro"
         if not (checkout / "src/steward/cli.py").is_file() or not (profile / "package.json").is_file() or not bundle.is_dir():
             raise ConfigError(f"expected Steward source and an installed native profile in {checkout}")
         bundles.append(bundle)

@@ -188,12 +188,13 @@ def test_reporting_task_scores_coordinates_independently_of_visibility(rsi_round
 def test_comparison_crosses_versions_at_fixed_policy_model_seed_and_budget(rsi_round, tmp_path, monkeypatch):
     rsi, args = rsi_round
     old, new = tmp_path / "old", tmp_path / "new"
-    for installation in (old, new):
-        for filename in ("src/steward/cli.py", "var/dsh/rsi/profiles/rsi/package.json"):
-            file = installation / filename
-            file.parent.mkdir(parents=True)
-            file.write_text("{}")
-        (installation / "var/dsh/rsi/profiles/rsi/node_modules/@steward/dsh-bundle-rsi").mkdir(parents=True)
+    for installation, profile in ((old, "doro-bot/profiles/doro"), (new, "rsi/profiles/rsi")):
+        native = installation / "var/dsh" / profile
+        (native / "node_modules/@steward/dsh-bundle-doro").mkdir(parents=True)
+        (native / "package.json").write_text("{}")
+        source = installation / "src/steward"
+        source.mkdir(parents=True)
+        (source / "cli.py").write_text("")
     args.baseline_steward, args.candidate_steward = old, new
     args.seeds, args.scenarios, args.max_model_calls, args.model = [17], ["report-blue-bowl"], 32, "one-model"
     args.experience = tmp_path / "candidate.txt"
@@ -211,7 +212,7 @@ def test_comparison_crosses_versions_at_fixed_policy_model_seed_and_budget(rsi_r
     monkeypatch.setattr(rsi, "_episode", episode)
     assert rsi.run_comparison(args) == 0
     assert {(str(home), exp) for home, exp, _, _ in choices} == {
-        (str(install / "var/dsh/rsi"), exp) for install in (old, new) for exp in ("", "conditional lesson")}
+        (str(home), exp) for home in (old / "var/dsh/doro-bot", new / "var/dsh/rsi") for exp in ("", "conditional lesson")}
     assert len({policy for _, _, policy, _ in choices}) == 1
     assert all(env["RSI_MODEL"] == "one-model" and env["RSI_MAX_MODEL_CALLS"] == "32" for *_, env in choices)
     summary = json.loads(next(args.output.glob("*/comparison.json")).read_text())

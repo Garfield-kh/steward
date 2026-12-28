@@ -27,12 +27,14 @@ function Initialize-Profile([string]$HomeDir, [string]$ProfileName, [string]$Tem
         & $DshLauncher --profile $ProfileName --from-default-profile $Template --dump-default-config | Out-Null
         Assert-Exit "creating profile $ProfileName"
     }
-    if ($ProfileName -eq 'ego' -and (Get-Content -Raw (Join-Path $HomeDir 'profiles/ego/package.json') | ConvertFrom-Json).dependencies.'@steward/dsh-bundle-ego') {
-        $managed = @('@steward/dsh-bundle-ego', '@steward/dsh-bundle-rgbd-video-gen', '@steward/dsh-bundle-novelanything')
-        $manifest = Get-Content -Raw (Join-Path $HomeDir 'profiles/ego/package.json') | ConvertFrom-Json
-        $retired = @($managed | Where-Object { $manifest.dependencies.PSObject.Properties.Name -contains $_ })
-        & $DshLauncher plugin --profile ego remove @retired
-        Assert-Exit "removing obsolete Ego bundle"
+    if ($ProfileName -in @('ego', 'rsi')) {
+        $manifest = Get-Content -Raw (Join-Path $HomeDir "profiles/$ProfileName/package.json") | ConvertFrom-Json
+        if ($manifest.dependencies.'@steward/dsh-bundle-ego' -or $manifest.dependencies.'@steward/dsh-bundle-rsi') {
+            $managed = @('@steward/dsh-bundle-ego', '@steward/dsh-bundle-rsi', '@steward/dsh-bundle-rgbd-video-gen', '@steward/dsh-bundle-novelanything')
+            $retired = @($managed | Where-Object { $manifest.dependencies.PSObject.Properties.Name -contains $_ })
+            & $DshLauncher plugin --profile $ProfileName remove @retired
+            Assert-Exit "removing obsolete bundles from $ProfileName"
+        }
     }
     Add-StewardPlugin $HomeDir $ProfileName $Bundle
     Write-Output "profile $ProfileName ready in $HomeDir"
@@ -41,8 +43,8 @@ function Initialize-Profile([string]$HomeDir, [string]$ProfileName, [string]$Tem
 try {
     $robot = Join-Path $DshVar 'robot-1'
     $world = Join-Path $DshVar 'world'
-    Initialize-Profile (Join-Path $DshVar 'rsi') 'rsi' 'headless' 'dsh-bundle-rsi'
-    Initialize-Profile $robot 'ego' $robotTemplate 'dsh-bundle-rsi'
+    Initialize-Profile (Join-Path $DshVar 'rsi') 'rsi' 'headless' 'dsh-bundle-doro'
+    Initialize-Profile $robot 'ego' $robotTemplate 'dsh-bundle-doro'
     Add-StewardPlugin $robot 'ego' 'dsh-bundle-rgbd-video-gen'
     Add-StewardPlugin $robot 'ego' 'dsh-bundle-novelanything'
     Initialize-Profile $world 'world' 'web' 'dsh-bundle-world'

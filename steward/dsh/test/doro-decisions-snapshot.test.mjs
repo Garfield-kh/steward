@@ -13,11 +13,11 @@ import { readTrace } from './read-trace.mjs'
 async function installRSIProfile(home) {
   const profile = join(home, 'profiles/rsi')
   await mkdir(join(profile, 'node_modules/@steward'), { recursive: true })
-  const bundle = resolve(import.meta.dirname, '../packages/dsh-bundle-rsi')
-  await symlink(bundle, join(profile, 'node_modules/@steward/dsh-bundle-rsi'), 'junction')
+  const bundle = resolve(import.meta.dirname, '../packages/dsh-bundle-doro')
+  await symlink(bundle, join(profile, 'node_modules/@steward/dsh-bundle-doro'), 'junction')
   await writeFile(join(profile, 'package.json'), JSON.stringify({ name: 'test-doro', private: true,
-    dependencies: { '@steward/dsh-bundle-rsi': 'link:' + bundle },
-    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless', '@steward/dsh-bundle-rsi'] } } }))
+    dependencies: { '@steward/dsh-bundle-doro': 'link:' + bundle },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless', '@steward/dsh-bundle-doro'] } } }))
   await writeFile(join(profile, 'cordis.yml'), '[]\n')
 }
 

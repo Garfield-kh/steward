@@ -1,6 +1,6 @@
 ---
 kind: upgrade-guide
-description: "Steward 将两个机器人 bundle 合并为 @steward/dsh-bundle-rsi，原生工具配置改名为 rsi。"
+description: "Steward 的两个机器人配置共用 RSI 控制器，原生工具配置改名为 rsi。"
 ---
 
 # Steward 统一使用 RSI bundle
@@ -9,7 +9,7 @@ description: "Steward 将两个机器人 bundle 合并为 @steward/dsh-bundle-rs
 
 ## 变更
 
-`rsi` 配置提供原生决策工具，`ego` 配置保留程序化工具调用。两者都加载 `@steward/dsh-bundle-rsi`。新原生回合将控制器记为 `rsi`，终局决策写入 `rsiOutcome`。历史回合文件保持原样。
+`rsi` 配置提供原生决策工具，`ego` 配置保留程序化工具调用。两者都加载 `@steward/dsh-bundle-doro`。新原生回合将控制器记为 `rsi`，终局决策写入 `rsiOutcome`。历史回合文件保持原样。
 
 ## 迁移
 

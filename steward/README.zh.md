@@ -100,7 +100,7 @@ AgileX 在停靠成功前保持机械臂姿态。放置规划检查目标腕姿�
 
 ## RSI 控制器
 
-两个配置都加载 `@steward/dsh-bundle-rsi`，共用 Ego Runtime、安全策略和决策录制器。使用 `--rsi-mode native` 启动 `rsi` 配置，每次模型请求选择一个原生决策工具。使用 `--rsi-mode ptc` 启动 `ego` 配置，由模型通过 `run_code` 组合机器人工具。控制器预设 `rsi` 和 `robot-1` 分别对应原生模式和程序化模式。未指定模式或控制器时，`steward up` 沿用程序化模式。切换模式需加载新回合。两个配置使用独立的会话和工作目录。
+安装脚本为两个配置加载 `@steward/dsh-bundle-doro` 中的 RSI 控制器。两个配置共用 Ego Runtime 客户端、安全策略和决策录制器。使用 `--rsi-mode native` 启动 `rsi` 配置，每次模型请求选择一个原生决策工具。使用 `--rsi-mode ptc` 启动 `ego` 配置，由模型通过 `run_code` 组合机器人工具。控制器预设 `rsi` 和 `robot-1` 分别对应原生模式和程序化模式。未指定模式或控制器时，`steward up` 沿用程序化模式。切换模式需加载新回合。两个配置使用独立的会话和工作目录。
 
 在内层 `steward/` 目录运行 `./scripts/setup-dsh-profiles.sh`（Windows 使用 `./scripts/setup-dsh-profiles.ps1`）。在服务器环境或 `steward/.env` 中配置所选模型的密钥。OpenAI 使用 `OPENAI_API_KEY`，DeepSeek 使用 `DEEPSEEK_API_KEY`，Google Gemini 使用 `GEMINI_API_KEY`。Gemini 也接受 `GOOGLE_API_KEY`，两个 Google 密钥同时存在时优先用后者。RSI 默认使用 `gpt-6.2-sol`，可用 `RSI_MODEL` 更改。四个 OpenAI 主力模型使用 Responses，其他 OpenAI 预设使用 Chat Completions。OpenAI 网关通过 `RSI_OPENAI_BASE_URL` 配置。Gemini 使用原生流式 GenerateContent 和函数调用。Gemini 网关通过 `RSI_GEMINI_BASE_URL` 配置，地址包含 API 版本，默认是 `https://generativelanguage.googleapis.com/v1beta`。服务器环境变量优先于文件。控制台对话优先使用 `var/runtime/bin` 中的 Node，未安装时使用服务的 `PATH`。启动器失败时，对话框会显示错误。
 

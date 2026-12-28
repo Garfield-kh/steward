@@ -1,6 +1,6 @@
 ---
 kind: upgrade-guide
-description: "Steward replaces its two robot bundles with @steward/dsh-bundle-rsi and renames the native profile to rsi."
+description: "Steward uses one RSI controller for both robot profiles and renames the native profile to rsi."
 ---
 
 # Steward uses one RSI bundle
@@ -9,7 +9,7 @@ English | [中文](guide.zh.md)
 
 ## Change
 
-The `rsi` profile exposes native decisions. The `ego` profile retains programmatic tool calling. Both load `@steward/dsh-bundle-rsi`. New native runs identify the controller as `rsi` and store the terminal decision in `rsiOutcome`. Existing episode files remain unchanged.
+The `rsi` profile exposes native decisions. The `ego` profile retains programmatic tool calling. Both load `@steward/dsh-bundle-doro`. New native runs identify the controller as `rsi` and store the terminal decision in `rsiOutcome`. Existing episode files remain unchanged.
 
 ## Migration
 

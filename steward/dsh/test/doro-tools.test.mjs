@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { validateArgs } from '@deepseek-ai/dsh-tools'
-import { apply } from '../packages/dsh-bundle-rsi/tools.js'
-import { measure, movementResult, unchangedEvidence, validateCheck } from '../packages/dsh-bundle-rsi/evidence.js'
-import { actionFields, buildDecisions } from '../packages/dsh-bundle-rsi/decisions.js'
-import { pressReview, previewFit, raisedCap, shaftInHand } from '../packages/dsh-bundle-rsi/fit.js'
-import { compareSideRoll } from '../packages/dsh-bundle-rsi/assembly-plan.js'
-import { defaultMaxModelCalls, defaultSelection, responsesModels } from '../packages/dsh-bundle-rsi/models.js'
+import { apply } from '../packages/dsh-bundle-doro/tools.js'
+import { measure, movementResult, unchangedEvidence, validateCheck } from '../packages/dsh-bundle-doro/evidence.js'
+import { actionFields, buildDecisions } from '../packages/dsh-bundle-doro/decisions.js'
+import { pressReview, previewFit, raisedCap, shaftInHand } from '../packages/dsh-bundle-doro/fit.js'
+import { compareSideRoll } from '../packages/dsh-bundle-doro/assembly-plan.js'
+import { defaultMaxModelCalls, defaultSelection, responsesModels } from '../packages/dsh-bundle-doro/models.js'
 
 test('RSI resolves the default robot model and maps OpenAI effort values', () => {
   assert.equal(defaultMaxModelCalls, 100)
@@ -365,7 +365,7 @@ test('distance improvement must exceed uncertainty and repeat hints require comp
 })
 
 test('a printed transfer replays observed RGB-D decisions and sends its checked primitives exactly once', async () => {
-  const { buildDecisions } = await import('../packages/dsh-bundle-rsi/decisions.js')
+  const { buildDecisions } = await import('../packages/dsh-bundle-doro/decisions.js')
   const fixture = JSON.parse(readFileSync(new URL('./snapshots/doro-decisions/print-transfer.json', import.meta.url)))
   const body = { embodiment: 'steward-bot', printGrid: true, guide: 'Sliding arm', arms: [], sensors: [],
     controls: { navigate: { alignment: { type: 'string' } }, gripper: { expect: { type: 'string' } }, turn_wrist: {} },
@@ -482,7 +482,7 @@ test('a printed transfer replays observed RGB-D decisions and sends its checked 
 })
 
 test('Plan uses a plain visible face for a flip and omits cells with ambiguous print matches', async () => {
-  const { previewTransfer } = await import('../packages/dsh-bundle-rsi/transfer.js')
+  const { previewTransfer } = await import('../packages/dsh-bundle-doro/transfer.js')
   const grid = { side: 2, pitchM: .05, referenceSampleAt: [0, 0, .81], tiles: [
     { row: 0, col: 1, source: [.15, .25, .76], turnDeg: 90, score: .9, margin: -.03 },
   ], plainFaces: [{ source: [.15, -.1, .756], interiorColors: 2 }] }
@@ -507,7 +507,7 @@ test('Plan uses a plain visible face for a flip and omits cells with ambiguous p
 })
 
 test('a stationary rim sends a mistaken grasp to a staging point before another pour attempt', async () => {
-  const { buildDecisions } = await import('../packages/dsh-bundle-rsi/decisions.js')
+  const { buildDecisions } = await import('../packages/dsh-bundle-doro/decisions.js')
   const fixture = JSON.parse(readFileSync(new URL('./snapshots/doro-decisions/print-transfer.json', import.meta.url)))
   const lid = fixture.firstView.referenceSampleAt
   const rim = [lid[0], lid[1], lid[2] - .009]
@@ -857,7 +857,17 @@ test('a withdrawn tool yields measured head drop and keeps fastening unverified'
     bodyFeedback: async () => [handBefore, beforePress, press.postcondition.bodyFeedback][phase],
     previewBlock: async () => ({ feasible: true }),
     executeBlock: async actions => {
-      if (phase === 1) assert.deepEqual(actions, pressActions)
+      if (phase === 1) {
+        // The trigonometric projection of the approach point can differ by one ULP across CPUs.
+        const approach = pressActions.findIndex(a => a.action === 'navigate')
+        const expected = structuredClone(pressActions)
+        for (const axis of ['x', 'y']) {
+          const value = actions[approach][axis]
+          assert.ok(Number.isFinite(value) && Math.abs(value - expected[approach][axis]) <= Number.EPSILON, `approach ${axis}: ${value}`)
+          expected[approach][axis] = value
+        }
+        assert.deepEqual(actions, expected)
+      }
       return [stand, press][phase++]
     },
     observe: async (_signal, camera, refresh) => {

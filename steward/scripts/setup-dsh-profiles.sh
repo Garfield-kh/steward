@@ -19,12 +19,13 @@ setup_profile() {
   if [ ! -f "$home/profiles/$profile/package.json" ]; then
     DSH_HOME="$home" "$DSH" --profile "$profile" --from-default-profile "$template" --dump-default-config >/dev/null
   fi
-  if [[ "$profile" == ego ]] && grep -q '"@steward/dsh-bundle-ego"' "$home/profiles/$profile/package.json"; then
-    # Reinstall the two managed add-ons after RSI, in the same order as a fresh profile.
-    local -a retired=(@steward/dsh-bundle-ego)
-    local extra
-    for extra in @steward/dsh-bundle-rgbd-video-gen @steward/dsh-bundle-novelanything; do
-      if grep -q "\"$extra\"" "$home/profiles/$profile/package.json"; then retired+=("$extra"); fi
+  local manifest="$home/profiles/$profile/package.json"
+  if [[ "$profile" == ego || "$profile" == rsi ]] && grep -Eq '"@steward/dsh-bundle-(ego|rsi)"' "$manifest"; then
+    # Reinstall managed add-ons after the controller, in fresh-profile order.
+    local -a retired=()
+    local package
+    for package in @steward/dsh-bundle-{ego,rsi,rgbd-video-gen,novelanything}; do
+      if grep -q "\"$package\"" "$manifest"; then retired+=("$package"); fi
     done
     DSH_HOME="$home" "$DSH" plugin --profile "$profile" remove "${retired[@]}"
   fi
@@ -32,8 +33,8 @@ setup_profile() {
   echo "profile $profile ready in $home"
 }
 
-setup_profile "$VAR/rsi" rsi headless dsh-bundle-rsi
-setup_profile "$VAR/robot-1" ego "$ROBOT_TEMPLATE" dsh-bundle-rsi
+setup_profile "$VAR/rsi" rsi headless dsh-bundle-doro
+setup_profile "$VAR/robot-1" ego "$ROBOT_TEMPLATE" dsh-bundle-doro
 DSH_HOME="$VAR/robot-1" "$DSH" plugin --profile ego add "$STEWARD/dsh/packages/dsh-bundle-rgbd-video-gen"
 DSH_HOME="$VAR/robot-1" "$DSH" plugin --profile ego add "$STEWARD/dsh/packages/dsh-bundle-novelanything"
 setup_profile "$VAR/world" world web dsh-bundle-world
